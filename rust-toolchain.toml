@@ -1,0 +1,6 @@
+# Pinned per-project rather than relying on whatever `stable` happens to be:
+# egui 0.36 requires 1.95, and pinning keeps the build reproducible for anyone
+# who clones this without disturbing other projects on the same machine.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

@@ -5,7 +5,7 @@ members = ["crates/jg-git", "crates/jg-graph", "crates/jellygit"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tdev/jellygit"
 authors = ["Marco <marco.marche.tdev@gmail.com>"]
@@ -16,9 +16,14 @@ jg-graph = { path = "crates/jg-graph", version = "0.1.0" }
 
 anyhow = "1"
 thiserror = "2"
+# Trimmed to the read path: no network transports, no progress reporting. The
+# `sha1` feature is not optional in practice — without it `gix-hash::Kind` has
+# no variants and nothing downstream compiles.
 gix = { version = "0.86", default-features = false, features = [
     "max-performance-safe",
+    "sha1",
     "revision",
+    "index",
     "blob-diff",
     "status",
 ] }

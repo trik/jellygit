@@ -1,1 +1,423 @@
+//! Repository access for jellygit.
+//!
+//! Reads go through [gitoxide]. The read path is what a graph view spends all
+//! its time in — walking history, resolving refs, diffing — so it is worth
+//! having it in pure Rust rather than behind libgit2's C API.
+//!
+//! [gitoxide]: https://github.com/GitoxideLabs/gitoxide
 
+use std::path::{Path, PathBuf};
+
+pub use gix::ObjectId;
+
+/// Anything that can go wrong reading a repository.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no git repository at {0}")]
+    NotARepository(PathBuf),
+    #[error("could not read the repository: {0}")]
+    Open(#[from] Box<gix::discover::Error>),
+    #[error("could not read references: {0}")]
+    Refs(String),
+    #[error("could not walk history: {0}")]
+    Walk(String),
+    #[error("could not diff: {0}")]
+    Diff(String),
+}
+
+/// How a path changed between a commit and its first parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Deleted,
+    Modified,
+    /// Renamed, or copied, from `from`.
+    Renamed {
+        from: String,
+    },
+}
+
+/// One entry in a commit's changed-file list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+/// A single rendered line of a diff. Line endings are stripped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffLine {
+    /// A `@@ … @@` header marking a jump over unchanged content.
+    Hunk(String),
+    Context(String),
+    Added(String),
+    Removed(String),
+}
+
+/// A file's diff against the commit's first parent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileDiff {
+    pub lines: Vec<DiffLine>,
+    /// Set when either side is binary, in which case `lines` is empty.
+    pub binary: bool,
+}
+
+/// Unchanged lines kept either side of a change, as `git diff` does.
+const CONTEXT: u32 = 3;
+
+/// A commit, flattened into just what the graph and the commit list need.
+///
+/// Deliberately owns its strings: the view holds these across frames, long
+/// after the odb handle they were decoded from has moved on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub id: ObjectId,
+    pub parents: Vec<ObjectId>,
+    /// First line of the message.
+    pub summary: String,
+    /// Everything after the first line, trimmed. Empty when there is none.
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// Author time, in seconds since the Unix epoch.
+    pub time: i64,
+}
+
+/// What kind of thing a reference is, for grouping in the sidebar and for
+/// choosing how to draw its badge against a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefKind {
+    LocalBranch,
+    RemoteBranch,
+    Tag,
+}
+
+/// A named pointer into the graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    /// Short name, as a user would type it: `main`, `origin/main`, `v1.0.0`.
+    pub name: String,
+    pub kind: RefKind,
+    /// The commit this ultimately points at. Annotated tags are peeled, so this
+    /// is always a commit and can always be matched against a row.
+    pub target: ObjectId,
+}
+
+/// Where HEAD is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    /// The checked-out branch, or `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// The commit HEAD resolves to, or `None` on an unborn branch.
+    pub target: Option<ObjectId>,
+}
+
+pub struct Repo {
+    inner: gix::Repository,
+}
+
+impl Repo {
+    /// Open the repository at `path`, or the one containing it.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let inner = gix::discover(path).map_err(|e| match e {
+            gix::discover::Error::Discover(_) => Error::NotARepository(path.to_owned()),
+            other => Error::Open(Box::new(other)),
+        })?;
+
+        Ok(Self { inner })
+    }
+
+    /// The working tree root, or `None` for a bare repository.
+    pub fn workdir(&self) -> Option<&Path> {
+        self.inner.workdir()
+    }
+
+    pub fn head(&self) -> Result<Head, Error> {
+        let head = self.inner.head().map_err(|e| Error::Refs(e.to_string()))?;
+
+        Ok(Head {
+            branch: head.referent_name().map(|name| name.shorten().to_string()),
+            target: head.id().map(|id| id.detach()),
+        })
+    }
+
+    /// Every local branch, remote branch and tag, sorted by kind and then name.
+    pub fn refs(&self) -> Result<Vec<RefEntry>, Error> {
+        let platform = self
+            .inner
+            .references()
+            .map_err(|e| Error::Refs(e.to_string()))?;
+        let iter = platform.all().map_err(|e| Error::Refs(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for reference in iter {
+            let mut reference = match reference {
+                Ok(r) => r,
+                // A reference that races with a concurrent git command is not
+                // worth failing the whole listing over.
+                Err(_) => continue,
+            };
+
+            let name = reference.name();
+            let kind = if name.as_bstr().starts_with(b"refs/heads/") {
+                RefKind::LocalBranch
+            } else if name.as_bstr().starts_with(b"refs/remotes/") {
+                RefKind::RemoteBranch
+            } else if name.as_bstr().starts_with(b"refs/tags/") {
+                RefKind::Tag
+            } else {
+                continue;
+            };
+            let name = name.shorten().to_string();
+
+            // Peeling resolves annotated tags down to the commit they describe,
+            // and follows symbolic references.
+            let Ok(target) = reference.peel_to_id() else {
+                continue;
+            };
+
+            out.push(RefEntry {
+                name,
+                kind,
+                target: target.detach(),
+            });
+        }
+
+        out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    /// Walk history from every ref, newest first, stopping after `limit`
+    /// commits.
+    ///
+    /// The walk starts from all refs rather than just HEAD because a graph view
+    /// is there to show branches that are *not* checked out — starting at HEAD
+    /// would hide exactly the thing the user opened the app to look at.
+    pub fn history(&self, limit: usize) -> Result<Vec<Commit>, Error> {
+        let mut tips: Vec<ObjectId> = self.refs()?.into_iter().map(|r| r.target).collect();
+        if let Some(head) = self.head()?.target {
+            tips.push(head);
+        }
+        tips.sort_unstable();
+        tips.dedup();
+
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let walk = self
+            .inner
+            .rev_walk(tips)
+            .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+            ))
+            .all()
+            .map_err(|e| Error::Walk(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for info in walk.take(limit) {
+            let info = info.map_err(|e| Error::Walk(e.to_string()))?;
+            let commit = info.object().map_err(|e| Error::Walk(e.to_string()))?;
+            let commit = commit.decode().map_err(|e| Error::Walk(e.to_string()))?;
+
+            let message = commit.message();
+            let author = commit.author().map_err(|e| Error::Walk(e.to_string()))?;
+
+            out.push(Commit {
+                id: info.id,
+                parents: info.parent_ids.iter().copied().collect(),
+                summary: message.summary().to_string(),
+                body: message
+                    .body
+                    .map(|b| b.to_string().trim().to_owned())
+                    .unwrap_or_default(),
+                author_name: author.name.to_string(),
+                author_email: author.email.to_string(),
+                time: author.seconds(),
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// The paths a commit changed, relative to its first parent, sorted by path.
+    ///
+    /// Comparing against the first parent is what makes a merge show what it
+    /// brought in rather than everything that happened on both sides.
+    pub fn changes(&self, id: ObjectId) -> Result<Vec<FileChange>, Error> {
+        use gix::object::tree::diff::ChangeDetached as C;
+
+        let (old, new) = self.trees(id)?;
+        let changes = self
+            .inner
+            .diff_tree_to_tree(old.as_ref(), Some(&new), None)
+            .map_err(|e| Error::Diff(e.to_string()))?;
+
+        let mut out: Vec<FileChange> = changes
+            .into_iter()
+            .filter_map(|change| {
+                let (path, kind) = match change {
+                    C::Addition {
+                        location,
+                        entry_mode,
+                        ..
+                    } => {
+                        // Directories surface as their own entries; the files
+                        // inside them are listed separately, so showing both
+                        // would double up the list.
+                        if entry_mode.is_tree() {
+                            return None;
+                        }
+                        (location, ChangeKind::Added)
+                    }
+                    C::Deletion {
+                        location,
+                        entry_mode,
+                        ..
+                    } => {
+                        if entry_mode.is_tree() {
+                            return None;
+                        }
+                        (location, ChangeKind::Deleted)
+                    }
+                    C::Modification { location, .. } => (location, ChangeKind::Modified),
+                    C::Rewrite {
+                        location,
+                        source_location,
+                        ..
+                    } => (
+                        location,
+                        ChangeKind::Renamed {
+                            from: source_location.to_string(),
+                        },
+                    ),
+                };
+                Some(FileChange {
+                    path: path.to_string(),
+                    kind,
+                })
+            })
+            .collect();
+
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// Diff one path in a commit against its first parent.
+    ///
+    /// A path that the commit did not touch yields an empty diff rather than an
+    /// error, so the caller can ask about any path without checking first.
+    pub fn file_diff(&self, id: ObjectId, path: &str) -> Result<FileDiff, Error> {
+        let (old, new) = self.trees(id)?;
+
+        let before = old.map(|t| self.blob_at(&t, path)).transpose()?.flatten();
+        let after = self.blob_at(&new, path)?;
+
+        let (before, after) = match (before, after) {
+            (None, None) => return Ok(FileDiff::default()),
+            (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
+        };
+        if before == after {
+            return Ok(FileDiff::default());
+        }
+
+        // git's own heuristic: a NUL byte anywhere means "do not try to render
+        // this as text".
+        if before.contains(&0) || after.contains(&0) {
+            return Ok(FileDiff {
+                lines: Vec::new(),
+                binary: true,
+            });
+        }
+
+        Ok(FileDiff {
+            lines: unified(&before, &after),
+            binary: false,
+        })
+    }
+
+    /// A commit's tree and its first parent's tree. The parent is `None` for a
+    /// root commit, which diffs against nothing.
+    fn trees(&self, id: ObjectId) -> Result<(Option<gix::Tree<'_>>, gix::Tree<'_>), Error> {
+        let commit = self
+            .inner
+            .find_commit(id)
+            .map_err(|e| Error::Diff(e.to_string()))?;
+        let new = commit.tree().map_err(|e| Error::Diff(e.to_string()))?;
+
+        let old = match commit.parent_ids().next() {
+            Some(parent) => {
+                let parent = self
+                    .inner
+                    .find_commit(parent.detach())
+                    .map_err(|e| Error::Diff(e.to_string()))?;
+                Some(parent.tree().map_err(|e| Error::Diff(e.to_string()))?)
+            }
+            None => None,
+        };
+
+        Ok((old, new))
+    }
+
+    /// Contents of `path` in `tree`, or `None` if it is absent.
+    fn blob_at(&self, tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>, Error> {
+        let Ok(Some(entry)) = tree.clone().peel_to_entry_by_path(path) else {
+            return Ok(None);
+        };
+        let object = entry.object().map_err(|e| Error::Diff(e.to_string()))?;
+        if object.kind != gix::object::Kind::Blob {
+            return Ok(None);
+        }
+
+        Ok(Some(object.data.clone()))
+    }
+}
+
+/// Render a unified diff, keeping [`CONTEXT`] lines either side of each change
+/// and a `@@` header wherever content was skipped.
+fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
+    use gix::diff::blob::{Algorithm, Diff, InternedInput, Token, sources::byte_lines};
+
+    let input = InternedInput::new(byte_lines(before), byte_lines(after));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+
+    let text = |token: Token| -> String {
+        String::from_utf8_lossy(input.interner[token])
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    };
+
+    let mut out = Vec::new();
+    let mut cursor = 0u32; // next unemitted line on the "before" side
+    for hunk in diff.hunks() {
+        let leading = hunk.before.start.saturating_sub(CONTEXT);
+        if leading > cursor || out.is_empty() && leading > 0 {
+            out.push(DiffLine::Hunk(format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.before.start + 1,
+                hunk.before.len(),
+                hunk.after.start + 1,
+                hunk.after.len(),
+            )));
+        }
+
+        for line in leading.max(cursor)..hunk.before.start {
+            out.push(DiffLine::Context(text(input.before[line as usize])));
+        }
+        for line in hunk.before.clone() {
+            out.push(DiffLine::Removed(text(input.before[line as usize])));
+        }
+        for line in hunk.after.clone() {
+            out.push(DiffLine::Added(text(input.after[line as usize])));
+        }
+
+        // Trailing context, bounded by the start of whatever comes next.
+        let trailing = (hunk.before.end + CONTEXT).min(input.before.len() as u32);
+        for line in hunk.before.end..trailing {
+            out.push(DiffLine::Context(text(input.before[line as usize])));
+        }
+        cursor = trailing;
+    }
+
+    out
+}
