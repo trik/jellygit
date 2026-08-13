@@ -13,4 +13,9 @@ gix.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+jg-graph.workspace = true
 tempfile = "3"
+
+[[example]]
+name = "walk"
+

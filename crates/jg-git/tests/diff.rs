@@ -57,6 +57,33 @@ fn changes_report_additions_modifications_and_deletions() {
     );
 }
 
+/// A tree diff reports the directories along a changed path as changed too.
+/// Those are not files and must not reach the changed-file list, or every
+/// commit in a deep tree is padded with entries nobody can open.
+#[test]
+fn directories_are_left_out_of_the_changed_file_list() {
+    let f = Fixture::empty();
+    std::fs::create_dir_all(f.path().join("src/deep/nested")).unwrap();
+    std::fs::write(f.path().join("src/deep/nested/a.txt"), "one\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+
+    std::fs::write(f.path().join("src/deep/nested/a.txt"), "two\n").unwrap();
+    std::fs::write(f.path().join("src/deep/nested/b.txt"), "new\n").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "--quiet", "-m", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let changes = repo.changes(head_of(&repo)).unwrap();
+
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["src/deep/nested/a.txt", "src/deep/nested/b.txt"],
+        "got {changes:?}"
+    );
+}
+
 #[test]
 fn changes_are_reported_against_the_first_parent_of_a_merge() {
     let f = Fixture::empty();

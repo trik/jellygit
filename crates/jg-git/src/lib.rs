@@ -257,29 +257,19 @@ impl Repo {
             .into_iter()
             .filter_map(|change| {
                 let (path, kind) = match change {
-                    C::Addition {
-                        location,
-                        entry_mode,
-                        ..
-                    } => {
-                        // Directories surface as their own entries; the files
-                        // inside them are listed separately, so showing both
-                        // would double up the list.
-                        if entry_mode.is_tree() {
-                            return None;
-                        }
-                        (location, ChangeKind::Added)
+                    // Every directory along a changed path is reported as
+                    // changed in its own right. Those are not files anyone can
+                    // open, and in a deep tree they outnumber the real entries.
+                    C::Addition { entry_mode, .. }
+                    | C::Deletion { entry_mode, .. }
+                    | C::Modification { entry_mode, .. }
+                    | C::Rewrite { entry_mode, .. }
+                        if entry_mode.is_tree() =>
+                    {
+                        return None;
                     }
-                    C::Deletion {
-                        location,
-                        entry_mode,
-                        ..
-                    } => {
-                        if entry_mode.is_tree() {
-                            return None;
-                        }
-                        (location, ChangeKind::Deleted)
-                    }
+                    C::Addition { location, .. } => (location, ChangeKind::Added),
+                    C::Deletion { location, .. } => (location, ChangeKind::Deleted),
                     C::Modification { location, .. } => (location, ChangeKind::Modified),
                     C::Rewrite {
                         location,

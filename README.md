@@ -14,12 +14,33 @@ through [gitoxide] rather than libgit2, and the UI never blocks on git.
 
 ## Status
 
-Early. The current milestone is a read-only vertical slice: open a repository,
+The first milestone is done: a read-only vertical slice. Open a repository,
 render the graph, browse commits and their diffs.
 
 - [x] `jg-graph` — lane layout for the commit graph
-- [ ] `jg-git` — history, refs and diffs over gitoxide
-- [ ] `jellygit` — the egui application
+- [x] `jg-git` — history, refs and diffs over gitoxide
+- [x] `jellygit` — the egui application
+
+Not yet: staging, committing, branching, fetch/push. Those are the next
+milestone, and will shell out to `git` rather than reimplement it.
+
+### Performance
+
+Cold, on the odoo repository (343,716 commits, 27,206 merges):
+
+| Commits read | History walk | Layout | Total  |
+| ------------ | ------------ | ------ | ------ |
+| 100,000      | 639 ms       | 42 ms  | 683 ms |
+| 343,716      | 1.99 s       | 282 ms | 2.28 s |
+
+Measure it yourself on any repository:
+
+```sh
+cargo run --release --example walk -- /path/to/repo
+```
+
+Only the rows on screen are laid out and painted, so a frame costs what the
+window is tall, not what the repository is big.
 
 ## Architecture
 
