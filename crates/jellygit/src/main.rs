@@ -2,7 +2,8 @@
 
 mod app;
 mod graph;
-mod theme;
+mod style;
+mod tokens;
 mod worker;
 
 use std::path::PathBuf;

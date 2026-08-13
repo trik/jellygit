@@ -152,13 +152,142 @@ fn a_file_diff_marks_added_and_removed_lines() {
     let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
 
     assert!(!diff.binary);
+    let texts: Vec<&str> = diff.lines.iter().map(|l| l.text()).collect();
+    assert!(texts.contains(&"beta"), "expected the old line: {texts:?}");
+    assert!(texts.contains(&"BETA"));
+    assert!(texts.contains(&"alpha"));
+
     assert!(
-        diff.lines.contains(&DiffLine::Removed("beta".into())),
-        "expected the old line: {:?}",
         diff.lines
+            .iter()
+            .any(|l| matches!(l, DiffLine::Removed { text, .. } if text == "beta"))
     );
-    assert!(diff.lines.contains(&DiffLine::Added("BETA".into())));
-    assert!(diff.lines.contains(&DiffLine::Context("alpha".into())));
+    assert!(
+        diff.lines
+            .iter()
+            .any(|l| matches!(l, DiffLine::Added { text, .. } if text == "BETA"))
+    );
+    assert!(
+        diff.lines
+            .iter()
+            .any(|l| matches!(l, DiffLine::Context { text, .. } if text == "alpha"))
+    );
+}
+
+/// The diff view puts old and new line numbers in their own columns, so every
+/// line has to know where it sits on each side.
+#[test]
+fn diff_lines_carry_their_line_numbers() {
+    let f = Fixture::empty();
+    std::fs::write(f.path().join("f.txt"), "a\nb\nc\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+
+    std::fs::write(f.path().join("f.txt"), "a\nB\nc\n").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "--quiet", "-m", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
+
+    // Numbering is 1-based, as every other diff tool prints it.
+    let first = diff
+        .lines
+        .iter()
+        .find(|l| l.text() == "a")
+        .expect("context line");
+    assert_eq!(first.old_line(), Some(1));
+    assert_eq!(first.new_line(), Some(1));
+
+    let removed = diff
+        .lines
+        .iter()
+        .find(|l| l.text() == "b")
+        .expect("removed line");
+    assert_eq!(removed.old_line(), Some(2));
+    assert_eq!(
+        removed.new_line(),
+        None,
+        "a removed line exists only on the old side"
+    );
+
+    let added = diff
+        .lines
+        .iter()
+        .find(|l| l.text() == "B")
+        .expect("added line");
+    assert_eq!(
+        added.old_line(),
+        None,
+        "an added line exists only on the new side"
+    );
+    assert_eq!(added.new_line(), Some(2));
+
+    let last = diff
+        .lines
+        .iter()
+        .find(|l| l.text() == "c")
+        .expect("trailing context");
+    assert_eq!(last.old_line(), Some(3));
+    assert_eq!(last.new_line(), Some(3));
+}
+
+/// When a change adds more lines than it removes, everything below it shifts on
+/// the new side but not the old. The two columns have to diverge accordingly.
+#[test]
+fn line_numbers_diverge_after_an_uneven_change() {
+    let f = Fixture::empty();
+    std::fs::write(f.path().join("f.txt"), "a\nb\nc\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+
+    // One line becomes three, so the tail shifts down by two.
+    std::fs::write(f.path().join("f.txt"), "a\nx\ny\nz\nc\n").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "--quiet", "-m", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
+
+    let tail = diff
+        .lines
+        .iter()
+        .find(|l| l.text() == "c")
+        .expect("trailing context");
+    assert_eq!(tail.old_line(), Some(3));
+    assert_eq!(
+        tail.new_line(),
+        Some(5),
+        "the new side shifted by the two added lines"
+    );
+}
+
+/// A hunk header belongs to neither side and must not claim a line number.
+#[test]
+fn a_hunk_header_has_no_line_numbers() {
+    let f = Fixture::empty();
+    let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(f.path().join("f.txt"), &body).unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+    std::fs::write(
+        f.path().join("f.txt"),
+        body.replace("line 50\n", "CHANGED\n"),
+    )
+    .unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "--quiet", "-m", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
+
+    let header = diff
+        .lines
+        .iter()
+        .find(|l| matches!(l, DiffLine::Hunk(_)))
+        .expect("a header");
+    assert_eq!(header.old_line(), None);
+    assert_eq!(header.new_line(), None);
 }
 
 #[test]
@@ -173,7 +302,16 @@ fn a_file_diff_of_an_added_file_is_all_additions() {
 
     assert_eq!(
         diff.lines,
-        [DiffLine::Added("one".into()), DiffLine::Added("two".into())],
+        [
+            DiffLine::Added {
+                new: 1,
+                text: "one".into()
+            },
+            DiffLine::Added {
+                new: 2,
+                text: "two".into()
+            },
+        ],
         "a new file has no context and no removals"
     );
 }
@@ -191,7 +329,13 @@ fn a_file_diff_of_a_deleted_file_is_all_removals() {
     let repo = Repo::open(f.path()).unwrap();
     let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
 
-    assert_eq!(diff.lines, [DiffLine::Removed("one".into())]);
+    assert_eq!(
+        diff.lines,
+        [DiffLine::Removed {
+            old: 1,
+            text: "one".into()
+        }]
+    );
 }
 
 #[test]

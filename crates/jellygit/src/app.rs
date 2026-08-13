@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{ChangeKind, DiffLine, FileChange, FileDiff, ObjectId, RefKind};
 
-use crate::graph::{self, Metrics};
-use crate::theme;
+use crate::graph::{self, Metrics, Node};
+use crate::style;
+use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::worker::{Loaded, Reply, Request, Worker};
 
 /// What the detail pane is showing for the selected commit.
@@ -33,11 +34,18 @@ pub struct App {
     /// Diffs already fetched for the selected commit, so that clicking back and
     /// forth between files does not go to disk again.
     diff_cache: HashMap<String, FileDiff>,
+
+    theme: Theme,
+    palette: Palette,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let theme = Theme::default();
+        let palette = Palette::new(theme);
+
+        cc.egui_ctx.set_fonts(style::fonts());
+        style::apply(&cc.egui_ctx, &palette);
 
         let ctx = cc.egui_ctx.clone();
         let worker = Worker::spawn(move || ctx.request_repaint());
@@ -56,7 +64,15 @@ impl App {
             detail: Detail::default(),
             metrics: Metrics::default(),
             diff_cache: HashMap::new(),
+            theme,
+            palette,
         }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
+        self.theme = theme;
+        self.palette = Palette::new(theme);
+        style::apply(ctx, &self.palette);
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -141,39 +157,76 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_replies();
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                if ui.button("Open repository…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.open(path);
-                }
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
 
-                if let Some(repo) = &self.repo {
-                    ui.separator();
-                    ui.label(RichText::new(repo.path.display().to_string()).strong());
-                    if let Some(branch) = &repo.head.branch {
-                        ui.label(RichText::new(format!("on {branch}")).color(theme::HEAD));
-                    } else {
-                        ui.label(RichText::new("detached HEAD").color(theme::REMOTE_BRANCH));
+        egui::Panel::top("toolbar")
+            .exact_size(chrome::TOOLBAR_H)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(space::SP_5);
+                    if ui.button("Open repository…").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.open(path);
                     }
-                    ui.label(RichText::new(format!("{} commits", repo.commits.len())).weak());
-                }
 
-                if self.opening {
-                    ui.separator();
-                    ui.spinner();
-                    ui.label("reading history…");
-                }
-                ui.add_space(4.0);
+                    if let Some(repo) = &self.repo {
+                        ui.add_space(space::SP_5);
+                        ui.label(
+                            RichText::new(repo.path.display().to_string())
+                                .font(style::medium(text::FS_13))
+                                .color(p.fg_primary),
+                        );
+                        match &repo.head.branch {
+                            Some(branch) => ui.label(
+                                RichText::new(branch)
+                                    .font(style::mono(text::FS_12))
+                                    .color(p.accent),
+                            ),
+                            None => ui.label(
+                                RichText::new("detached HEAD")
+                                    .font(style::mono(text::FS_12))
+                                    .color(p.warning),
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(format!("{} commits", repo.commits.len()))
+                                .font(style::ui(text::FS_12))
+                                .color(p.fg_muted),
+                        );
+                    }
+
+                    if self.opening {
+                        ui.add_space(space::SP_5);
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("reading history…")
+                                .font(style::ui(text::FS_12))
+                                .color(p.fg_secondary),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(space::SP_5);
+                        if ui
+                            .button(
+                                RichText::new(self.theme.toggled().label())
+                                    .font(style::ui(text::FS_12)),
+                            )
+                            .on_hover_text("Switch theme")
+                            .clicked()
+                        {
+                            self.set_theme(&ctx, self.theme.toggled());
+                        }
+                    });
+                });
             });
-        });
 
         if let Some(error) = self.error.clone() {
             egui::Panel::top("error").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(error).color(theme::REMOVED));
+                    ui.label(RichText::new(error).color(p.danger));
                     if ui.small_button("dismiss").clicked() {
                         self.error = None;
                     }
@@ -204,9 +257,14 @@ impl eframe::App for App {
 
 impl App {
     fn refs_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
         let Some(repo) = &self.repo else {
-            ui.add_space(8.0);
-            ui.label(RichText::new("No repository open.").weak());
+            ui.add_space(space::SP_4);
+            ui.label(
+                RichText::new("No repository open.")
+                    .font(style::ui(text::FS_12))
+                    .color(p.fg_muted),
+            );
             return;
         };
 
@@ -235,29 +293,30 @@ impl App {
                     continue;
                 }
 
-                ui.add_space(6.0);
-                ui.label(RichText::new(title).strong().weak());
+                ui.add_space(space::SP_5);
+                ui.label(
+                    RichText::new(title.to_uppercase())
+                        .font(style::medium(text::FS_11))
+                        .color(p.fg_muted),
+                );
+                ui.add_space(space::SP_1);
+
                 for entry in group {
                     let is_head =
                         kind == RefKind::LocalBranch && head.as_deref() == Some(&entry.name);
-                    let color = match kind {
-                        RefKind::LocalBranch if is_head => theme::HEAD,
-                        RefKind::LocalBranch => theme::LOCAL_BRANCH,
-                        RefKind::RemoteBranch => theme::REMOTE_BRANCH,
-                        RefKind::Tag => theme::TAG,
-                    };
+                    let color = ref_color(&p, kind, is_head);
 
-                    // Marked with ASCII: egui's default font has no glyph for
-                    // the obvious bullet characters, and a missing glyph draws
-                    // as a tofu box.
-                    let label = if is_head {
-                        format!("* {}", entry.name)
-                    } else {
-                        format!("  {}", entry.name)
-                    };
-                    if ui
-                        .selectable_label(false, RichText::new(label).color(color))
-                        .clicked()
+                    // Mono, and the exact name git prints — a ref is an
+                    // identifier the user will retype, not prose.
+                    let label = RichText::new(&entry.name)
+                        .font(if is_head {
+                            style::mono_bold(text::FS_12)
+                        } else {
+                            style::mono(text::FS_12)
+                        })
+                        .color(color);
+
+                    if ui.selectable_label(is_head, label).clicked()
                         && let Some(&row) = rows.get(&entry.target)
                     {
                         self.select(row);
@@ -281,10 +340,11 @@ impl App {
             return;
         }
 
+        let p = self.palette;
         let m = self.metrics;
         let rows = repo.commits.len();
         let gutter = m.width(repo.layout.lane_count);
-        let background = ui.visuals().panel_fill;
+        let background = p.bg_surface;
         let mut clicked = None;
 
         // Only the visible rows are laid out and painted. This is what keeps a
@@ -321,7 +381,26 @@ impl App {
                         graph::segments(i, row, &m, &mut segments);
                     }
                 }
-                graph::paint(&painter, &segments, origin, &theme::GRAPH, &m);
+                // Hovering a row fades every branch line but the one it sits
+                // on, so a single history can be followed down the page.
+                let focus = hover
+                    .and_then(|i| repo.layout.rows.get(i))
+                    .map(|row| row.color);
+                graph::paint(&painter, &segments, origin, &p, focus, &m);
+
+                // Fixed column edges, so the eye can scan straight down them
+                // rather than following a ragged right edge.
+                // Right to left: age, author, hash, and the summary takes what
+                // is left. Each boundary is derived from the one to its right so
+                // the columns cannot drift into each other.
+                let right = top.x + full;
+                let age_right = right - space::SP_5;
+                let age_left = age_right - AGE_W;
+                let author_left = age_left - AUTHOR_W;
+                let hash_left = author_left - HASH_W;
+                let summary_end = hash_left - space::SP_5;
+
+                let now = now();
 
                 for i in range.clone() {
                     let Some(row) = repo.layout.rows.get(i) else {
@@ -331,84 +410,93 @@ impl App {
                         continue;
                     };
                     let y = m.row_y(i) + origin.y;
+                    let selected = self.selected == Some(i);
+                    let rect = egui::Rect::from_min_size(
+                        pos2(top.x, y - m.row_height / 2.0),
+                        vec2(full, m.row_height),
+                    );
 
-                    if self.selected == Some(i) || hover == Some(i) {
-                        let fill = if self.selected == Some(i) {
-                            ui.visuals().selection.bg_fill.gamma_multiply(0.35)
-                        } else {
-                            ui.visuals().widgets.hovered.bg_fill.gamma_multiply(0.20)
-                        };
+                    // Selection is a jelly fill plus a rule inside the left
+                    // edge — never a border around the row, which would fight
+                    // the graph lines running through it.
+                    if selected {
+                        painter.rect_filled(rect, radius::XS, p.bg_selected);
                         painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                pos2(top.x, y - m.row_height / 2.0),
-                                vec2(full, m.row_height),
-                            ),
-                            2.0,
-                            fill,
+                            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                            0,
+                            p.accent,
                         );
+                    } else if hover == Some(i) {
+                        painter.rect_filled(rect, radius::XS, p.bg_hover);
                     }
 
-                    let color = theme::GRAPH[usize::from(row.color) % theme::GRAPH.len()];
+                    let color = p.lanes.get(row.color);
+                    let is_head = repo.head.target == Some(commit.id);
                     graph::paint_dot(
                         &painter,
                         pos2(m.lane_x(row.lane) + origin.x, y),
                         color,
                         background,
-                        commit.parents.len() > 1,
+                        Node::of(is_head, commit.parents.len()),
                         &m,
                     );
 
                     let mut x = top.x + gutter;
                     for entry in repo.refs_by_row.get(&i).into_iter().flatten() {
-                        let color = match entry.kind {
-                            RefKind::LocalBranch => theme::LOCAL_BRANCH,
-                            RefKind::RemoteBranch => theme::REMOTE_BRANCH,
-                            RefKind::Tag => theme::TAG,
-                        };
-                        x = badge(&painter, pos2(x, y), &entry.name, color, ui);
+                        let is_head_ref = entry.kind == RefKind::LocalBranch
+                            && repo.head.branch.as_deref() == Some(&entry.name);
+                        x = badge(
+                            &painter,
+                            pos2(x, y),
+                            &entry.name,
+                            ref_color(&p, entry.kind, is_head_ref),
+                            ui,
+                        );
                     }
 
-                    let text = ui.visuals().text_color();
-                    let weak = ui.visuals().weak_text_color();
-                    let right = top.x + full;
-
-                    // Laid out right to left so the author and date columns stay
-                    // aligned and the summary takes whatever is left.
-                    let date = format_date(commit.time);
-                    let date_at = right - 8.0;
-                    let date_width = painter
-                        .text(
-                            pos2(date_at, y),
-                            egui::Align2::RIGHT_CENTER,
-                            date,
-                            egui::TextStyle::Monospace.resolve(ui.style()),
-                            weak,
-                        )
-                        .width();
-                    let author_at = date_at - date_width - 16.0;
-                    let author_width = painter
-                        .text(
-                            pos2(author_at, y),
-                            egui::Align2::RIGHT_CENTER,
-                            &commit.author_name,
-                            egui::TextStyle::Body.resolve(ui.style()),
-                            weak,
-                        )
-                        .width();
-
-                    let summary_end = author_at - author_width - 16.0;
                     painter
                         .with_clip_rect(egui::Rect::from_min_max(
-                            pos2(x, y - m.row_height),
-                            pos2(summary_end, y + m.row_height),
+                            pos2(x, rect.min.y),
+                            pos2(summary_end, rect.max.y),
                         ))
                         .text(
-                            pos2(x + 4.0, y),
+                            pos2(x + space::SP_2, y),
                             egui::Align2::LEFT_CENTER,
                             &commit.summary,
-                            egui::TextStyle::Body.resolve(ui.style()),
-                            text,
+                            style::ui(text::FS_13),
+                            p.fg_primary,
                         );
+
+                    painter.text(
+                        pos2(hash_left, y),
+                        egui::Align2::LEFT_CENTER,
+                        short_hash(&commit.id),
+                        style::mono(text::FS_11),
+                        p.fg_muted,
+                    );
+
+                    // Clipped to its own column: author names are long and a
+                    // spill would run straight into the age.
+                    painter
+                        .with_clip_rect(egui::Rect::from_min_max(
+                            pos2(author_left, rect.min.y),
+                            pos2(age_left - space::SP_4, rect.max.y),
+                        ))
+                        .text(
+                            pos2(author_left, y),
+                            egui::Align2::LEFT_CENTER,
+                            &commit.author_name,
+                            style::ui(text::FS_12),
+                            p.fg_secondary,
+                        );
+
+                    painter.text(
+                        pos2(age_right, y),
+                        egui::Align2::RIGHT_CENTER,
+                        format_age(commit.time, now),
+                        style::mono(text::FS_11),
+                        p.fg_muted,
+                    );
                 }
 
                 if response.clicked()
@@ -430,28 +518,34 @@ impl App {
             return;
         };
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&commit.summary).strong().size(15.0));
-        });
+        let p = self.palette;
+
+        ui.add_space(space::SP_4);
+        ui.label(
+            RichText::new(&commit.summary)
+                .font(style::semibold(text::FS_15))
+                .color(p.fg_primary),
+        );
+        ui.add_space(space::SP_1);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(commit.id.to_string()[..10].to_owned())
-                    .monospace()
-                    .color(theme::HUNK),
+                RichText::new(short_hash(&commit.id))
+                    .font(style::mono(text::FS_12))
+                    .color(p.accent),
             );
             ui.label(
-                RichText::new(format!(
-                    "{} <{}>  ·  {}",
-                    commit.author_name,
-                    commit.author_email,
-                    format_date(commit.time)
-                ))
-                .weak(),
+                RichText::new(format!("{} <{}>", commit.author_name, commit.author_email))
+                    .font(style::ui(text::FS_12))
+                    .color(p.fg_secondary),
+            );
+            ui.label(
+                RichText::new(format_date(commit.time))
+                    .font(style::mono(text::FS_11))
+                    .color(p.fg_muted),
             );
         });
         if !commit.body.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(space::SP_3);
             // Capped and scrolled: a long message would otherwise push the diff
             // down to a couple of visible lines, and the diff is what the pane
             // is for.
@@ -459,22 +553,34 @@ impl App {
                 .id_salt("body")
                 .max_height(90.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&commit.body).weak());
+                    ui.label(
+                        RichText::new(&commit.body)
+                            .font(style::ui(text::FS_12))
+                            .color(p.fg_secondary),
+                    );
                 });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(space::SP_4);
         ui.separator();
 
         let Some(changes) = self.detail.changes.clone() else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("reading changes…").weak());
+                ui.label(
+                    RichText::new("reading changes…")
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                );
             });
             return;
         };
         if changes.is_empty() {
-            ui.label(RichText::new("No file changes.").weak());
+            ui.label(
+                RichText::new("No file changes.")
+                    .font(style::ui(text::FS_12))
+                    .color(p.fg_muted),
+            );
             return;
         }
 
@@ -495,16 +601,18 @@ impl App {
 
                         for change in &changes {
                             let (mark, color) = match &change.kind {
-                                ChangeKind::Added => ("+", theme::ADDED),
-                                ChangeKind::Deleted => ("-", theme::REMOVED),
-                                ChangeKind::Modified => ("~", theme::LOCAL_BRANCH),
-                                ChangeKind::Renamed { .. } => (">", theme::TAG),
+                                ChangeKind::Added => ("+", p.success),
+                                ChangeKind::Deleted => ("-", p.danger),
+                                ChangeKind::Modified => ("~", p.info),
+                                ChangeKind::Renamed { .. } => (">", p.warning),
                             };
                             let selected = self.detail.file.as_deref() == Some(&change.path);
 
                             let label = ui.selectable_label(
                                 selected,
-                                RichText::new(format!("{mark} {}", change.path)).color(color),
+                                RichText::new(format!("{mark} {}", change.path))
+                                    .font(style::mono(text::FS_11))
+                                    .color(color),
                             );
                             let label = match &change.kind {
                                 ChangeKind::Renamed { from } => {
@@ -529,57 +637,146 @@ impl App {
     }
 
     fn diff_view(&self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let note = |ui: &mut egui::Ui, message: &str| {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.label(
+                    RichText::new(message)
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                );
+            });
+        };
+
         let Some(diff) = &self.detail.diff else {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("reading diff…").weak());
+                    ui.label(
+                        RichText::new("reading diff…")
+                            .font(style::ui(text::FS_12))
+                            .color(p.fg_muted),
+                    );
                 });
             });
             return;
         };
 
         if diff.binary {
-            ui.label(RichText::new("Binary file.").weak());
+            note(ui, "Binary file.");
             return;
         }
         if diff.lines.is_empty() {
-            ui.label(RichText::new("No textual changes.").weak());
+            note(ui, "No textual changes.");
             return;
         }
+
+        let font = style::mono(text::FS_12);
+        let row_h = (text::FS_12 * text::LH_CODE).ceil();
 
         egui::ScrollArea::both()
             .id_salt("diff")
             .auto_shrink([false, false])
-            .show_rows(
-                ui,
-                ui.text_style_height(&egui::TextStyle::Monospace),
-                diff.lines.len(),
-                |ui, range| {
-                    // One line per row: without this the enclosing `horizontal_top`
-                    // makes the whole diff flow sideways on a single line.
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            .show_rows(ui, row_h, diff.lines.len(), |ui, range| {
+                let width = ui.available_width().max(320.0);
+                let (_, painter) =
+                    ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
+                let top = painter.clip_rect().min;
 
-                        for line in &diff.lines[range] {
-                            let (prefix, text, color) = match line {
-                                DiffLine::Hunk(t) => ("", t.as_str(), theme::HUNK),
-                                DiffLine::Context(t) => {
-                                    (" ", t.as_str(), ui.visuals().weak_text_color())
-                                }
-                                DiffLine::Added(t) => ("+", t.as_str(), theme::ADDED),
-                                DiffLine::Removed(t) => ("-", t.as_str(), theme::REMOVED),
-                            };
-                            ui.label(
-                                RichText::new(format!("{prefix}{text}"))
-                                    .monospace()
-                                    .color(color),
+                for (n, line) in diff.lines[range].iter().enumerate() {
+                    let y = top.y + row_h * n as f32;
+                    let rect = egui::Rect::from_min_size(pos2(top.x, y), vec2(width, row_h));
+
+                    // A jelly fill plus a saturated stripe in the gutter, so a
+                    // change is legible on the light theme where a tinted
+                    // background alone nearly disappears.
+                    let (fill, stripe, fg) = match line {
+                        DiffLine::Added { .. } => {
+                            (Some(p.diff_add_bg), Some(p.diff_add_gutter), p.diff_add_fg)
+                        }
+                        DiffLine::Removed { .. } => {
+                            (Some(p.diff_del_bg), Some(p.diff_del_gutter), p.diff_del_fg)
+                        }
+                        DiffLine::Hunk(_) => (Some(p.bg_sunken), None, p.fg_muted),
+                        DiffLine::Context { .. } => (None, None, p.diff_ctx_fg),
+                    };
+                    if let Some(fill) = fill {
+                        painter.rect_filled(rect, 0, fill);
+                    }
+                    if let Some(stripe) = stripe {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                pos2(top.x + GUTTER_W, y),
+                                vec2(STRIPE_W, row_h),
+                            ),
+                            0,
+                            stripe,
+                        );
+                    }
+
+                    // Two line-number columns, old then new, ahead of the stripe.
+                    let number = |value: Option<u32>, x: f32| {
+                        if let Some(value) = value {
+                            painter.text(
+                                pos2(top.x + x, y + row_h / 2.0),
+                                egui::Align2::RIGHT_CENTER,
+                                value,
+                                font.clone(),
+                                p.fg_muted,
                             );
                         }
-                    });
-                },
-            );
+                    };
+                    number(line.old_line(), NUMBER_W);
+                    number(line.new_line(), GUTTER_W - space::SP_2);
+
+                    let sign = match line {
+                        DiffLine::Added { .. } => "+",
+                        DiffLine::Removed { .. } => "-",
+                        _ => " ",
+                    };
+                    painter.text(
+                        pos2(top.x + GUTTER_W + STRIPE_W + space::SP_3, y + row_h / 2.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{sign} {}", line.text()),
+                        font.clone(),
+                        fg,
+                    );
+                }
+            });
+    }
+}
+
+/// Fixed widths for the right-hand columns of the commit list. The design
+/// system asks for fixed columns so the eye can scan down them; a ragged edge
+/// is what makes a dense list tiring to read.
+const HASH_W: f32 = 62.0;
+const AUTHOR_W: f32 = 150.0;
+const AGE_W: f32 = 44.0;
+
+/// Diff gutter: an old and a new line-number column, then the stripe that
+/// marks the change.
+const NUMBER_W: f32 = 38.0;
+const GUTTER_W: f32 = NUMBER_W * 2.0;
+const STRIPE_W: f32 = 3.0;
+
+/// Abbreviated object id, at git's default length.
+fn short_hash(id: &ObjectId) -> String {
+    id.to_string()[..7].to_owned()
+}
+
+/// Colour for a ref, taken from the lane ramp rather than the semantic one.
+///
+/// The design system is explicit about this: a red semantic colour on a branch
+/// name would make an ordinary ref read as an error. Each kind gets a fixed
+/// lane hue so the three stay tellable apart at a glance.
+fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Color32 {
+    match kind {
+        // The checked-out branch takes the brand hue; other locals are dimmed
+        // from it so the current one stands out in a long list.
+        RefKind::LocalBranch if is_head => p.lanes.get(0),
+        RefKind::LocalBranch => p.lanes.get(0).gamma_multiply(0.75),
+        RefKind::RemoteBranch => p.lanes.get(4),
+        RefKind::Tag => p.lanes.get(7),
     }
 }
 
@@ -630,9 +827,88 @@ fn format_date(seconds: i64) -> String {
     )
 }
 
+/// Age of a commit, in the compact form the commit list uses: `2h`, `3d`, `5mo`.
+///
+/// The list shows this instead of a timestamp because the useful question while
+/// scanning history is "how long ago", not "on what date" — the detail pane has
+/// the exact time for when that is the question.
+fn format_age(seconds: i64, now: i64) -> String {
+    let age = now.saturating_sub(seconds);
+    if age < 0 {
+        // Clock skew, or a commit dated in the future. Better to admit it than
+        // to render a negative age.
+        return "—".into();
+    }
+
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    // Averaged, because the column only needs to be right to a unit.
+    const MONTH: i64 = 30 * DAY;
+    const YEAR: i64 = 365 * DAY;
+
+    match age {
+        a if a < MINUTE => "now".into(),
+        a if a < HOUR => format!("{}m", a / MINUTE),
+        a if a < DAY => format!("{}h", a / HOUR),
+        a if a < MONTH => format!("{}d", a / DAY),
+        a if a < YEAR => format!("{}mo", a / MONTH),
+        a => format!("{}y", a / YEAR),
+    }
+}
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_date;
+    use super::{format_age, format_date};
+
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+
+    #[test]
+    fn ages_read_in_the_largest_useful_unit() {
+        let now = 1_000_000_000;
+
+        assert_eq!(format_age(now, now), "now");
+        assert_eq!(format_age(now - 30, now), "now");
+        assert_eq!(format_age(now - 5 * MINUTE, now), "5m");
+        assert_eq!(format_age(now - 2 * HOUR, now), "2h");
+        assert_eq!(format_age(now - 3 * DAY, now), "3d");
+        assert_eq!(format_age(now - 60 * DAY, now), "2mo");
+        assert_eq!(format_age(now - 800 * DAY, now), "2y");
+    }
+
+    /// Each unit must hand over to the next exactly at its boundary, or an
+    /// age like 59 minutes renders as "0h".
+    #[test]
+    fn units_change_over_cleanly() {
+        let now = 1_000_000_000;
+
+        assert_eq!(format_age(now - (MINUTE - 1), now), "now");
+        assert_eq!(format_age(now - MINUTE, now), "1m");
+        assert_eq!(format_age(now - (HOUR - 1), now), "59m");
+        assert_eq!(format_age(now - HOUR, now), "1h");
+        assert_eq!(format_age(now - (DAY - 1), now), "23h");
+        assert_eq!(format_age(now - DAY, now), "1d");
+    }
+
+    /// Clock skew across machines routinely produces commits dated in the
+    /// future. That must not render as a negative age.
+    #[test]
+    fn a_commit_from_the_future_does_not_render_nonsense() {
+        let now = 1_000_000_000;
+        let age = format_age(now + DAY, now);
+
+        assert!(!age.contains('-'), "got {age:?}");
+    }
 
     #[test]
     fn dates_are_formatted_in_utc() {

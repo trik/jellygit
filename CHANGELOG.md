@@ -9,6 +9,40 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The Jellygit design system**, ported to Rust as a token layer: colour ramps
+  with semantic aliases resolved per theme, a 4px spacing scale, the type ramp
+  and the chrome metrics. **Light and dark are both implemented** and switchable
+  from the toolbar.
+- Hanken Grotesk and JetBrains Mono are vendored at regular, medium, semibold
+  and bold (676 KB total, both OFL). egui cannot load fonts from a CDN and does
+  not synthesise weights, so each face is embedded and registered as its own
+  family.
+- Diff lines carry 1-based line numbers per side, so the diff view can print the
+  old and new gutter columns the design system asks for, with a jelly fill and a
+  saturated stripe marking each change.
+- The commit list gained a short-hash column and relative ages (`2h`, `5mo`),
+  laid out in fixed columns so the eye can scan down them. Selection is a jelly
+  fill plus a rule inside the left edge rather than a border around the row.
+- HEAD is drawn as a haloed node, and hovering a row fades every branch line but
+  the one it sits on.
+
+### Changed
+
+- The graph palette is now **8 lanes, not 10**, matching `tokens/graph.css`.
+  `jg_graph::PALETTE_LEN` changed accordingly.
+- Row height is 28px and lane colours come from the design system's lane ramp,
+  per theme. Ref badges take lane colours rather than semantic ones, so a branch
+  never reads as an error.
+
+### Known issues
+
+- `tokens/graph.css` states the lane ramp was chosen for distance from the diff
+  green and red, but lane 6 *is* the success green exactly (`#34D07E` dark,
+  `#17A85F` light), and on dark lane 2 sits 24 units from `--diff-del-fg`. The
+  port follows the design system as written; resolving it is a design decision.
+
+### Added
+
 - **Commit graph lane layout** (`jg-graph`). Assigns each commit a lane and
   emits the segments to paint around it, in the GitKraken shape: a commit holds
   its lane along its first-parent line, merged-in branches arrive as diagonals,

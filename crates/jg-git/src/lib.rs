@@ -45,13 +45,55 @@ pub struct FileChange {
 }
 
 /// A single rendered line of a diff. Line endings are stripped.
+///
+/// Line numbers are 1-based and carried per side: a removed line exists only on
+/// the old side and an added line only on the new one, which is what lets a
+/// viewer print the two gutter columns a unified diff needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffLine {
-    /// A `@@ … @@` header marking a jump over unchanged content.
+    /// A `@@ … @@` header marking a jump over unchanged content. Belongs to
+    /// neither side.
     Hunk(String),
-    Context(String),
-    Added(String),
-    Removed(String),
+    Context {
+        old: u32,
+        new: u32,
+        text: String,
+    },
+    Added {
+        new: u32,
+        text: String,
+    },
+    Removed {
+        old: u32,
+        text: String,
+    },
+}
+
+impl DiffLine {
+    pub fn text(&self) -> &str {
+        match self {
+            DiffLine::Hunk(text)
+            | DiffLine::Context { text, .. }
+            | DiffLine::Added { text, .. }
+            | DiffLine::Removed { text, .. } => text,
+        }
+    }
+
+    /// Position on the pre-image side, if the line exists there.
+    pub fn old_line(&self) -> Option<u32> {
+        match *self {
+            DiffLine::Context { old, .. } | DiffLine::Removed { old, .. } => Some(old),
+            _ => None,
+        }
+    }
+
+    /// Position on the post-image side, if the line exists there.
+    pub fn new_line(&self) -> Option<u32> {
+        match *self {
+            DiffLine::Context { new, .. } | DiffLine::Added { new, .. } => Some(new),
+            _ => None,
+        }
+    }
 }
 
 /// A file's diff against the commit's first parent.
@@ -379,6 +421,16 @@ fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
 
     let mut out = Vec::new();
     let mut cursor = 0u32; // next unemitted line on the "before" side
+    // How far the new side has drifted from the old. A context line's old
+    // position plus this is where the same line sits after the change.
+    let mut drift: i64 = 0;
+
+    let context = |line: u32, drift: i64, text: String| DiffLine::Context {
+        old: line + 1,
+        new: (i64::from(line) + drift + 1) as u32,
+        text,
+    };
+
     for hunk in diff.hunks() {
         let leading = hunk.before.start.saturating_sub(CONTEXT);
         if leading > cursor || out.is_empty() && leading > 0 {
@@ -392,19 +444,29 @@ fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
         }
 
         for line in leading.max(cursor)..hunk.before.start {
-            out.push(DiffLine::Context(text(input.before[line as usize])));
+            out.push(context(line, drift, text(input.before[line as usize])));
         }
         for line in hunk.before.clone() {
-            out.push(DiffLine::Removed(text(input.before[line as usize])));
+            out.push(DiffLine::Removed {
+                old: line + 1,
+                text: text(input.before[line as usize]),
+            });
         }
         for line in hunk.after.clone() {
-            out.push(DiffLine::Added(text(input.after[line as usize])));
+            out.push(DiffLine::Added {
+                new: line + 1,
+                text: text(input.after[line as usize]),
+            });
         }
+
+        // Everything below this hunk shifts on the new side by however much the
+        // hunk grew or shrank.
+        drift += hunk.after.len() as i64 - hunk.before.len() as i64;
 
         // Trailing context, bounded by the start of whatever comes next.
         let trailing = (hunk.before.end + CONTEXT).min(input.before.len() as u32);
         for line in hunk.before.end..trailing {
-            out.push(DiffLine::Context(text(input.before[line as usize])));
+            out.push(context(line, drift, text(input.before[line as usize])));
         }
         cursor = trailing;
     }

@@ -18,7 +18,7 @@ use std::hash::Hash;
 
 /// Number of distinct colours a renderer is expected to provide. Colour indices
 /// handed out by [`layout`] are already reduced modulo this.
-pub const PALETTE_LEN: u16 = 10;
+pub const PALETTE_LEN: u16 = 8;
 
 /// A line at a given horizontal position, carrying its branch colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

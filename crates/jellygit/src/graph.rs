@@ -7,6 +7,11 @@
 use egui::{Color32, Painter, Pos2, Stroke, Vec2, pos2};
 use jg_graph::Row;
 
+use crate::tokens::{LANE_COUNT, Palette, chrome, space};
+
+/// [`LANE_COUNT`] as the lane/colour indices are typed.
+const LANE_COUNT_U16: u16 = LANE_COUNT as u16;
+
 /// Sizes for one graph column. Everything scales from these, so a zoom control
 /// only has to change the numbers.
 #[derive(Clone, Copy, Debug)]
@@ -16,17 +21,23 @@ pub struct Metrics {
     /// Space to the left of the first lane.
     pub margin: f32,
     pub dot_radius: f32,
+    /// Radius of the node marking HEAD, which the design system draws haloed
+    /// and therefore larger than the rest.
+    pub head_radius: f32,
     pub line_width: f32,
 }
 
 impl Default for Metrics {
+    /// The `--graph-*` tokens. `row_height` has to equal the commit list's row
+    /// height or the nodes drift away from the rows they belong to.
     fn default() -> Self {
         Self {
-            row_height: 24.0,
-            lane_width: 14.0,
-            margin: 10.0,
-            dot_radius: 4.0,
-            line_width: 1.8,
+            row_height: chrome::ROW_H,
+            lane_width: chrome::LANE_W,
+            margin: space::SP_5,
+            dot_radius: 5.0,
+            head_radius: 6.5,
+            line_width: 2.0,
         }
     }
 }
@@ -126,14 +137,34 @@ pub fn segments(index: usize, row: &Row, m: &Metrics, out: &mut Vec<Segment>) {
 }
 
 /// Paint `segments`, offset from content space into screen space by `origin`.
+///
+/// When `focus` is set, every line not of that colour is dimmed to
+/// `palette.lane_dim`. On a history with many long-running branches that is the
+/// difference between following one line down the page and losing it in the
+/// weave.
+///
+/// Keyed on colour rather than lane index because a branch keeps its colour
+/// when it changes lane, and lane indices are recycled once a branch closes —
+/// so colour is what actually identifies a line. The cost is that colours
+/// repeat every [`crate::tokens::LANE_COUNT`] lanes, so a very wide graph can
+/// light up a second, unrelated branch.
 pub fn paint(
     painter: &Painter,
     segments: &[Segment],
     origin: Vec2,
-    palette: &[Color32],
+    palette: &Palette,
+    focus: Option<u16>,
     m: &Metrics,
 ) {
-    let color = |i: u16| palette[usize::from(i) % palette.len()];
+    let color = |i: u16| {
+        let c = palette.lanes.get(i);
+        match focus {
+            Some(focus) if focus % LANE_COUNT_U16 != i % LANE_COUNT_U16 => {
+                c.gamma_multiply(palette.lane_dim)
+            }
+            _ => c,
+        }
+    };
 
     for segment in segments {
         match *segment {
@@ -161,19 +192,54 @@ pub fn paint(
     }
 }
 
-/// Paint a commit's dot. Merges are drawn hollow so that they can be picked out
-/// at a glance without reading the message.
+/// How a commit's node is drawn, following the design system: filled for an
+/// ordinary commit, hollow for a merge, haloed for HEAD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node {
+    Commit,
+    Merge,
+    Head,
+}
+
+impl Node {
+    /// HEAD takes precedence over merge: which commit is checked out matters
+    /// more at a glance than whether it happened to have two parents.
+    pub fn of(is_head: bool, parents: usize) -> Self {
+        if is_head {
+            Node::Head
+        } else if parents > 1 {
+            Node::Merge
+        } else {
+            Node::Commit
+        }
+    }
+}
+
+/// Paint a commit's node.
 pub fn paint_dot(
     painter: &Painter,
     at: Pos2,
     color: Color32,
     background: Color32,
-    merge: bool,
+    node: Node,
     m: &Metrics,
 ) {
-    painter.circle_filled(at, m.dot_radius, color);
-    if merge {
-        painter.circle_filled(at, m.dot_radius - m.line_width, background);
+    match node {
+        Node::Commit => {
+            painter.circle_filled(at, m.dot_radius, color);
+        }
+        // Hollow: a ring of `line_width`, so a merge reads as the same weight
+        // as the lines meeting at it.
+        Node::Merge => {
+            painter.circle_filled(at, m.dot_radius, color);
+            painter.circle_filled(at, m.dot_radius - m.line_width, background);
+        }
+        // Haloed: a translucent ring outside the node, so HEAD is findable
+        // while scrolling without changing the node's own size on the lane.
+        Node::Head => {
+            painter.circle_filled(at, m.head_radius, color.gamma_multiply(0.30));
+            painter.circle_filled(at, m.dot_radius, color);
+        }
     }
 }
 
@@ -316,6 +382,50 @@ mod tests {
         segments(0, &r, &m, &mut out);
 
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_merge_is_distinguishable_from_an_ordinary_commit() {
+        assert_eq!(Node::of(false, 1), Node::Commit);
+        assert_eq!(Node::of(false, 0), Node::Commit);
+        assert_eq!(Node::of(false, 2), Node::Merge);
+    }
+
+    /// The checked-out commit is the one a user looks for while scrolling, so
+    /// it stays marked even when it is also a merge.
+    #[test]
+    fn head_outranks_merge() {
+        assert_eq!(Node::of(true, 1), Node::Head);
+        assert_eq!(Node::of(true, 2), Node::Head);
+    }
+
+    /// The halo has to sit outside the node, or it is invisible.
+    #[test]
+    fn the_head_halo_is_larger_than_the_node_it_surrounds() {
+        let m = metrics();
+        assert!(m.head_radius > m.dot_radius);
+    }
+
+    /// A hollow merge needs a ring thick enough to see; if the hole were as big
+    /// as the node, nothing would be drawn at all.
+    #[test]
+    fn a_hollow_node_still_has_a_visible_ring() {
+        let m = metrics();
+        assert!(m.dot_radius - m.line_width > 0.5);
+    }
+
+    /// Nodes must not overlap the row above or below.
+    #[test]
+    fn nodes_fit_within_their_row() {
+        let m = metrics();
+        assert!(m.head_radius * 2.0 < m.row_height);
+    }
+
+    /// The graph column must line up with the commit list, or every node drifts
+    /// away from the row it belongs to.
+    #[test]
+    fn the_row_height_matches_the_commit_list() {
+        assert_eq!(Metrics::default().row_height, crate::tokens::chrome::ROW_H);
     }
 
     #[test]
