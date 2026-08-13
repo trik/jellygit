@@ -1,0 +1,13 @@
+[package]
+name = "jg-git"
+description = "Repository access layer for jellygit: gitoxide-backed reads, git-CLI-backed writes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+gix.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "jellygit"
+description = "A fast, native git GUI with a readable branch graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "jellygit"
+path = "src/main.rs"
+
+[dependencies]
+jg-git.workspace = true
+jg-graph.workspace = true
+anyhow.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true

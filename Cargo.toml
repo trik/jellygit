@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/jg-git", "crates/jg-graph", "crates/jellygit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tdev/jellygit"
+authors = ["Marco <marco.marche.tdev@gmail.com>"]
+
+[workspace.dependencies]
+jg-git = { path = "crates/jg-git", version = "0.1.0" }
+jg-graph = { path = "crates/jg-graph", version = "0.1.0" }
+
+anyhow = "1"
+thiserror = "2"
+gix = { version = "0.86", default-features = false, features = [
+    "max-performance-safe",
+    "revision",
+    "blob-diff",
+    "status",
+] }
+egui = "0.36"
+eframe = { version = "0.36", default-features = false, features = [
+    "default_fonts",
+    "wgpu",
+    "wayland",
+    "x11",
+] }
+egui_extras = "0.36"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# A debug build that is still usable on a 100k-commit repo. Without this the
+# gix object-decode path is unbearably slow under -O0.
+[profile.dev.package."*"]
+opt-level = 2
