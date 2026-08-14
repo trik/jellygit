@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 pub use gix::ObjectId;
 
-/// Anything that can go wrong reading a repository.
+mod work;
+pub use work::{FileStatus, Status, StatusEntry};
+
+/// Anything that can go wrong reading or changing a repository.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no git repository at {0}")]
@@ -23,6 +26,22 @@ pub enum Error {
     Walk(String),
     #[error("could not diff: {0}")]
     Diff(String),
+    #[error("could not read the index: {0}")]
+    Index(String),
+    /// A git command ran and failed. `stderr` is git's own message, which is
+    /// usually the most useful thing to show.
+    #[error("{command} failed: {stderr}")]
+    Command { command: String, stderr: String },
+    #[error("could not run git: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("could not make sense of git's output: {0}")]
+    Parse(String),
+    #[error("this repository has no working tree")]
+    Bare,
+    #[error("nothing is staged")]
+    NothingStaged,
+    #[error("a commit needs a summary")]
+    EmptySummary,
 }
 
 /// How a path changed between a commit and its first parent.
@@ -345,27 +364,7 @@ impl Repo {
         let before = old.map(|t| self.blob_at(&t, path)).transpose()?.flatten();
         let after = self.blob_at(&new, path)?;
 
-        let (before, after) = match (before, after) {
-            (None, None) => return Ok(FileDiff::default()),
-            (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
-        };
-        if before == after {
-            return Ok(FileDiff::default());
-        }
-
-        // git's own heuristic: a NUL byte anywhere means "do not try to render
-        // this as text".
-        if before.contains(&0) || after.contains(&0) {
-            return Ok(FileDiff {
-                lines: Vec::new(),
-                binary: true,
-            });
-        }
-
-        Ok(FileDiff {
-            lines: unified(&before, &after),
-            binary: false,
-        })
+        Ok(diff_blobs(before, after))
     }
 
     /// A commit's tree and its first parent's tree. The parent is `None` for a
@@ -402,6 +401,34 @@ impl Repo {
         }
 
         Ok(Some(object.data.clone()))
+    }
+}
+
+/// Diff two versions of a file, either of which may be absent.
+///
+/// A path missing from both sides is not an error: callers ask about paths they
+/// have not checked, and an empty diff is the honest answer.
+fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> FileDiff {
+    let (before, after) = match (before, after) {
+        (None, None) => return FileDiff::default(),
+        (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
+    };
+    if before == after {
+        return FileDiff::default();
+    }
+
+    // git's own heuristic: a NUL byte anywhere means "do not try to render this
+    // as text".
+    if before.contains(&0) || after.contains(&0) {
+        return FileDiff {
+            lines: Vec::new(),
+            binary: true,
+        };
+    }
+
+    FileDiff {
+        lines: unified(&before, &after),
+        binary: false,
     }
 }
 

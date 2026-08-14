@@ -1,0 +1,631 @@
+//! The write path: what is in the working tree, and changing it.
+//!
+//! Everything that *mutates* a repository runs the `git` binary rather than
+//! reimplementing the operation. That is a deliberate trade: shelling out
+//! inherits credential helpers, hooks, filters, `.gitattributes`, submodule
+//! configuration and every other thing a user has already set up, and it means
+//! jellygit and the terminal in the next window can never disagree about what
+//! `git commit` means. Reads stay on gitoxide, where the speed actually
+//! matters.
+//!
+//! Reading the *status* of the working tree is shelled out too, even though it
+//! is nominally a read. It has to agree exactly with the writes above it — the
+//! same ignore rules, the same rename detection, the same index — and it is not
+//! on the hot path this project exists to fix. Blobs, trees and history stay
+//! with gitoxide.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::{Error, FileDiff, ObjectId, Repo, diff_blobs};
+
+/// How one side of a path changed: `HEAD` against the index, or the index
+/// against the file on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileStatus {
+    #[default]
+    Unmodified,
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    /// A file became a symlink, or the other way round.
+    TypeChanged,
+    /// Present on disk and unknown to git. Only ever the working-tree side.
+    Untracked,
+}
+
+impl FileStatus {
+    /// Map a porcelain status letter. `.` means "nothing happened on this side".
+    fn from_code(code: u8) -> Self {
+        match code {
+            b'A' => FileStatus::Added,
+            b'D' => FileStatus::Deleted,
+            b'R' => FileStatus::Renamed,
+            b'C' => FileStatus::Copied,
+            b'T' => FileStatus::TypeChanged,
+            // `M` is modified; `U` only appears on an unmerged path, where both
+            // sides touched the file and the entry carries `conflicted` anyway.
+            b'M' | b'U' => FileStatus::Modified,
+            _ => FileStatus::Unmodified,
+        }
+    }
+
+    /// The single letter a file list puts in its status column.
+    pub fn letter(self) -> Option<char> {
+        match self {
+            FileStatus::Unmodified => None,
+            FileStatus::Added => Some('A'),
+            FileStatus::Modified => Some('M'),
+            FileStatus::Deleted => Some('D'),
+            FileStatus::Renamed => Some('R'),
+            FileStatus::Copied => Some('C'),
+            FileStatus::TypeChanged => Some('T'),
+            FileStatus::Untracked => Some('A'),
+        }
+    }
+}
+
+/// One path in the working tree, with both halves of its state.
+///
+/// A path can be in both halves at once — staged one way and edited again
+/// since — which is why the two sides are kept apart rather than collapsed into
+/// a single status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub path: String,
+    /// `HEAD` → index: what committing right now would record.
+    pub index: FileStatus,
+    /// Index → working tree: what committing right now would leave behind.
+    pub worktree: FileStatus,
+    /// Where a rename or copy came from.
+    pub from: Option<String>,
+    /// The path is unmerged and has to be resolved before it can be committed.
+    pub conflicted: bool,
+}
+
+/// The working tree, as the commit screen sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// Every changed path, sorted, each appearing exactly once.
+    pub entries: Vec<StatusEntry>,
+}
+
+impl Status {
+    /// What a commit would contain. Unmerged paths are excluded — git will not
+    /// commit them, and neither should the button.
+    pub fn staged(&self) -> impl Iterator<Item = &StatusEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.index != FileStatus::Unmodified && !e.conflicted)
+    }
+
+    /// What a commit would leave behind, conflicts included: both are things
+    /// the user still has to deal with.
+    pub fn unstaged(&self) -> impl Iterator<Item = &StatusEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.worktree != FileStatus::Unmodified || e.conflicted)
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &StatusEntry> {
+        self.entries.iter().filter(|e| e.conflicted)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.conflicts().next().is_some()
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Repo {
+    /// Everything git considers changed, from `git status --porcelain=v2`.
+    pub fn status(&self) -> Result<Status, Error> {
+        // `--untracked-files=all` lists the files inside an untracked directory
+        // rather than collapsing them into `dir/`. Collapsed entries cannot be
+        // staged or diffed individually, which is most of what this screen is
+        // for. `--no-optional-locks` keeps a background refresh from fighting
+        // with a git command the user is running in a terminal.
+        let out = self.git_bytes(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--renames",
+        ])?;
+
+        let mut entries = parse_status(&out);
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Status { entries })
+    }
+
+    /// Stage `paths` exactly as given, deletions included.
+    pub fn stage(&self, paths: &[impl AsRef<str>]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["add".to_owned(), "--all".to_owned(), "--".to_owned()];
+        args.extend(paths.iter().map(pathspec));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Stage the whole working tree.
+    pub fn stage_all(&self) -> Result<(), Error> {
+        self.git(&["add", "--all"])?;
+        Ok(())
+    }
+
+    /// Take `paths` back out of the index, leaving the files alone.
+    pub fn unstage(&self, paths: &[impl AsRef<str>]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = if self.head()?.target.is_some() {
+            vec!["reset".to_owned(), "--quiet".to_owned(), "HEAD".to_owned()]
+        } else {
+            // Nothing to reset *to* before the first commit, so drop the entry
+            // from the index instead. `--cached` keeps the file on disk.
+            vec![
+                "rm".to_owned(),
+                "--cached".to_owned(),
+                "--force".to_owned(),
+                "--quiet".to_owned(),
+                "-r".to_owned(),
+            ]
+        };
+        args.push("--".to_owned());
+        args.extend(paths.iter().map(pathspec));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Empty the index back to `HEAD`, leaving the working tree alone.
+    pub fn unstage_all(&self) -> Result<(), Error> {
+        if self.head()?.target.is_some() {
+            self.git(&["reset", "--quiet", "--mixed", "HEAD"])?;
+        } else {
+            self.git(&["read-tree", "--empty"])?;
+        }
+        Ok(())
+    }
+
+    /// Throw away the changes to `paths`, staged and unstaged alike.
+    ///
+    /// This destroys work that is in no commit. Everything above it should ask
+    /// first.
+    pub fn discard(&self, paths: &[impl AsRef<str>]) -> Result<(), Error> {
+        let status = self.status()?;
+        let born = self.head()?.target.is_some();
+
+        let (mut untracked, mut added, mut tracked) = (Vec::new(), Vec::new(), Vec::new());
+        for path in paths {
+            let path = path.as_ref();
+            let entry = status.entries.iter().find(|e| e.path == path);
+            match entry {
+                Some(e) if e.worktree == FileStatus::Untracked => untracked.push(path),
+                // A file that only exists in the index has nothing in `HEAD` to
+                // be restored from; removing it is the way back.
+                Some(e) if e.index == FileStatus::Added || !born => added.push(path),
+                _ => tracked.push(path),
+            }
+        }
+
+        for path in untracked {
+            let at = self.workdir().ok_or(Error::Bare)?.join(path);
+            match std::fs::remove_file(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if at.is_dir() => {
+                    let _ = e;
+                    std::fs::remove_dir_all(&at)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        if !added.is_empty() {
+            let mut args = vec![
+                "rm".to_owned(),
+                "--force".to_owned(),
+                "--quiet".to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(added.iter().map(pathspec));
+            self.git(&args)?;
+        }
+
+        if !tracked.is_empty() {
+            let mut args = vec![
+                "restore".to_owned(),
+                "--source=HEAD".to_owned(),
+                "--staged".to_owned(),
+                "--worktree".to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(tracked.iter().map(pathspec));
+            self.git(&args)?;
+        }
+
+        Ok(())
+    }
+
+    /// Commit what is staged, and return the commit that was written.
+    ///
+    /// `body` is passed as its own `-m`, so git puts the blank line between the
+    /// two that every tool downstream expects.
+    pub fn commit(&self, summary: &str, body: &str) -> Result<ObjectId, Error> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(Error::EmptySummary);
+        }
+        if self.status()?.staged().next().is_none() {
+            return Err(Error::NothingStaged);
+        }
+
+        let mut args = vec![
+            "commit".to_owned(),
+            "--quiet".to_owned(),
+            "-m".to_owned(),
+            summary.to_owned(),
+        ];
+        let body = body.trim();
+        if !body.is_empty() {
+            args.push("-m".to_owned());
+            args.push(body.to_owned());
+        }
+        self.git(&args)?;
+
+        self.rev_parse("HEAD")
+    }
+
+    /// Create a branch at `start`, or at `HEAD`. It is not checked out.
+    pub fn create_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
+        let mut args = vec!["branch".to_owned(), name.to_owned()];
+        if let Some(start) = start {
+            args.push(start.to_owned());
+        }
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Check out a branch, tag or commit. A commit detaches `HEAD`.
+    pub fn checkout(&self, target: &str) -> Result<(), Error> {
+        // The trailing `--` settles the argument as a revision, so a branch
+        // sharing its name with a file still checks out the branch.
+        self.git(&["checkout", "--quiet", target, "--"])?;
+        Ok(())
+    }
+
+    /// Delete a branch. Without `force`, git refuses one that is not merged.
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<(), Error> {
+        let flag = if force { "-D" } else { "-d" };
+        self.git(&["branch", flag, name])?;
+        Ok(())
+    }
+
+    /// Every configured remote, by name.
+    pub fn remotes(&self) -> Result<Vec<String>, Error> {
+        Ok(self
+            .inner
+            .remote_names()
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect())
+    }
+
+    pub fn fetch(&self, remote: &str) -> Result<(), Error> {
+        self.git(&["fetch", "--quiet", remote])?;
+        Ok(())
+    }
+
+    /// Push `branch` to `remote`, optionally recording it as the upstream.
+    pub fn push(&self, remote: &str, branch: &str, set_upstream: bool) -> Result<(), Error> {
+        let mut args = vec!["push".to_owned(), "--quiet".to_owned()];
+        if set_upstream {
+            args.push("--set-upstream".to_owned());
+        }
+        args.push(remote.to_owned());
+        args.push(branch.to_owned());
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Fetch and fast-forward.
+    ///
+    /// A pull that cannot fast-forward fails instead of writing a merge commit:
+    /// merging is a decision, and one the user should make deliberately rather
+    /// than discover in their history afterwards.
+    pub fn pull(&self, remote: &str, branch: &str) -> Result<(), Error> {
+        self.git(&["fetch", "--quiet", remote, branch])?;
+        self.git(&["merge", "--ff-only", "--quiet", "FETCH_HEAD"])?;
+        Ok(())
+    }
+
+    /// What committing right now would record for `path`: `HEAD` against the
+    /// index.
+    pub fn staged_diff(&self, path: &str) -> Result<FileDiff, Error> {
+        let before = match self.head()?.target {
+            Some(head) => {
+                let commit = self
+                    .inner
+                    .find_commit(head)
+                    .map_err(|e| Error::Diff(e.to_string()))?;
+                let tree = commit.tree().map_err(|e| Error::Diff(e.to_string()))?;
+                self.blob_at(&tree, path)?
+            }
+            None => None,
+        };
+
+        Ok(diff_blobs(before, self.index_blob(path)?))
+    }
+
+    /// What committing right now would leave behind for `path`: the index
+    /// against the file on disk.
+    ///
+    /// The file is compared as it is stored, without running any clean filter
+    /// git would apply on the way into the index — a `crlf` or `ident` setting
+    /// can therefore show as a difference here that a commit would not record.
+    pub fn worktree_diff(&self, path: &str) -> Result<FileDiff, Error> {
+        let at = self.workdir().ok_or(Error::Bare)?.join(path);
+        let after = match std::fs::read(&at) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        Ok(diff_blobs(self.index_blob(path)?, after))
+    }
+
+    /// Contents of `path` as it is staged, or `None` if it is not in the index.
+    fn index_blob(&self, path: &str) -> Result<Option<Vec<u8>>, Error> {
+        let index = self
+            .inner
+            .index_or_empty()
+            .map_err(|e| Error::Index(e.to_string()))?;
+        let Some(entry) = index.entry_by_path(path.into()) else {
+            return Ok(None);
+        };
+        let object = self
+            .inner
+            .find_object(entry.id)
+            .map_err(|e| Error::Index(e.to_string()))?;
+        if object.kind != gix::object::Kind::Blob {
+            return Ok(None);
+        }
+
+        Ok(Some(object.data.clone()))
+    }
+
+    fn rev_parse(&self, rev: &str) -> Result<ObjectId, Error> {
+        let out = self.git(&["rev-parse", rev])?;
+        ObjectId::from_hex(out.trim().as_bytes())
+            .map_err(|e| Error::Parse(format!("{rev} is not an object id: {e}")))
+    }
+
+    /// Run git in the working tree and hand back its stdout.
+    fn git(&self, args: &[impl AsRef<str>]) -> Result<String, Error> {
+        let out = self.git_bytes(args)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn git_bytes(&self, args: &[impl AsRef<str>]) -> Result<Vec<u8>, Error> {
+        let dir: &Path = self.workdir().ok_or(Error::Bare)?;
+        let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            // A GUI has no terminal to prompt on. Without this, a fetch needing
+            // a password blocks forever behind a prompt nobody can see;
+            // credential *helpers* still run, so configured credentials work.
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()?;
+
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(Error::Command {
+            command: format!("git {}", args.join(" ")),
+            stderr: if stderr.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            } else {
+                stderr
+            },
+        })
+    }
+}
+
+/// Quote a path so git reads it literally, relative to the repository root.
+///
+/// Without this a file genuinely called `*.rs` would be expanded as a glob and
+/// stage its neighbours instead.
+fn pathspec(path: impl AsRef<str>) -> String {
+    format!(":(literal,top){}", path.as_ref())
+}
+
+/// Parse the NUL-separated records of `git status --porcelain=v2 -z`.
+///
+/// Each record is space-separated with the path last, so the path may contain
+/// spaces and needs no unquoting: that is the whole reason for `-z`.
+fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
+    let records: Vec<&[u8]> = out.split(|b| *b == 0).filter(|r| !r.is_empty()).collect();
+
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let sides = |xy: &[u8]| match xy {
+        [x, y] => (FileStatus::from_code(*x), FileStatus::from_code(*y)),
+        _ => (FileStatus::Unmodified, FileStatus::Unmodified),
+    };
+
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < records.len() {
+        let record = records[i];
+        i += 1;
+
+        match record.first() {
+            // Ordinary change: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+            Some(b'1') => {
+                let fields: Vec<&[u8]> = record.splitn(9, |b| *b == b' ').collect();
+                if fields.len() < 9 {
+                    continue;
+                }
+                let (index, worktree) = sides(fields[1]);
+                entries.push(StatusEntry {
+                    path: text(fields[8]),
+                    index,
+                    worktree,
+                    from: None,
+                    conflicted: false,
+                });
+            }
+            // Rename or copy: same, plus a score, and the source path follows
+            // in its own record.
+            Some(b'2') => {
+                let fields: Vec<&[u8]> = record.splitn(10, |b| *b == b' ').collect();
+                let Some(source) = records.get(i) else {
+                    continue;
+                };
+                i += 1;
+                if fields.len() < 10 {
+                    continue;
+                }
+                let (index, worktree) = sides(fields[1]);
+                entries.push(StatusEntry {
+                    path: text(fields[9]),
+                    index,
+                    worktree,
+                    from: Some(text(source)),
+                    conflicted: false,
+                });
+            }
+            // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            Some(b'u') => {
+                let fields: Vec<&[u8]> = record.splitn(11, |b| *b == b' ').collect();
+                if fields.len() < 11 {
+                    continue;
+                }
+                let (index, worktree) = sides(fields[1]);
+                entries.push(StatusEntry {
+                    path: text(fields[10]),
+                    index,
+                    worktree,
+                    from: None,
+                    conflicted: true,
+                });
+            }
+            Some(b'?') => entries.push(StatusEntry {
+                path: text(&record[2..]),
+                index: FileStatus::Unmodified,
+                worktree: FileStatus::Untracked,
+                from: None,
+                conflicted: false,
+            }),
+            // `!` is an ignored path, which is not asked for, and `#` a header,
+            // which is not either.
+            _ => {}
+        }
+    }
+
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Join records the way git's `-z` output does, trailing NUL and all.
+    fn records(parts: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend_from_slice(part.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn an_ordinary_change_reads_both_sides() {
+        let out = records(&["1 M. N... 100644 100644 100644 aaaa bbbb src/main.rs"]);
+
+        let entries = parse_status(&out);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "src/main.rs");
+        assert_eq!(entries[0].index, FileStatus::Modified);
+        assert_eq!(entries[0].worktree, FileStatus::Unmodified);
+    }
+
+    #[test]
+    fn a_path_with_spaces_survives_because_it_is_last() {
+        let out = records(&["1 .M N... 100644 100644 100644 aaaa bbbb a file with spaces.txt"]);
+
+        let entries = parse_status(&out);
+
+        assert_eq!(entries[0].path, "a file with spaces.txt");
+        assert_eq!(entries[0].worktree, FileStatus::Modified);
+    }
+
+    #[test]
+    fn a_rename_consumes_the_record_that_follows_it() {
+        let out = records(&[
+            "2 R. N... 100644 100644 100644 aaaa bbbb R100 new/name.rs",
+            "old/name.rs",
+            "? afterwards.txt",
+        ]);
+
+        let entries = parse_status(&out);
+
+        assert_eq!(
+            entries.len(),
+            2,
+            "the source path is not an entry of its own"
+        );
+        assert_eq!(entries[0].path, "new/name.rs");
+        assert_eq!(entries[0].from.as_deref(), Some("old/name.rs"));
+        assert_eq!(entries[1].path, "afterwards.txt");
+    }
+
+    #[test]
+    fn an_unmerged_record_is_flagged() {
+        let out = records(&["u UU N... 100644 100644 100644 100644 aaaa bbbb cccc shared.txt"]);
+
+        let entries = parse_status(&out);
+
+        assert!(entries[0].conflicted);
+        assert_eq!(entries[0].path, "shared.txt");
+    }
+
+    #[test]
+    fn headers_and_ignored_paths_are_dropped() {
+        let out = records(&[
+            "# branch.oid aaaa",
+            "# branch.head main",
+            "! target/debug/build",
+            "? real.txt",
+        ]);
+
+        let entries = parse_status(&out);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "real.txt");
+    }
+
+    #[test]
+    fn a_truncated_record_is_skipped_rather_than_panicking() {
+        let out = records(&["1 M.", "? fine.txt"]);
+
+        let entries = parse_status(&out);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "fine.txt");
+    }
+}

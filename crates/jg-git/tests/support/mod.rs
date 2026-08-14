@@ -35,6 +35,11 @@ impl Fixture {
         f.git(&["init", "-b", "main", "--quiet"]);
         f.git(&["config", "user.name", "Test"]);
         f.git(&["config", "user.email", "test@example.com"]);
+        // The write layer runs git with the developer's own configuration, on
+        // purpose — inheriting credential helpers and hooks is why it shells out
+        // at all. Signing is the one setting that would make these tests depend
+        // on a key being present, so turn it off locally.
+        f.git(&["config", "commit.gpgsign", "false"]);
         f
     }
 
@@ -42,7 +47,39 @@ impl Fixture {
         self.dir.path()
     }
 
+    /// Open the fixture through the layer under test.
+    pub fn repo(&self) -> jg_git::Repo {
+        jg_git::Repo::open(self.path()).expect("open fixture")
+    }
+
+    pub fn write(&self, path: &str, contents: &str) {
+        let at = self.path().join(path);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(at, contents).expect("write file");
+    }
+
+    pub fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.path().join(path)).expect("read file")
+    }
+
+    pub fn exists(&self, path: &str) -> bool {
+        self.path().join(path).exists()
+    }
+
+    pub fn remove(&self, path: &str) {
+        std::fs::remove_file(self.path().join(path)).expect("remove file");
+    }
+
     pub fn git(&self, args: &[&str]) -> String {
+        self.try_git(args)
+            .unwrap_or_else(|stderr| panic!("git {args:?} failed:\n{stderr}"))
+    }
+
+    /// Run git and hand back stderr on failure, for the commands a fixture
+    /// *wants* to fail — a conflicting merge, say.
+    pub fn try_git(&self, args: &[&str]) -> Result<String, String> {
         let at = format!("@{} +0000", EPOCH + self.tick.get() * 60);
         self.tick.set(self.tick.get() + 1);
 
@@ -56,12 +93,32 @@ impl Fixture {
             .output()
             .expect("run git");
 
-        assert!(
-            out.status.success(),
-            "git {args:?} failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() {
+            Ok(stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// Give the fixture a bare repository to push to and fetch from, over the
+    /// file transport. The returned directory owns it — drop it and it is gone.
+    pub fn add_remote(&self, name: &str) -> TempDir {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let out = Command::new("git")
+            .args(["init", "--bare", "--quiet", "-b", "main"])
+            .arg(dir.path())
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git init --bare failed");
+
+        self.git(&[
+            "remote",
+            "add",
+            name,
+            dir.path().to_str().expect("utf-8 path"),
+        ]);
+        dir
     }
 
     /// Commit `message` with a file whose contents make the commit unique.
