@@ -43,6 +43,10 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Known limitations
 
+- **Pull behaviour is provisional.** A diverged branch is refused outright, with
+  nothing offered to get past it — and diverging is the common case. Whether the
+  app should rebase, offer the choice, or defer to the user's own `pull.rebase`
+  setting is still open.
 - The file lists show no per-file line counts; the design system's `FileRow`
   specifies them. They need a `--numstat` pass that is not written yet.
 - Fetch, push and pull act on the first remote configured. Choosing between

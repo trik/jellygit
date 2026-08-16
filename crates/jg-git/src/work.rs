@@ -341,6 +341,11 @@ impl Repo {
     /// A pull that cannot fast-forward fails instead of writing a merge commit:
     /// merging is a decision, and one the user should make deliberately rather
     /// than discover in their history afterwards.
+    ///
+    /// **Provisional.** Refusing is only half an answer — a diverged branch is
+    /// the common case, and there is nothing here to get past one. Whether this
+    /// should rebase, offer the choice, or defer to the user's own
+    /// `pull.rebase` is still open; see `docs/memory/project-jellygit.md`.
     pub fn pull(&self, remote: &str, branch: &str) -> Result<(), Error> {
         self.git(&["fetch", "--quiet", remote, branch])?;
         self.git(&["merge", "--ff-only", "--quiet", "FETCH_HEAD"])?;
