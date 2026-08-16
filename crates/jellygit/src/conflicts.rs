@@ -747,7 +747,11 @@ impl Conflicts {
             // One gap, between the two panels — not one after each, which is what
             // pushed the right-hand side off the edge and cut its button in half.
             ui.horizontal_top(|ui| {
-                for (n, (take, label, lines, tone, fill)) in [
+                // `column`, emphatically not `n`: shadowing the hunk index here
+                // sent every "Take theirs" to hunk 1 regardless of which hunk
+                // was clicked, and the file stayed conflicted with the screen
+                // insisting it was answered.
+                for (column, (take, label, lines, tone, fill)) in [
                     (
                         Take::Ours,
                         &hunk.ours_label,
@@ -766,7 +770,7 @@ impl Conflicts {
                 .into_iter()
                 .enumerate()
                 {
-                    if n > 0 {
+                    if column > 0 {
                         ui.add_space(space::SP_3);
                     }
                     ui.allocate_ui_with_layout(
@@ -848,8 +852,13 @@ impl Conflicts {
 
     /// Record a choice and write the file back with it.
     fn take(&mut self, path: &str, n: usize, take: Take) -> Action {
-        if self.takes.len() <= n {
-            self.takes.resize(n + 1, None);
+        // The answers are sized to the file by `loaded`. Growing them to fit an
+        // index from somewhere else would leave a slot no hunk can ever fill,
+        // and an answer set longer than the file reads downstream as "still
+        // unresolved" — the file stays conflicted with nothing on screen
+        // admitting it. Refusing keeps the two in step.
+        if n >= self.takes.len() {
+            return Action::Refresh;
         }
         // Clicking the side already taken puts the hunk back to conflicted,
         // which is the only way to undo a choice once it has reached disk.
@@ -980,6 +989,38 @@ three
 four
 >>>>>>> other
 ";
+
+    /// Answering a hunk the file does not have used to grow the answers past
+    /// the number of hunks, which reads downstream as "something is still
+    /// unanswered": the file then stays conflicted with nothing on screen to
+    /// say why. Refusing is loud by comparison.
+    #[test]
+    fn an_answer_for_a_hunk_the_file_does_not_have_is_refused() {
+        let mut c = Conflicts {
+            selected: Some("a.rs".into()),
+            ..Default::default()
+        };
+        c.loaded("a.rs", Some(parse(TWO_HUNKS)));
+
+        c.take("a.rs", 2, Take::Theirs);
+
+        assert_eq!(c.takes, vec![None, None]);
+        assert_eq!(c.answered(), 0);
+    }
+
+    #[test]
+    fn every_hunk_can_be_answered_with_either_side() {
+        let mut c = Conflicts {
+            selected: Some("a.rs".into()),
+            ..Default::default()
+        };
+        c.loaded("a.rs", Some(parse(TWO_HUNKS)));
+
+        c.take("a.rs", 0, Take::Theirs);
+        c.take("a.rs", 1, Take::Ours);
+
+        assert_eq!(c.takes, vec![Some(Take::Theirs), Some(Take::Ours)]);
+    }
 
     #[test]
     fn loading_a_file_gives_it_one_slot_per_hunk() {
