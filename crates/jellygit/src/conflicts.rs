@@ -7,7 +7,7 @@
 //! leave nothing to choose between.
 
 use egui::{Align, Layout, RichText, Sense, vec2};
-use jg_git::{ConflictFile, InProgress, Status, Take};
+use jg_git::{Block, ConflictFile, InProgress, InlineLine, Origin, Status, Take};
 
 use crate::commit::split_path;
 use crate::diff;
@@ -39,6 +39,11 @@ const PANEL_W: f32 = 300.0;
 const ROW_H: f32 = 26.0;
 /// Room kept clear for the scrollbar the hunk list grows when it is long.
 const SCROLLBAR_W: f32 = 14.0;
+/// Untouched lines kept either side of a conflict, matching what a diff shows.
+const CONTEXT: usize = 3;
+/// Line-number column of the inline view, and the stripe marking a conflict.
+const GUTTER_W: f32 = 46.0;
+const STRIPE_W: f32 = 3.0;
 
 /// Everything one hunk needs to draw itself, gathered so the call site reads
 /// as a description rather than a row of positional arguments.
@@ -53,6 +58,28 @@ struct Hunk<'a> {
     busy: bool,
 }
 
+/// How the selected file is laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileView {
+    /// Each conflict on its own, both sides next to each other.
+    #[default]
+    SideBySide,
+    /// The whole file in one column, conflicts highlighted in place.
+    Inline,
+}
+
+/// The two views of the selected file, rebuilt only when something changes.
+///
+/// The inline view is the whole file: rebuilding it every frame would mean
+/// cloning thousands of lines sixty times a second to show the same thing.
+#[derive(Default)]
+struct Rendered {
+    blocks: Vec<Block>,
+    inline: Vec<InlineLine>,
+    /// The row each conflict starts at, for stepping between them.
+    starts: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct Conflicts {
     pub selected: Option<String>,
@@ -61,9 +88,40 @@ pub struct Conflicts {
     pub file: Option<Option<ConflictFile>>,
     /// One choice per hunk of the selected file.
     takes: Vec<Option<Take>>,
+    layout: FileView,
+    /// Which conflict the inline view is parked on.
+    current: usize,
+    /// A row to bring into view, acted on once.
+    scroll_to: Option<usize>,
+    rendered: Rendered,
 }
 
 impl Conflicts {
+    /// Rebuild both views from the file and the choices made so far.
+    fn rebuild(&mut self) {
+        let Some(Some(file)) = &self.file else {
+            self.rendered = Rendered::default();
+            return;
+        };
+
+        let inline = file.inline(&self.takes);
+        self.rendered = Rendered {
+            blocks: file.blocks(CONTEXT),
+            starts: jg_git::conflict_starts(&inline),
+            inline,
+        };
+    }
+
+    /// Step to the conflict `by` places from the current one, and scroll to it.
+    fn step(&mut self, by: isize) {
+        let total = self.rendered.starts.len();
+        if total == 0 {
+            return;
+        }
+        let next = (self.current as isize + by).rem_euclid(total as isize) as usize;
+        self.current = next;
+        self.scroll_to = Some(self.rendered.starts[next]);
+    }
     /// Take the parse for `path`, if it is still the one being shown.
     pub fn loaded(&mut self, path: &str, file: Option<ConflictFile>) {
         if self.selected.as_deref() != Some(path) {
@@ -71,6 +129,9 @@ impl Conflicts {
         }
         self.takes = vec![None; file.as_ref().map_or(0, ConflictFile::hunk_count)];
         self.file = Some(file);
+        self.current = 0;
+        self.scroll_to = None;
+        self.rebuild();
     }
 
     /// Forget a selection the working tree no longer has a conflict for.
@@ -83,6 +144,7 @@ impl Conflicts {
             self.selected = None;
             self.file = None;
             self.takes.clear();
+            self.rebuild();
         }
     }
 
@@ -379,43 +441,255 @@ impl Conflicts {
                             .clicked()
                         {
                             self.takes = vec![Some(take); total];
+                            self.rebuild();
                             action = Some(Action::Resolve {
                                 path: path.clone(),
                                 takes: self.takes.clone(),
                             });
                         }
                     }
-                });
-            });
-            ui.separator();
 
-            // Measured once, here, and handed to every hunk: asking each one
-            // for its own available width let the answer drift a few pixels
-            // down the page, so the columns neither lined up nor fitted.
-            let usable = ui.available_width() - space::SP_3 - SCROLLBAR_W;
-            let half = (usable / 2.0).max(120.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("conflict-hunks")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (n, hunk) in hunks.iter().enumerate() {
-                        let at = Hunk {
-                            p,
-                            path: &path,
-                            n,
-                            hunk,
-                            half,
-                            busy,
-                        };
-                        if let Some(a) = self.hunk(ui, at) {
-                            action = Some(a);
+                    ui.add_space(space::SP_4);
+                    for (label, layout) in [
+                        ("Inline", FileView::Inline),
+                        ("Side by side", FileView::SideBySide),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.layout == layout,
+                                RichText::new(label).font(style::ui(text::FS_11)),
+                            )
+                            .clicked()
+                        {
+                            self.layout = layout;
+                            // Arriving in the inline view should land on a
+                            // conflict, not at the top of a file that may have
+                            // hundreds of lines before the first one.
+                            if layout == FileView::Inline {
+                                self.scroll_to = self.rendered.starts.get(self.current).copied();
+                            }
                         }
                     }
                 });
+            });
+
+            if self.layout == FileView::Inline
+                && let Some(a) = self.navigator(ui, p, &path, busy)
+            {
+                action = Some(a);
+            }
+            ui.separator();
+
+            match self.layout {
+                FileView::SideBySide => {
+                    if let Some(a) = self.side_by_side(ui, p, &path, &hunks, busy) {
+                        action = Some(a);
+                    }
+                }
+                FileView::Inline => self.inline(ui, p),
+            }
         });
 
         action
+    }
+
+    /// Conflict-by-conflict, both sides next to each other, with the untouched
+    /// lines around each one for context.
+    fn side_by_side(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        path: &str,
+        hunks: &[jg_git::Hunk],
+        busy: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+
+        // Measured once, here, and handed to every hunk: asking each one for
+        // its own available width let the answer drift a few pixels down the
+        // page, so the columns neither lined up nor fitted.
+        let usable = ui.available_width() - space::SP_3 - SCROLLBAR_W;
+        let half = (usable / 2.0).max(120.0);
+        let blocks = std::mem::take(&mut self.rendered.blocks);
+
+        egui::ScrollArea::vertical()
+            .id_salt("conflict-hunks")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for block in &blocks {
+                    match block {
+                        Block::Context(lines) => context_lines(ui, p, lines),
+                        Block::Elision(n) => elision(ui, p, *n),
+                        Block::Conflict(n) => {
+                            let Some(hunk) = hunks.get(*n) else { continue };
+                            let at = Hunk {
+                                p,
+                                path,
+                                n: *n,
+                                hunk,
+                                half,
+                                busy,
+                            };
+                            if let Some(a) = self.hunk(ui, at) {
+                                action = Some(a);
+                            }
+                        }
+                    }
+                }
+            });
+
+        self.rendered.blocks = blocks;
+        action
+    }
+
+    /// Stepping between conflicts, and acting on the one currently in view.
+    fn navigator(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        path: &str,
+        busy: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+        let total = self.rendered.starts.len();
+
+        ui.horizontal(|ui| {
+            let enabled = total > 1;
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("↑").font(style::mono(text::FS_12))),
+                )
+                .on_hover_text("Previous conflict")
+                .clicked()
+            {
+                self.step(-1);
+            }
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("↓").font(style::mono(text::FS_12))),
+                )
+                .on_hover_text("Next conflict")
+                .clicked()
+            {
+                self.step(1);
+            }
+
+            ui.label(
+                RichText::new(if total == 0 {
+                    "no conflicts left".to_owned()
+                } else {
+                    format!("conflict {} of {total}", self.current + 1)
+                })
+                .font(style::ui(text::FS_11))
+                .color(p.fg_muted),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, take) in [
+                    ("Take both", Take::Both),
+                    ("Take theirs", Take::Theirs),
+                    ("Take ours", Take::Ours),
+                ] {
+                    if ui
+                        .add_enabled(
+                            !busy && total > 0,
+                            egui::Button::new(RichText::new(label).font(style::ui(text::FS_11))),
+                        )
+                        .clicked()
+                    {
+                        action = Some(self.take(path, self.current, take));
+                    }
+                }
+            });
+        });
+
+        action
+    }
+
+    /// The whole file in one column, with each conflict tinted in place.
+    fn inline(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let font = style::mono(text::FS_12);
+        let row_h = (text::FS_12 * text::LH_CODE).ceil();
+        let lines = std::mem::take(&mut self.rendered.inline);
+
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("conflict-inline")
+            .auto_shrink([false, false]);
+        if let Some(row) = self.scroll_to.take() {
+            // A couple of rows above it, so the conflict does not sit jammed
+            // against the top edge with no lead-in.
+            let above = row.saturating_sub(2);
+            area = area.vertical_scroll_offset(above as f32 * row_h);
+        }
+
+        let mut picked = None;
+        area.show_rows(ui, row_h, lines.len(), |ui, range| {
+            let width = ui.available_width().max(320.0);
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(width, row_h * range.len() as f32), Sense::click());
+            let painter = ui.painter_at(rect);
+            let clicked = response
+                .interact_pointer_pos()
+                .filter(|_| response.clicked());
+
+            for (n, line) in lines[range.clone()].iter().enumerate() {
+                let y = rect.min.y + row_h * n as f32;
+                let row = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), vec2(width, row_h));
+
+                let (fill, fg) = match line.origin {
+                    Origin::Context => (None, p.diff_ctx_fg),
+                    Origin::Ours => (Some(p.diff_add_bg), p.diff_add_fg),
+                    Origin::Theirs => (Some(p.diff_del_bg), p.diff_del_fg),
+                    Origin::Base => (Some(p.bg_sunken), p.fg_muted),
+                };
+                if let Some(fill) = fill {
+                    painter.rect_filled(row, 0, fill);
+                }
+
+                // A stripe marks the conflict the navigator is parked on, and
+                // a resolved conflict is marked as settled rather than tinted
+                // as though it still needed an answer.
+                if let Some(index) = line.conflict {
+                    let tone = if line.resolved {
+                        p.success
+                    } else if index == self.current {
+                        p.accent
+                    } else {
+                        p.danger
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(row.min, vec2(STRIPE_W, row_h)),
+                        0,
+                        tone,
+                    );
+                    if clicked.is_some_and(|at| row.contains(at)) {
+                        picked = Some(index);
+                    }
+                }
+
+                painter.text(
+                    egui::pos2(rect.min.x + GUTTER_W, y + row_h / 2.0),
+                    egui::Align2::RIGHT_CENTER,
+                    range.start + n + 1,
+                    font.clone(),
+                    p.fg_muted,
+                );
+                painter.with_clip_rect(row).text(
+                    egui::pos2(rect.min.x + GUTTER_W + space::SP_4, y + row_h / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    line.text.trim_end_matches('\r'),
+                    font.clone(),
+                    fg,
+                );
+            }
+        });
+
+        self.rendered.inline = lines;
+        if let Some(index) = picked {
+            self.current = index;
+        }
     }
 
     fn hunk(&mut self, ui: &mut egui::Ui, at: Hunk<'_>) -> Option<Action> {
@@ -581,6 +855,8 @@ impl Conflicts {
         } else {
             Some(take)
         };
+        self.current = n;
+        self.rebuild();
 
         Action::Resolve {
             path: path.to_owned(),
@@ -633,6 +909,40 @@ impl Conflicts {
         });
         action
     }
+}
+
+/// Untouched lines around a conflict, dimmed so the conflict stays the thing
+/// the eye lands on.
+fn context_lines(ui: &mut egui::Ui, p: &Palette, lines: &[String]) {
+    let font = style::mono(text::FS_12);
+    let row_h = (text::FS_12 * text::LH_CODE).ceil();
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, row_h * lines.len() as f32), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    for (n, line) in lines.iter().enumerate() {
+        painter.text(
+            egui::pos2(rect.min.x + space::SP_4, rect.min.y + row_h * n as f32),
+            egui::Align2::LEFT_TOP,
+            line.trim_end_matches('\r'),
+            font.clone(),
+            p.diff_ctx_fg,
+        );
+    }
+}
+
+/// A stretch of untouched code that was skipped over.
+fn elision(ui: &mut egui::Ui, p: &Palette, lines: usize) {
+    ui.add_space(space::SP_2);
+    ui.horizontal(|ui| {
+        ui.add_space(space::SP_4);
+        ui.label(
+            RichText::new(format!("··· {lines} unchanged lines"))
+                .font(style::mono(text::FS_11))
+                .color(p.fg_muted),
+        );
+    });
+    ui.add_space(space::SP_2);
 }
 
 #[cfg(test)]

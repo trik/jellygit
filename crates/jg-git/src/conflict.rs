@@ -100,6 +100,56 @@ pub enum Region {
     Conflict(Box<Hunk>),
 }
 
+/// One entry of a hunk-by-hunk view of a conflicted file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// Untouched lines, kept next to a conflict for context.
+    Context(Vec<String>),
+    /// How many untouched lines were skipped over.
+    Elision(usize),
+    /// The nth conflict of the file, indexed as [`ConflictFile::render`] wants
+    /// its choices.
+    Conflict(usize),
+}
+
+/// Where a line of the inline view came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Outside any conflict.
+    Context,
+    Ours,
+    Theirs,
+    /// What both sides started from, in a `diff3`-style file.
+    Base,
+}
+
+/// One line of the whole file, tagged with where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineLine {
+    pub text: String,
+    pub origin: Origin,
+    /// Which conflict the line belongs to, for highlighting and for stepping
+    /// from one to the next.
+    pub conflict: Option<usize>,
+    /// Whether that conflict has been answered.
+    pub resolved: bool,
+}
+
+/// The row each conflict starts at, for stepping through them.
+pub fn conflict_starts(lines: &[InlineLine]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = None;
+
+    for (row, line) in lines.iter().enumerate() {
+        if line.conflict.is_some() && line.conflict != seen {
+            out.push(row);
+        }
+        seen = line.conflict;
+    }
+
+    out
+}
+
 /// A working-tree file with conflict markers in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictFile {
@@ -121,6 +171,108 @@ impl ConflictFile {
 
     pub fn hunk_count(&self) -> usize {
         self.hunks().count()
+    }
+
+    /// The file arranged for a hunk-by-hunk view: each conflict with up to
+    /// `context` untouched lines either side of it, and the stretches in
+    /// between elided.
+    ///
+    /// A run of text shorter than the context wanted on both sides of it is
+    /// emitted **once**, as a single block between the two conflicts, rather
+    /// than as the tail of one and the head of the next. Repeating those lines
+    /// would read as though the code appeared twice.
+    pub fn blocks(&self, context: usize) -> Vec<Block> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        let last = self.regions.len().saturating_sub(1);
+
+        for (i, region) in self.regions.iter().enumerate() {
+            let lines = match region {
+                Region::Conflict(_) => {
+                    out.push(Block::Conflict(index));
+                    index += 1;
+                    continue;
+                }
+                Region::Text(lines) => lines,
+            };
+
+            // Regions alternate, so a run of text has a conflict on any side it
+            // is not an end of the file on.
+            let head = if i > 0 { context } else { 0 };
+            let tail = if i < last { context } else { 0 };
+
+            if head + tail >= lines.len() {
+                if !lines.is_empty() {
+                    out.push(Block::Context(lines.clone()));
+                }
+                continue;
+            }
+
+            if head > 0 {
+                out.push(Block::Context(lines[..head].to_vec()));
+            }
+            out.push(Block::Elision(lines.len() - head - tail));
+            if tail > 0 {
+                out.push(Block::Context(lines[lines.len() - tail..].to_vec()));
+            }
+        }
+
+        out
+    }
+
+    /// The whole file as one column, with `takes[i]` applied to hunk `i`.
+    ///
+    /// An unanswered conflict contributes both sides, marked as such, so it can
+    /// be highlighted in place; an answered one contributes only what was
+    /// chosen. Reading down this is reading the file as it now stands.
+    pub fn inline(&self, takes: &[Option<Take>]) -> Vec<InlineLine> {
+        let mut out = Vec::new();
+        let mut index = 0;
+
+        for region in &self.regions {
+            let hunk = match region {
+                Region::Text(lines) => {
+                    out.extend(lines.iter().map(|text| InlineLine {
+                        text: text.clone(),
+                        origin: Origin::Context,
+                        conflict: None,
+                        resolved: false,
+                    }));
+                    continue;
+                }
+                Region::Conflict(hunk) => hunk,
+            };
+
+            let take = takes.get(index).copied().flatten();
+            let mut push = |origin: Origin, lines: &[String]| {
+                out.extend(lines.iter().map(|text| InlineLine {
+                    text: text.clone(),
+                    origin,
+                    conflict: Some(index),
+                    resolved: take.is_some(),
+                }));
+            };
+
+            match take {
+                Some(Take::Ours) => push(Origin::Ours, &hunk.ours),
+                Some(Take::Theirs) => push(Origin::Theirs, &hunk.theirs),
+                Some(Take::Both) => {
+                    push(Origin::Ours, &hunk.ours);
+                    push(Origin::Theirs, &hunk.theirs);
+                }
+                None => {
+                    push(Origin::Ours, &hunk.ours);
+                    if let Some(base) = &hunk.base {
+                        push(Origin::Base, base);
+                    }
+                    push(Origin::Theirs, &hunk.theirs);
+                }
+            }
+
+            index += 1;
+        }
+
+        out
     }
 
     /// Write the file out with `takes[i]` applied to hunk `i`.
@@ -697,5 +849,292 @@ four
         let file = parse(SIMPLE).expect("markers");
 
         assert_eq!(file.render(&[]), SIMPLE);
+    }
+
+    // ------------------------------------------------------------ context ----
+
+    /// `n` lines of filler, distinguishable so a test can say which survived.
+    fn filler(tag: &str, n: usize) -> String {
+        (1..=n)
+            .map(|i| format!("{tag}{i}\n"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn conflict(ours: &str, theirs: &str) -> String {
+        format!("<<<<<<< HEAD\n{ours}\n=======\n{theirs}\n>>>>>>> other\n")
+    }
+
+    fn context_of(blocks: &[Block]) -> Vec<String> {
+        blocks
+            .iter()
+            .flat_map(|b| match b {
+                Block::Context(lines) => lines.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_conflict_is_shown_with_the_lines_either_side_of_it() {
+        let text = format!(
+            "{}{}{}",
+            filler("before", 2),
+            conflict("ours", "theirs"),
+            filler("after", 2)
+        );
+        let file = parse(&text).expect("markers");
+
+        let blocks = file.blocks(3);
+
+        assert_eq!(
+            blocks,
+            [
+                Block::Context(vec!["before1".into(), "before2".into()]),
+                Block::Conflict(0),
+                Block::Context(vec!["after1".into(), "after2".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn far_away_lines_are_elided_rather_than_shown() {
+        let text = format!(
+            "{}{}{}",
+            filler("before", 10),
+            conflict("ours", "theirs"),
+            filler("after", 10)
+        );
+        let file = parse(&text).expect("markers");
+
+        let blocks = file.blocks(3);
+
+        assert_eq!(
+            blocks,
+            [
+                Block::Elision(7),
+                Block::Context(vec!["before8".into(), "before9".into(), "before10".into()]),
+                Block::Conflict(0),
+                Block::Context(vec!["after1".into(), "after2".into(), "after3".into()]),
+                Block::Elision(7),
+            ]
+        );
+    }
+
+    /// The refinement this exists for: a short run between two conflicts is the
+    /// trailing context of one *and* the leading context of the other. Showing
+    /// it twice would read as though the code appeared twice.
+    #[test]
+    fn lines_shared_between_two_conflicts_are_shown_once() {
+        let text = format!(
+            "{}{}{}",
+            conflict("a", "b"),
+            filler("between", 4),
+            conflict("c", "d")
+        );
+        let file = parse(&text).expect("markers");
+
+        let blocks = file.blocks(3);
+
+        assert_eq!(
+            blocks,
+            [
+                Block::Conflict(0),
+                Block::Context(vec![
+                    "between1".into(),
+                    "between2".into(),
+                    "between3".into(),
+                    "between4".into(),
+                ]),
+                Block::Conflict(1),
+            ]
+        );
+        let shown = context_of(&blocks);
+        let mut unique = shown.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(shown.len(), unique.len(), "no line may appear twice");
+    }
+
+    #[test]
+    fn a_long_run_between_two_conflicts_keeps_both_ends() {
+        let text = format!(
+            "{}{}{}",
+            conflict("a", "b"),
+            filler("between", 20),
+            conflict("c", "d")
+        );
+        let file = parse(&text).expect("markers");
+
+        let blocks = file.blocks(3);
+
+        assert_eq!(
+            blocks,
+            [
+                Block::Conflict(0),
+                Block::Context(vec![
+                    "between1".into(),
+                    "between2".into(),
+                    "between3".into()
+                ]),
+                Block::Elision(14),
+                Block::Context(vec![
+                    "between18".into(),
+                    "between19".into(),
+                    "between20".into(),
+                ]),
+                Block::Conflict(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn touching_conflicts_have_nothing_between_them() {
+        let text = format!("{}{}", conflict("a", "b"), conflict("c", "d"));
+        let file = parse(&text).expect("markers");
+
+        assert_eq!(file.blocks(3), [Block::Conflict(0), Block::Conflict(1)]);
+    }
+
+    /// Whatever is kept and whatever is elided must together account for every
+    /// untouched line: a view that quietly loses code is worse than no view.
+    #[test]
+    fn every_untouched_line_is_either_shown_or_counted() {
+        let text = format!(
+            "{}{}{}{}{}",
+            filler("a", 9),
+            conflict("x", "y"),
+            filler("b", 5),
+            conflict("p", "q"),
+            filler("c", 40)
+        );
+        let file = parse(&text).expect("markers");
+
+        for context in [0, 1, 3, 8] {
+            let blocks = file.blocks(context);
+            let accounted: usize = blocks
+                .iter()
+                .map(|b| match b {
+                    Block::Context(lines) => lines.len(),
+                    Block::Elision(n) => *n,
+                    Block::Conflict(_) => 0,
+                })
+                .sum();
+
+            assert_eq!(accounted, 9 + 5 + 40, "at context {context}");
+        }
+    }
+
+    #[test]
+    fn asking_for_no_context_leaves_only_the_conflicts() {
+        let text = format!("{}{}{}", filler("a", 4), conflict("x", "y"), filler("b", 4));
+        let file = parse(&text).expect("markers");
+
+        assert_eq!(
+            file.blocks(0),
+            [Block::Elision(4), Block::Conflict(0), Block::Elision(4)]
+        );
+    }
+
+    // ------------------------------------------------------------- inline ----
+
+    #[test]
+    fn an_unanswered_conflict_contributes_both_sides() {
+        let file = parse(SIMPLE).expect("markers");
+
+        let lines = file.inline(&[None]);
+
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.text.as_str(), l.origin, l.conflict))
+                .collect::<Vec<_>>(),
+            [
+                ("before", Origin::Context, None),
+                ("ours line", Origin::Ours, Some(0)),
+                ("theirs line", Origin::Theirs, Some(0)),
+                ("after", Origin::Context, None),
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.resolved));
+    }
+
+    #[test]
+    fn an_answered_conflict_contributes_only_what_was_chosen() {
+        let file = parse(SIMPLE).expect("markers");
+
+        let lines = file.inline(&[Some(Take::Theirs)]);
+
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["before", "theirs line", "after"]
+        );
+        assert!(lines[1].resolved);
+    }
+
+    #[test]
+    fn a_diff3_conflict_shows_what_both_sides_started_from() {
+        let text = "<<<<<<< HEAD\nours\n||||||| base\nwas\n=======\ntheirs\n>>>>>>> other\n";
+        let file = parse(text).expect("markers");
+
+        let origins: Vec<Origin> = file.inline(&[None]).iter().map(|l| l.origin).collect();
+
+        assert_eq!(origins, [Origin::Ours, Origin::Base, Origin::Theirs]);
+    }
+
+    /// The inline view and the file written to disk are two renderings of one
+    /// decision. Once every conflict is answered they must agree exactly, or
+    /// the user is reading something other than what they will commit.
+    #[test]
+    fn a_fully_answered_inline_view_matches_what_would_be_written() {
+        let text = format!(
+            "{}{}{}{}{}",
+            filler("a", 3),
+            conflict("x", "y"),
+            filler("b", 2),
+            conflict("p", "q"),
+            filler("c", 3)
+        );
+        let file = parse(&text).expect("markers");
+
+        for takes in [
+            [Some(Take::Ours), Some(Take::Theirs)],
+            [Some(Take::Both), Some(Take::Ours)],
+            [Some(Take::Theirs), Some(Take::Both)],
+        ] {
+            let inline = file.inline(&takes);
+            let text: Vec<&str> = inline.iter().map(|l| l.text.as_str()).collect();
+            let written = file.render(&takes);
+
+            assert_eq!(text.join("\n") + "\n", written, "for {takes:?}");
+        }
+    }
+
+    #[test]
+    fn conflicts_are_found_where_they_start() {
+        let text = format!(
+            "{}{}{}{}",
+            filler("a", 2),
+            conflict("x", "y"),
+            filler("b", 2),
+            conflict("p", "q")
+        );
+        let file = parse(&text).expect("markers");
+
+        let lines = file.inline(&[None, None]);
+
+        // 2 context, then ours+theirs, then 2 context, then the second.
+        assert_eq!(conflict_starts(&lines), [2, 6]);
+    }
+
+    #[test]
+    fn a_file_with_nothing_answered_still_has_one_start_per_conflict() {
+        let text = format!("{}{}", conflict("x", "y"), conflict("p", "q"));
+        let file = parse(&text).expect("markers");
+
+        let starts = conflict_starts(&file.inline(&[]));
+
+        assert_eq!(starts.len(), file.hunk_count());
+        assert_eq!(starts, [0, 2]);
     }
 }

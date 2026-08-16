@@ -13,7 +13,8 @@ pub use gix::ObjectId;
 mod conflict;
 mod work;
 pub use conflict::{
-    ConflictFile, Hunk, InProgress, Operation, Region, Take, parse as parse_conflicts,
+    Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
+    conflict_starts, parse as parse_conflicts,
 };
 pub use work::{FileStatus, Status, StatusEntry};
 

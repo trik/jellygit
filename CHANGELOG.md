@@ -29,6 +29,16 @@ The format follows [Keep a Changelog], and the project adheres to
     editor: a GUI has no terminal to open one on.
   - The screen appears when conflicts do and goes away when they are over,
     rather than sitting empty.
+  - **Each conflict is shown with the code around it**, three untouched lines
+    either side as a diff would, with the stretches between elided. A run of
+    code short enough to be the trailing context of one conflict *and* the
+    leading context of the next is shown **once**, between them — repeating it
+    would read as though the code appeared twice.
+  - **An inline view** of the whole file, conflicts tinted in place, with a
+    stripe marking which one is in hand and arrows to step between them. Both
+    views act on the same choices, so switching between them changes nothing but
+    the framing. The file is rendered when a choice changes rather than every
+    frame, so a long one costs nothing to scroll.
 
 ### Fixed
 
