@@ -121,6 +121,26 @@ impl Fixture {
         dir
     }
 
+    /// Two branches that changed the same lines, ready to collide.
+    ///
+    /// `main` is checked out with `ours`; `other` holds `theirs`. Both descend
+    /// from a common base, so merging or rebasing one onto the other conflicts
+    /// in `shared.txt` and nowhere else.
+    pub fn diverged(&self) {
+        self.write("shared.txt", "top\nbase\nbottom\n");
+        self.write("quiet.txt", "untouched\n");
+        self.git(&["add", "."]);
+        self.git(&["commit", "--quiet", "-m", "base"]);
+
+        self.git(&["checkout", "--quiet", "-b", "other"]);
+        self.write("shared.txt", "top\ntheirs\nbottom\n");
+        self.git(&["commit", "--quiet", "-am", "theirs"]);
+
+        self.git(&["checkout", "--quiet", "main"]);
+        self.write("shared.txt", "top\nours\nbottom\n");
+        self.git(&["commit", "--quiet", "-am", "ours"]);
+    }
+
     /// Commit `message` with a file whose contents make the commit unique.
     pub fn commit(&self, message: &str) -> String {
         let file = self.path().join(format!("{message}.txt"));

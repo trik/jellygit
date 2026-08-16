@@ -2,6 +2,7 @@
 
 mod app;
 mod commit;
+mod conflicts;
 mod diff;
 mod graph;
 mod style;

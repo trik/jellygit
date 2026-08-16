@@ -414,7 +414,7 @@ impl Repo {
     }
 
     /// Run git in the working tree and hand back its stdout.
-    fn git(&self, args: &[impl AsRef<str>]) -> Result<String, Error> {
+    pub(crate) fn git(&self, args: &[impl AsRef<str>]) -> Result<String, Error> {
         let out = self.git_bytes(args)?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }

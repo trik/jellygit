@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
-use jg_git::{ChangeKind, FileChange, FileDiff, ObjectId, RefKind, Status};
+use jg_git::{ChangeKind, FileChange, FileDiff, InProgress, ObjectId, RefKind, Status};
 
 use crate::commit::{Action, Changes, Side};
+use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
 use crate::style;
@@ -19,6 +20,7 @@ enum View {
     #[default]
     History,
     Changes,
+    Conflicts,
 }
 
 /// What the detail pane is showing for the selected commit.
@@ -56,7 +58,10 @@ pub struct App {
 
     /// The working tree, as of the last refresh.
     status: Option<Status>,
+    /// The merge, rebase or cherry-pick the repository is stopped in, if any.
+    in_progress: Option<InProgress>,
     changes: Changes,
+    conflicts: Conflicts,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
 
@@ -94,7 +99,9 @@ impl App {
             metrics: Metrics::default(),
             diff_cache: HashMap::new(),
             status: None,
+            in_progress: None,
             changes: Changes::default(),
+            conflicts: Conflicts::default(),
             naming_branch: None,
             theme,
             palette,
@@ -160,7 +167,12 @@ impl App {
                 }
                 Reply::Status(status) => {
                     self.changes.reconcile(&status);
+                    self.conflicts.reconcile(&status);
                     self.status = Some(status);
+                }
+                Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
+                Reply::Conflict { path, file } => {
+                    self.conflicts.loaded(&path, file.map(|f| *f));
                 }
                 Reply::WorkDiff { path, staged, diff } => {
                     // A reply for a file the user has since clicked away from
@@ -190,6 +202,28 @@ impl App {
                 }
             }
         }
+
+        // Once, after the whole batch: a refresh sends the status and the
+        // operation state as two replies, and deciding from inside either arm
+        // would be deciding on half the picture.
+        self.follow_the_conflicts();
+    }
+
+    /// Put the user on the Conflicts screen when there are conflicts, and take
+    /// them off it when there are not.
+    ///
+    /// A stopped merge is not something to leave someone to discover, and the
+    /// tab disappears once it is over — staying would strand them on an empty
+    /// screen with no way back to it.
+    fn follow_the_conflicts(&mut self) {
+        let conflicted = self.status.as_ref().is_some_and(Status::has_conflicts);
+        let stopped = conflicted || self.in_progress.is_some();
+
+        match self.view {
+            View::Changes if conflicted => self.view = View::Conflicts,
+            View::Conflicts if !stopped => self.view = View::History,
+            _ => {}
+        }
     }
 
     /// Act on what the Changes screen reported the user did.
@@ -209,6 +243,32 @@ impl App {
                 staged: selection.side == Side::Staged,
             }),
             Action::Refresh => self.worker.send(Request::Status),
+        }
+    }
+
+    /// Act on what the Conflicts screen reported the user did.
+    fn act_on_conflict(&mut self, action: conflicts::Action) {
+        match action {
+            conflicts::Action::Select(path) => self.worker.send(Request::Conflict(path)),
+            conflicts::Action::Resolve { path, takes } => {
+                // The screen holds the parse; the worker holds the repository.
+                // Sending the parse along is what lets a choice still be
+                // changed after it has been written.
+                let Some(Some(file)) = self.conflicts.file.clone() else {
+                    return;
+                };
+                self.write(Write::Resolve {
+                    path,
+                    file: Box::new(file),
+                    takes,
+                });
+            }
+            conflicts::Action::TakeFile { path, take } => {
+                self.write(Write::TakeFile { path, take })
+            }
+            conflicts::Action::Abort => self.write(Write::Abort),
+            conflicts::Action::Resume => self.write(Write::Resume),
+            conflicts::Action::Refresh => self.worker.send(Request::Status),
         }
     }
 
@@ -363,6 +423,18 @@ impl eframe::App for App {
                     self.act(action);
                 }
             }
+            View::Conflicts => {
+                let status = self.status.take();
+                let state = self.in_progress.take();
+                let action = self
+                    .conflicts
+                    .ui(ui, &p, status.as_ref(), state.as_ref(), self.busy);
+                self.status = status;
+                self.in_progress = state;
+                if let Some(action) = action {
+                    self.act_on_conflict(action);
+                }
+            }
         });
 
         self.new_branch_dialog(ui);
@@ -379,11 +451,29 @@ impl App {
             .map(|s| s.entries.len())
             .unwrap_or_default();
 
+        let conflicted = self
+            .status
+            .as_ref()
+            .map(|s| s.conflicts().count())
+            .unwrap_or_default();
+        // The screen only exists while there is something on it, or something
+        // to get out of: an empty Conflicts tab is a tab that never applies.
+        let stopped = conflicted > 0 || self.in_progress.is_some();
+
         ui.add_space(space::SP_3);
-        for (view, label) in [(View::History, "History"), (View::Changes, "Changes")] {
-            let label = match (view, pending) {
-                (View::Changes, 0) => label.to_owned(),
-                (View::Changes, n) => format!("{label}  ·  {n}"),
+        for (view, label) in [
+            (View::History, "History"),
+            (View::Changes, "Changes"),
+            (View::Conflicts, "Conflicts"),
+        ] {
+            if view == View::Conflicts && !stopped {
+                continue;
+            }
+            let label = match (view, pending, conflicted) {
+                (View::Changes, 0, _) => label.to_owned(),
+                (View::Changes, n, _) => format!("{label}  ·  {n}"),
+                (View::Conflicts, _, 0) => label.to_owned(),
+                (View::Conflicts, _, n) => format!("{label}  ·  {n}"),
                 _ => label.to_owned(),
             };
             let selected = self.view == view;
@@ -407,7 +497,7 @@ impl App {
                 self.view = view;
                 // The working tree moves under the app while it is not looking,
                 // so refresh on the way in rather than trusting what is held.
-                if view == View::Changes {
+                if view != View::History {
                     self.worker.send(Request::Status);
                 }
             }

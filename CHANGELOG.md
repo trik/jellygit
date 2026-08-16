@@ -9,6 +9,39 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Conflicts.** A stopped merge, rebase, cherry-pick or revert is now
+  recognised for what it is, shown with what it was applying and how far it got,
+  and resolvable without leaving the app.
+  - Each conflict is shown **hunk by hunk, both sides together**, with take
+    ours, take theirs and take both per hunk, and take-all for a whole file.
+    Clicking the side already taken puts the hunk back — the only way to change
+    your mind once a resolution has reached disk.
+  - Resolution works on the **markers in the working-tree file**, not the index
+    stages, so it is the same file the user's editor sees and a half-resolved
+    file stays half-resolved in both. It also allows per-hunk choices, which
+    `git checkout --ours` cannot express: that takes the whole file.
+  - A file is staged only once **every** hunk has an answer, so a partly
+    resolved file cannot be committed by accident.
+  - A conflict with no markers to choose between — a binary file, or one side
+    deleting it — offers the whole side instead.
+  - **Abort** and **Continue** for whichever operation stopped, with continue
+    held back until nothing is conflicted. `--continue` runs with a no-op
+    editor: a GUI has no terminal to open one on.
+  - The screen appears when conflicts do and goes away when they are over,
+    rather than sitting empty.
+
+### Fixed
+
+- The conflict parser keeps every marker line verbatim, so rendering a file with
+  nothing resolved returns the bytes it was read from — CRLF, spacing and all.
+  That round trip is what makes writing the file back safe, and it is the
+  property the tests are built around.
+- A stray `<<<<<<<` line — a file documenting how conflicts look, say — is
+  treated as content rather than swallowing the rest of the file, and a real
+  conflict below it is still resolvable.
+
+### Added
+
 - **The write path.** Mutations run the `git` binary rather than reimplementing
   the operation, so credential helpers, hooks, filters and `.gitattributes` keep
   working and jellygit can never disagree with the terminal in the next window.

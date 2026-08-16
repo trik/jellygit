@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 
 pub use gix::ObjectId;
 
+mod conflict;
 mod work;
+pub use conflict::{
+    ConflictFile, Hunk, InProgress, Operation, Region, Take, parse as parse_conflicts,
+};
 pub use work::{FileStatus, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.
@@ -42,6 +46,10 @@ pub enum Error {
     NothingStaged,
     #[error("a commit needs a summary")]
     EmptySummary,
+    #[error("nothing is in progress")]
+    NothingInProgress,
+    #[error("{0} is not a conflicted text file")]
+    NotConflicted(PathBuf),
 }
 
 /// How a path changed between a commit and its first parent.

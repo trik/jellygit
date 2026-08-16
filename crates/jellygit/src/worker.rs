@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use jg_git::{Commit, FileChange, FileDiff, Head, ObjectId, RefEntry, Repo, Status};
+use jg_git::{
+    Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, ObjectId, RefEntry, Repo, Status,
+    Take,
+};
 use jg_graph::Layout;
 
 /// How much history to read. Enough to cover any repository a person browses
@@ -80,6 +83,8 @@ pub enum Request {
         path: String,
         staged: bool,
     },
+    /// The markers in a conflicted file, for the Conflicts screen.
+    Conflict(String),
     Write(Write),
 }
 
@@ -117,6 +122,18 @@ pub enum Write {
         remote: String,
         branch: String,
     },
+    /// Write `takes` into the already-parsed conflicted file at `path`.
+    Resolve {
+        path: String,
+        file: Box<ConflictFile>,
+        takes: Vec<Option<Take>>,
+    },
+    TakeFile {
+        path: String,
+        take: Take,
+    },
+    Abort,
+    Resume,
 }
 
 /// What comes back.
@@ -125,6 +142,12 @@ pub enum Reply {
     Changes(ObjectId, Vec<FileChange>),
     Diff(ObjectId, String, FileDiff),
     Status(Status),
+    /// What operation, if any, the repository is stopped in the middle of.
+    InProgress(Option<Box<InProgress>>),
+    Conflict {
+        path: String,
+        file: Option<Box<ConflictFile>>,
+    },
     WorkDiff {
         path: String,
         staged: bool,
@@ -192,13 +215,11 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
     if let Request::Open(path) = request {
         match load(&path) {
             Ok((repo, loaded)) => {
-                let status = repo.status();
+                let mut refreshed = Vec::new();
+                refresh(&repo, &mut refreshed);
                 *open = Some((repo, loaded.path.clone()));
                 out.push(Reply::Opened(Box::new(loaded)));
-                match status {
-                    Ok(status) => out.push(Reply::Status(status)),
-                    Err(e) => out.push(Reply::Failed(e.to_string())),
-                }
+                out.extend(refreshed);
             }
             Err(e) => out.push(Reply::Failed(e)),
         }
@@ -225,8 +246,12 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
             Ok(diff) => out.push(Reply::Diff(id, path, diff)),
             Err(e) => out.push(Reply::Failed(e.to_string())),
         },
-        Request::Status => match repo.status() {
-            Ok(status) => out.push(Reply::Status(status)),
+        Request::Status => refresh(repo, out),
+        Request::Conflict(path) => match repo.conflict(&path) {
+            Ok(file) => out.push(Reply::Conflict {
+                path,
+                file: file.map(Box::new),
+            }),
             Err(e) => out.push(Reply::Failed(e.to_string())),
         },
         Request::WorkDiff { path, staged } => {
@@ -251,10 +276,7 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
                 }
             }
 
-            match repo.status() {
-                Ok(status) => out.push(Reply::Status(status)),
-                Err(e) => out.push(Reply::Failed(e.to_string())),
-            }
+            refresh(repo, out);
             if moves_a_ref {
                 match reload(repo, path.clone()) {
                     Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
@@ -276,7 +298,25 @@ impl Write {
                 | Write::StageAll
                 | Write::UnstageAll
                 | Write::Discard(_)
+                | Write::Resolve { .. }
+                | Write::TakeFile { .. }
         )
+    }
+}
+
+/// Read the working tree and whatever operation it is in the middle of.
+///
+/// The two always travel together: a conflict list means nothing without
+/// knowing whether it came from a merge or a rebase, and fetching them apart
+/// would let them disagree.
+fn refresh(repo: &Repo, out: &mut Vec<Reply>) {
+    match repo.status() {
+        Ok(status) => out.push(Reply::Status(status)),
+        Err(e) => out.push(Reply::Failed(e.to_string())),
+    }
+    match repo.in_progress() {
+        Ok(state) => out.push(Reply::InProgress(state.map(Box::new))),
+        Err(e) => out.push(Reply::Failed(e.to_string())),
     }
 }
 
@@ -348,6 +388,39 @@ fn perform(repo: &Repo, write: Write) -> Result<String, String> {
         Write::Pull { remote, branch } => {
             repo.pull(&remote, &branch).map_err(|e| e.to_string())?;
             format!("Pulled {branch} from {remote}")
+        }
+        Write::Resolve { path, file, takes } => {
+            let done = repo
+                .write_resolution(&path, &file, &takes)
+                .map_err(|e| e.to_string())?;
+            if done {
+                format!("Resolved {path}")
+            } else {
+                let left = takes.iter().filter(|t| t.is_none()).count();
+                format!("{} left in {path}", plural(left, "hunk", "hunks"))
+            }
+        }
+        Write::TakeFile { path, take } => {
+            repo.take_file(&path, take).map_err(|e| e.to_string())?;
+            format!("Resolved {path}")
+        }
+        Write::Abort => {
+            let what = repo
+                .in_progress()
+                .map_err(|e| e.to_string())?
+                .map(|s| s.operation.label())
+                .unwrap_or("operation");
+            repo.abort().map_err(|e| e.to_string())?;
+            format!("Aborted the {what}")
+        }
+        Write::Resume => {
+            let what = repo
+                .in_progress()
+                .map_err(|e| e.to_string())?
+                .map(|s| s.operation.label())
+                .unwrap_or("operation");
+            repo.resume().map_err(|e| e.to_string())?;
+            format!("Finished the {what}")
         }
     };
 
