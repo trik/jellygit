@@ -9,6 +9,47 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The write path.** Mutations run the `git` binary rather than reimplementing
+  the operation, so credential helpers, hooks, filters and `.gitattributes` keep
+  working and jellygit can never disagree with the terminal in the next window.
+  Working-tree status is read the same way, for the same reason: it has to agree
+  exactly with the writes above it. Blobs, trees and history stay on gitoxide.
+  - **A Changes screen**: staged and unstaged halves of the working tree, a
+    checkbox per file to move it between them, stage-all and unstage-all,
+    discard behind a confirmation, and a message box with the summary budget and
+    <kbd>⌘</kbd><kbd>↵</kbd>.
+  - Working-tree diffs, drawn by the same renderer as the commit view — `HEAD`
+    against the index for a staged file, the index against the file on disk for
+    one that is not.
+  - **Branches**: create from the selected commit or `HEAD`, check out, delete,
+    and delete-if-unmerged, from the sidebar.
+  - **Remotes**: fetch, push, and a pull that fast-forwards or fails. A pull
+    that cannot fast-forward stops rather than writing a merge commit, so a
+    merge is always a decision rather than something found in the history
+    afterwards.
+  - A status bar carrying the current branch, what is staged, what is
+    conflicted, and the last thing that happened.
+- git runs with `GIT_TERMINAL_PROMPT=0`: a GUI has no terminal to prompt on, so
+  a fetch needing a password fails visibly instead of blocking forever behind a
+  prompt nobody can see. Credential helpers still run.
+
+### Changed
+
+- The diff renderer moved out of the commit detail into its own module, so the
+  commit view and the Changes screen draw the same picture from the same code.
+- The refs sidebar is the width the design system asks for. It had been sizing
+  itself to its content, and because the labels inside truncate, it collapsed to
+  about half that and elided every branch name.
+
+### Known limitations
+
+- The file lists show no per-file line counts; the design system's `FileRow`
+  specifies them. They need a `--numstat` pass that is not written yet.
+- Fetch, push and pull act on the first remote configured. Choosing between
+  several is worth a menu once anything here has more than one.
+
+### Added
+
 - **The Jellygit design system**, ported to Rust as a token layer: colour ramps
   with semantic aliases resolved per theme, a 4px spacing scale, the type ramp
   and the chrome metrics. **Light and dark are both implemented** and switchable

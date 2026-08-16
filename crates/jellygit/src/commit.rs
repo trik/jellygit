@@ -1,0 +1,780 @@
+//! The Changes screen: the working tree, staged and not, and the commit box.
+//!
+//! The screen owns only what the user has typed and clicked. It never touches a
+//! repository: it reads a [`Status`] the worker fetched and returns an
+//! [`Action`] describing what the user asked for, which the app turns into a
+//! request. That keeps every git call on the worker thread and leaves the parts
+//! worth testing — what may be committed, how a path is shown — as plain
+//! functions.
+
+use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
+use jg_git::{FileDiff, FileStatus, Status, StatusEntry};
+
+use crate::diff;
+use crate::style;
+use crate::tokens::{Palette, radius, space, text};
+
+/// Which half of the working tree a file was picked from. The same path can be
+/// in both, with different content in each, so a selection is not a path alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Staged,
+    Unstaged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub side: Side,
+    pub path: String,
+}
+
+/// What the user asked for. The app turns these into worker requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Stage(Vec<String>),
+    Unstage(Vec<String>),
+    StageAll,
+    UnstageAll,
+    Discard(Vec<String>),
+    Commit { summary: String, body: String },
+    Select(Selection),
+    Refresh,
+}
+
+/// Why the commit button is not available. Ordered by how much it matters:
+/// a conflict has to be dealt with before anything else is worth saying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    NoRepository,
+    Conflicts,
+    NothingStaged,
+    NoSummary,
+}
+
+impl Blocked {
+    fn message(self) -> &'static str {
+        match self {
+            Blocked::NoRepository => "No repository open.",
+            Blocked::Conflicts => "Resolve the conflicts first.",
+            Blocked::NothingStaged => "Stage something to commit.",
+            Blocked::NoSummary => "A commit needs a summary.",
+        }
+    }
+}
+
+/// The length a summary is expected to stay inside, as git's own tooling
+/// assumes when it formats a log.
+pub const SUMMARY_BUDGET: usize = 72;
+
+/// Whether a commit can be made, and if not, the first reason it cannot.
+pub fn commit_blocked(status: Option<&Status>, summary: &str) -> Option<Blocked> {
+    let Some(status) = status else {
+        return Some(Blocked::NoRepository);
+    };
+    if status.has_conflicts() {
+        return Some(Blocked::Conflicts);
+    }
+    if status.staged().next().is_none() {
+        return Some(Blocked::NothingStaged);
+    }
+    if summary.trim().is_empty() {
+        return Some(Blocked::NoSummary);
+    }
+    None
+}
+
+/// Split a path into the directory to mute and the file name to keep.
+///
+/// The name is what identifies a file in a list of thirty; the directory is
+/// context. The design system asks for the two to be styled apart for exactly
+/// that reason.
+pub fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(at) => path.split_at(at + 1),
+        None => ("", path),
+    }
+}
+
+/// The letter a file list puts in its status column, for one side of the entry.
+pub fn letter(entry: &StatusEntry, side: Side) -> char {
+    if entry.conflicted {
+        return 'U';
+    }
+    let status = match side {
+        Side::Staged => entry.index,
+        Side::Unstaged => entry.worktree,
+    };
+    status.letter().unwrap_or('·')
+}
+
+/// Colour for a status letter, from the semantic ramp: this is the one place a
+/// red genuinely means "gone" rather than "error".
+pub fn status_color(p: &Palette, entry: &StatusEntry, side: Side) -> Color32 {
+    if entry.conflicted {
+        return p.danger;
+    }
+    let status = match side {
+        Side::Staged => entry.index,
+        Side::Unstaged => entry.worktree,
+    };
+    match status {
+        FileStatus::Added | FileStatus::Untracked => p.success,
+        FileStatus::Deleted => p.danger,
+        FileStatus::Renamed | FileStatus::Copied => p.info,
+        _ => p.warning,
+    }
+}
+
+const ROW_H: f32 = 26.0;
+const BOX_W: f32 = 13.0;
+const STATUS_W: f32 = 12.0;
+/// Width of the working-tree column, from the design system's commit screen.
+const PANEL_W: f32 = 340.0;
+/// Room for the message box below the file lists.
+const COMMIT_H: f32 = 176.0;
+
+#[derive(Default)]
+pub struct Changes {
+    pub summary: String,
+    pub body: String,
+    pub selection: Option<Selection>,
+    pub diff: Option<FileDiff>,
+    /// Paths waiting on a "really throw this away?" answer. Discarding is the
+    /// one action here that destroys work no commit holds.
+    pending_discard: Option<Vec<String>>,
+}
+
+impl Changes {
+    /// Clear the message box, once a commit has actually been written.
+    pub fn committed(&mut self) {
+        self.summary.clear();
+        self.body.clear();
+        self.selection = None;
+        self.diff = None;
+    }
+
+    /// Drop a selection that the working tree no longer has, so the diff pane
+    /// does not keep showing a file that has been staged away or discarded.
+    pub fn reconcile(&mut self, status: &Status) {
+        let still_there = self.selection.as_ref().is_some_and(|s| match s.side {
+            Side::Staged => status.staged().any(|e| e.path == s.path),
+            Side::Unstaged => status.unstaged().any(|e| e.path == s.path),
+        });
+        if !still_there {
+            self.selection = None;
+            self.diff = None;
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        status: Option<&Status>,
+        busy: bool,
+    ) -> Option<Action> {
+        let Some(status) = status else {
+            diff::spinner(ui, p, "reading the working tree…");
+            return None;
+        };
+
+        let mut action = None;
+        let height = ui.available_height();
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(PANEL_W, height), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(PANEL_W);
+                let list_h = (height - COMMIT_H).max(120.0);
+
+                // The working tree changes under the app — an editor saves,
+                // a build writes — and nothing tells it so. A way to ask
+                // again is not a convenience here, it is the fallback.
+                ui.horizontal(|ui| {
+                    ui.add_space(space::SP_3);
+                    ui.label(
+                        RichText::new("WORKING TREE")
+                            .font(style::semibold(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(space::SP_3);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Refresh")
+                                        .font(style::ui(text::FS_11))
+                                        .color(p.fg_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Refresh);
+                        }
+                    });
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("worktree")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let staged: Vec<&StatusEntry> = status.staged().collect();
+                        let unstaged: Vec<&StatusEntry> = status.unstaged().collect();
+
+                        if let Some(a) = self.section(ui, p, Side::Staged, &staged, busy) {
+                            action = Some(a);
+                        }
+                        if let Some(a) = self.section(ui, p, Side::Unstaged, &unstaged, busy) {
+                            action = Some(a);
+                        }
+                    });
+
+                if let Some(a) = self.message_box(ui, p, status, busy) {
+                    action = Some(a);
+                }
+            });
+
+            ui.separator();
+            self.diff_pane(ui, p);
+        });
+
+        if let Some(a) = self.confirm_discard(ui, p) {
+            action = Some(a);
+        }
+
+        action
+    }
+
+    /// One half of the working tree, with its own header and bulk action.
+    fn section(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        side: Side,
+        entries: &[&StatusEntry],
+        busy: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+        let (title, bulk, bulk_label) = match side {
+            Side::Staged => ("STAGED", Action::UnstageAll, "Unstage all"),
+            Side::Unstaged => ("UNSTAGED", Action::StageAll, "Stage all"),
+        };
+
+        let header = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(header.min, vec2(header.width(), ROW_H)),
+            0,
+            p.bg_sunken,
+        );
+        ui.horizontal(|ui| {
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(format!("{title} · {}", entries.len()))
+                    .font(style::semibold(text::FS_11))
+                    .color(p.fg_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(space::SP_3);
+                if ui
+                    .add_enabled(
+                        !busy && !entries.is_empty(),
+                        egui::Button::new(
+                            RichText::new(bulk_label)
+                                .font(style::ui(text::FS_11))
+                                .color(p.fg_secondary),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    action = Some(bulk);
+                }
+            });
+        });
+
+        if entries.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(space::SP_3);
+                ui.label(
+                    RichText::new("Nothing here.")
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                );
+            });
+            ui.add_space(space::SP_2);
+            return action;
+        }
+
+        for entry in entries {
+            if let Some(a) = self.row(ui, p, entry, side, busy) {
+                action = Some(a);
+            }
+        }
+        ui.add_space(space::SP_2);
+        action
+    }
+
+    fn row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        entry: &StatusEntry,
+        side: Side,
+        busy: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+        let painter = ui.painter_at(rect);
+
+        let selected = self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.side == side && s.path == entry.path);
+        if selected {
+            painter.rect_filled(rect, radius::XS, p.bg_selected);
+        } else if response.hovered() {
+            painter.rect_filled(rect, radius::XS, p.bg_hover);
+        }
+
+        // The checkbox is the staging control: ticked means staged, so ticking
+        // one stages it and unticking one takes it back out.
+        let box_rect = egui::Rect::from_center_size(
+            pos2(rect.min.x + space::SP_4 + BOX_W / 2.0, rect.center().y),
+            vec2(BOX_W, BOX_W),
+        );
+        let checked = side == Side::Staged;
+        if checked {
+            painter.rect_filled(box_rect, radius::XS, p.accent);
+            let tick = [
+                pos2(box_rect.min.x + 3.0, box_rect.center().y),
+                pos2(box_rect.center().x - 0.5, box_rect.max.y - 4.0),
+                pos2(box_rect.max.x - 3.0, box_rect.min.y + 4.0),
+            ];
+            painter.add(egui::Shape::line(
+                tick.to_vec(),
+                egui::Stroke::new(1.6, p.accent_fg),
+            ));
+        } else {
+            painter.rect_stroke(
+                box_rect,
+                radius::XS,
+                egui::Stroke::new(1.0, p.border_default),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let mut x = box_rect.max.x + space::SP_3;
+        painter.text(
+            pos2(x + STATUS_W / 2.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            letter(entry, side),
+            style::mono_bold(text::FS_12),
+            status_color(p, entry, side),
+        );
+        x += STATUS_W + space::SP_3;
+
+        // Paths run off the left rather than the right when they are too long:
+        // the file name is what identifies the row, and it lives at the end.
+        let end = rect.max.x - space::SP_3;
+        let font = style::mono(text::FS_12);
+        let (dir, name) = split_path(&entry.path);
+        let dir_galley = painter.layout_no_wrap(dir.to_owned(), font.clone(), p.fg_muted);
+        let name_galley = painter.layout_no_wrap(name.to_owned(), font, p.fg_primary);
+        let full = dir_galley.size().x + name_galley.size().x;
+        let mut text_x = x;
+        if full > end - x {
+            text_x = end - full;
+        }
+        let y = rect.center().y - dir_galley.size().y / 2.0;
+        let clip = painter.with_clip_rect(egui::Rect::from_min_max(
+            pos2(x, rect.min.y),
+            pos2(end, rect.max.y),
+        ));
+        clip.galley(pos2(text_x, y), dir_galley, p.fg_muted);
+        clip.galley(
+            pos2(text_x + full - name_galley.size().x, y),
+            name_galley,
+            p.fg_primary,
+        );
+
+        let hint = match &entry.from {
+            Some(from) => format!("{}\nrenamed from {from}", entry.path),
+            None => entry.path.clone(),
+        };
+        let response = response.on_hover_text(hint);
+
+        if response.clicked() {
+            let on_the_box = response
+                .interact_pointer_pos()
+                .is_some_and(|at| at.x <= box_rect.max.x + space::SP_2);
+
+            action = Some(if on_the_box && !busy {
+                let paths = vec![entry.path.clone()];
+                match side {
+                    Side::Staged => Action::Unstage(paths),
+                    Side::Unstaged => Action::Stage(paths),
+                }
+            } else {
+                let selection = Selection {
+                    side,
+                    path: entry.path.clone(),
+                };
+                self.selection = Some(selection.clone());
+                self.diff = None;
+                Action::Select(selection)
+            });
+        }
+
+        response.context_menu(|ui| {
+            if ui.button("Discard changes…").clicked() {
+                self.pending_discard = Some(vec![entry.path.clone()]);
+                ui.close();
+            }
+        });
+
+        action
+    }
+
+    fn message_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        status: &Status,
+        busy: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+
+        ui.separator();
+        ui.add_space(space::SP_3);
+
+        ui.add(
+            egui::TextEdit::singleline(&mut self.summary)
+                .desired_width(f32::INFINITY)
+                .font(style::ui(text::FS_13))
+                .hint_text("Summary"),
+        );
+        ui.add_space(space::SP_3);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.body)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3)
+                .font(style::ui(text::FS_12))
+                .hint_text("Describe what changed and why. Wrap at 72."),
+        );
+        ui.add_space(space::SP_3);
+
+        let blocked = commit_blocked(Some(status), &self.summary);
+        let staged = status.staged().count();
+
+        ui.horizontal(|ui| {
+            let over = self.summary.chars().count() > SUMMARY_BUDGET;
+            ui.label(
+                RichText::new(format!(
+                    "{} / {SUMMARY_BUDGET}",
+                    self.summary.chars().count()
+                ))
+                .font(style::mono(text::FS_11))
+                .color(if over { p.warning } else { p.fg_muted }),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = match staged {
+                    1 => "Commit 1 file".to_owned(),
+                    n => format!("Commit {n} files"),
+                };
+                let button = ui.add_enabled(
+                    blocked.is_none() && !busy,
+                    egui::Button::new(RichText::new(label).font(style::medium(text::FS_13)))
+                        .fill(p.accent),
+                );
+                if button.clicked() {
+                    action = Some(Action::Commit {
+                        summary: self.summary.trim().to_owned(),
+                        body: self.body.trim().to_owned(),
+                    });
+                }
+
+                if let Some(blocked) = blocked {
+                    ui.label(
+                        RichText::new(blocked.message())
+                            .font(style::ui(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+        });
+
+        // The same shortcut the design system puts on the button.
+        if blocked.is_none()
+            && !busy
+            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+        {
+            action = Some(Action::Commit {
+                summary: self.summary.trim().to_owned(),
+                body: self.body.trim().to_owned(),
+            });
+        }
+
+        action
+    }
+
+    fn diff_pane(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(selection) = &self.selection else {
+            diff::note(ui, p, "Pick a file to see what changed.");
+            return;
+        };
+
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&selection.path)
+                        .font(style::mono(text::FS_12))
+                        .color(p.fg_primary),
+                );
+                ui.label(
+                    RichText::new(match selection.side {
+                        Side::Staged => "staged",
+                        Side::Unstaged => "not staged",
+                    })
+                    .font(style::ui(text::FS_11))
+                    .color(p.fg_muted),
+                );
+            });
+            ui.separator();
+
+            match &self.diff {
+                Some(d) => diff::view(ui, p, "worktree-diff", d),
+                None => diff::spinner(ui, p, "reading diff…"),
+            }
+        });
+    }
+
+    /// Ask before throwing work away. This is the only action on the screen
+    /// that cannot be undone from inside git.
+    fn confirm_discard(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Action> {
+        let paths = self.pending_discard.clone()?;
+        let mut action = None;
+
+        let modal = egui::Modal::new(egui::Id::new("confirm-discard")).show(ui.ctx(), |ui| {
+            ui.set_width(360.0);
+            ui.label(
+                RichText::new("Discard changes?")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            for path in &paths {
+                ui.label(
+                    RichText::new(path)
+                        .font(style::mono(text::FS_12))
+                        .color(p.fg_secondary),
+                );
+            }
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new("This cannot be undone — the changes are in no commit.")
+                    .font(style::ui(text::FS_12))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_5);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Discard")
+                                    .font(style::medium(text::FS_13))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.danger),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::Discard(paths.clone()));
+                        self.pending_discard = None;
+                    }
+                    if ui
+                        .button(RichText::new("Cancel").font(style::ui(text::FS_13)))
+                        .clicked()
+                    {
+                        self.pending_discard = None;
+                    }
+                });
+            });
+        });
+
+        if modal.should_close() {
+            self.pending_discard = None;
+        }
+
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, index: FileStatus, worktree: FileStatus) -> StatusEntry {
+        StatusEntry {
+            path: path.into(),
+            index,
+            worktree,
+            from: None,
+            conflicted: false,
+        }
+    }
+
+    fn status(entries: Vec<StatusEntry>) -> Status {
+        Status { entries }
+    }
+
+    #[test]
+    fn a_path_splits_into_directory_and_name() {
+        assert_eq!(split_path("src/render/lane.rs"), ("src/render/", "lane.rs"));
+        assert_eq!(split_path("README.md"), ("", "README.md"));
+        assert_eq!(split_path(""), ("", ""));
+    }
+
+    /// A path ending in a slash has no name to show. It must not panic or slice
+    /// past the end.
+    #[test]
+    fn a_trailing_slash_leaves_an_empty_name() {
+        assert_eq!(split_path("target/"), ("target/", ""));
+    }
+
+    #[test]
+    fn committing_needs_something_staged_and_something_said() {
+        let nothing = status(vec![]);
+        let staged = status(vec![entry(
+            "a.rs",
+            FileStatus::Modified,
+            FileStatus::Unmodified,
+        )]);
+
+        assert_eq!(
+            commit_blocked(Some(&nothing), "a summary"),
+            Some(Blocked::NothingStaged)
+        );
+        assert_eq!(
+            commit_blocked(Some(&staged), "   "),
+            Some(Blocked::NoSummary)
+        );
+        assert_eq!(commit_blocked(Some(&staged), "a summary"), None);
+        assert_eq!(
+            commit_blocked(None, "a summary"),
+            Some(Blocked::NoRepository)
+        );
+    }
+
+    /// An unstaged edit is not something to commit, however much of it there is.
+    #[test]
+    fn an_unstaged_change_does_not_unblock_the_button() {
+        let loose = status(vec![entry(
+            "a.rs",
+            FileStatus::Unmodified,
+            FileStatus::Modified,
+        )]);
+
+        assert_eq!(
+            commit_blocked(Some(&loose), "a summary"),
+            Some(Blocked::NothingStaged)
+        );
+    }
+
+    /// Conflicts come first: a half-merged file is the thing to deal with, and
+    /// git will refuse the commit anyway.
+    #[test]
+    fn a_conflict_outranks_every_other_reason() {
+        let mut conflicted = entry("a.rs", FileStatus::Modified, FileStatus::Modified);
+        conflicted.conflicted = true;
+
+        let status = status(vec![conflicted]);
+
+        assert_eq!(commit_blocked(Some(&status), ""), Some(Blocked::Conflicts));
+    }
+
+    #[test]
+    fn each_side_of_an_entry_shows_its_own_letter() {
+        let e = entry("a.rs", FileStatus::Added, FileStatus::Modified);
+
+        assert_eq!(letter(&e, Side::Staged), 'A');
+        assert_eq!(letter(&e, Side::Unstaged), 'M');
+    }
+
+    #[test]
+    fn an_untracked_file_reads_as_an_addition() {
+        let e = entry("a.rs", FileStatus::Unmodified, FileStatus::Untracked);
+
+        assert_eq!(letter(&e, Side::Unstaged), 'A');
+    }
+
+    #[test]
+    fn a_conflict_reads_as_unmerged_on_both_sides() {
+        let mut e = entry("a.rs", FileStatus::Modified, FileStatus::Modified);
+        e.conflicted = true;
+
+        assert_eq!(letter(&e, Side::Staged), 'U');
+        assert_eq!(letter(&e, Side::Unstaged), 'U');
+    }
+
+    /// Staging a file empties it out of the unstaged list. A selection left
+    /// pointing there would show a diff of a file that is no longer in that
+    /// half.
+    #[test]
+    fn a_selection_that_moved_sides_is_dropped() {
+        let mut changes = Changes {
+            selection: Some(Selection {
+                side: Side::Unstaged,
+                path: "a.rs".into(),
+            }),
+            diff: Some(FileDiff::default()),
+            ..Default::default()
+        };
+
+        changes.reconcile(&status(vec![entry(
+            "a.rs",
+            FileStatus::Modified,
+            FileStatus::Unmodified,
+        )]));
+
+        assert_eq!(changes.selection, None);
+        assert_eq!(changes.diff, None);
+    }
+
+    #[test]
+    fn a_selection_that_is_still_there_survives() {
+        let mut changes = Changes {
+            selection: Some(Selection {
+                side: Side::Staged,
+                path: "a.rs".into(),
+            }),
+            ..Default::default()
+        };
+
+        changes.reconcile(&status(vec![entry(
+            "a.rs",
+            FileStatus::Modified,
+            FileStatus::Unmodified,
+        )]));
+
+        assert!(changes.selection.is_some());
+    }
+
+    #[test]
+    fn committing_clears_the_message() {
+        let mut changes = Changes {
+            summary: "a summary".into(),
+            body: "a body".into(),
+            ..Default::default()
+        };
+
+        changes.committed();
+
+        assert!(changes.summary.is_empty());
+        assert!(changes.body.is_empty());
+    }
+}

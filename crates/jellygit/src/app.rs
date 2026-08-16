@@ -4,12 +4,22 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
-use jg_git::{ChangeKind, DiffLine, FileChange, FileDiff, ObjectId, RefKind};
+use jg_git::{ChangeKind, FileChange, FileDiff, ObjectId, RefKind, Status};
 
+use crate::commit::{Action, Changes, Side};
+use crate::diff;
 use crate::graph::{self, Metrics, Node};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
-use crate::worker::{Loaded, Reply, Request, Worker};
+use crate::worker::{Loaded, Reply, Request, Worker, Write};
+
+/// Which screen the main area is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    History,
+    Changes,
+}
 
 /// What the detail pane is showing for the selected commit.
 #[derive(Default)]
@@ -27,13 +37,28 @@ pub struct App {
     error: Option<String>,
     /// Set between asking to open a repository and the reply arriving.
     opening: bool,
+    /// Set while a write is in flight, so a second click cannot start another
+    /// one on top of it.
+    busy: bool,
+    /// The last thing that happened, for the status bar.
+    note: Option<String>,
+    /// Whether the write in flight is a commit, so the message box is cleared
+    /// only once one is actually written.
+    committing: bool,
 
+    view: View,
     selected: Option<usize>,
     detail: Detail,
     metrics: Metrics,
     /// Diffs already fetched for the selected commit, so that clicking back and
     /// forth between files does not go to disk again.
     diff_cache: HashMap<String, FileDiff>,
+
+    /// The working tree, as of the last refresh.
+    status: Option<Status>,
+    changes: Changes,
+    /// Name being typed into the new-branch dialog, when it is open.
+    naming_branch: Option<String>,
 
     theme: Theme,
     palette: Palette,
@@ -60,13 +85,30 @@ impl App {
             repo: None,
             error: None,
             opening,
+            busy: false,
+            note: None,
+            committing: false,
+            view: View::default(),
             selected: None,
             detail: Detail::default(),
             metrics: Metrics::default(),
             diff_cache: HashMap::new(),
+            status: None,
+            changes: Changes::default(),
+            naming_branch: None,
             theme,
             palette,
         }
+    }
+
+    /// Send a write, and hold every other write off until it comes back.
+    fn write(&mut self, write: Write) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.worker.send(Request::Write(write));
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
@@ -116,11 +158,57 @@ impl App {
                         }
                     }
                 }
+                Reply::Status(status) => {
+                    self.changes.reconcile(&status);
+                    self.status = Some(status);
+                }
+                Reply::WorkDiff { path, staged, diff } => {
+                    // A reply for a file the user has since clicked away from
+                    // is stale, and would overwrite the one they are waiting on.
+                    let wanted = self
+                        .changes
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.path == path && (s.side == Side::Staged) == staged);
+                    if wanted {
+                        self.changes.diff = Some(diff);
+                    }
+                }
+                Reply::Done(note) => {
+                    self.busy = false;
+                    // Only now: a commit that git refused should leave the
+                    // message the user wrote where they can still see it.
+                    if std::mem::take(&mut self.committing) {
+                        self.changes.committed();
+                    }
+                    self.note = Some(note);
+                }
                 Reply::Failed(message) => {
                     self.opening = false;
+                    self.busy = false;
                     self.error = Some(message);
                 }
             }
+        }
+    }
+
+    /// Act on what the Changes screen reported the user did.
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Stage(paths) => self.write(Write::Stage(paths)),
+            Action::Unstage(paths) => self.write(Write::Unstage(paths)),
+            Action::StageAll => self.write(Write::StageAll),
+            Action::UnstageAll => self.write(Write::UnstageAll),
+            Action::Discard(paths) => self.write(Write::Discard(paths)),
+            Action::Commit { summary, body } => {
+                self.committing = true;
+                self.write(Write::Commit { summary, body });
+            }
+            Action::Select(selection) => self.worker.send(Request::WorkDiff {
+                path: selection.path,
+                staged: selection.side == Side::Staged,
+            }),
+            Action::Refresh => self.worker.send(Request::Status),
         }
     }
 
@@ -197,13 +285,17 @@ impl eframe::App for App {
                         );
                     }
 
-                    if self.opening {
+                    if self.opening || self.busy {
                         ui.add_space(space::SP_5);
                         ui.spinner();
                         ui.label(
-                            RichText::new("reading history…")
-                                .font(style::ui(text::FS_12))
-                                .color(p.fg_secondary),
+                            RichText::new(if self.opening {
+                                "reading history…"
+                            } else {
+                                "working…"
+                            })
+                            .font(style::ui(text::FS_12))
+                            .color(p.fg_secondary),
                         );
                     }
 
@@ -219,6 +311,8 @@ impl eframe::App for App {
                         {
                             self.set_theme(&ctx, self.theme.toggled());
                         }
+
+                        self.remote_buttons(ui);
                     });
                 });
             });
@@ -234,13 +328,23 @@ impl eframe::App for App {
             });
         }
 
+        // Sized from the design system rather than shrunk to fit: truncating
+        // labels report a tiny desired width, so a content-sized sidebar
+        // collapses to about half this and elides every branch name.
         egui::Panel::left("refs")
-            .default_size(200.0)
+            .resizable(true)
+            .default_size(chrome::SIDEBAR_W)
             .show(ui, |ui| {
                 self.refs_sidebar(ui);
             });
 
-        if self.selected.is_some() {
+        egui::Panel::bottom("statusbar")
+            .exact_size(chrome::STATUSBAR_H)
+            .show(ui, |ui| {
+                self.status_bar(ui);
+            });
+
+        if self.view == View::History && self.selected.is_some() {
             egui::Panel::bottom("detail")
                 .resizable(true)
                 .default_size(280.0)
@@ -249,22 +353,90 @@ impl eframe::App for App {
                 });
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.graph_view(ui);
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            View::History => self.graph_view(ui),
+            View::Changes => {
+                let status = self.status.take();
+                let action = self.changes.ui(ui, &p, status.as_ref(), self.busy);
+                self.status = status;
+                if let Some(action) = action {
+                    self.act(action);
+                }
+            }
         });
+
+        self.new_branch_dialog(ui);
     }
 }
 
 impl App {
+    /// The two screens, and how much is waiting on each.
+    fn view_switch(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let pending = self
+            .status
+            .as_ref()
+            .map(|s| s.entries.len())
+            .unwrap_or_default();
+
+        ui.add_space(space::SP_3);
+        for (view, label) in [(View::History, "History"), (View::Changes, "Changes")] {
+            let label = match (view, pending) {
+                (View::Changes, 0) => label.to_owned(),
+                (View::Changes, n) => format!("{label}  ·  {n}"),
+                _ => label.to_owned(),
+            };
+            let selected = self.view == view;
+            if ui
+                .selectable_label(
+                    selected,
+                    RichText::new(label)
+                        .font(if selected {
+                            style::semibold(text::FS_13)
+                        } else {
+                            style::ui(text::FS_13)
+                        })
+                        .color(if selected {
+                            p.fg_primary
+                        } else {
+                            p.fg_secondary
+                        }),
+                )
+                .clicked()
+            {
+                self.view = view;
+                // The working tree moves under the app while it is not looking,
+                // so refresh on the way in rather than trusting what is held.
+                if view == View::Changes {
+                    self.worker.send(Request::Status);
+                }
+            }
+        }
+        ui.add_space(space::SP_2);
+        ui.separator();
+    }
+
     fn refs_sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let Some(repo) = &self.repo else {
+
+        // Asked for by the content, not by the panel: the labels inside
+        // truncate, so they report a tiny desired width and a panel left to
+        // size itself collapses to about half this, eliding every branch name.
+        ui.set_min_width(chrome::SIDEBAR_W);
+
+        if self.repo.is_none() {
             ui.add_space(space::SP_4);
             ui.label(
                 RichText::new("No repository open.")
                     .font(style::ui(text::FS_12))
                     .color(p.fg_muted),
             );
+            return;
+        }
+
+        self.view_switch(ui);
+
+        let Some(repo) = &self.repo else {
             return;
         };
 
@@ -294,11 +466,29 @@ impl App {
                 }
 
                 ui.add_space(space::SP_5);
-                ui.label(
-                    RichText::new(title.to_uppercase())
-                        .font(style::medium(text::FS_11))
-                        .color(p.fg_muted),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title.to_uppercase())
+                            .font(style::medium(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                    if kind == RefKind::LocalBranch {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("+").font(style::ui(text::FS_12)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("New branch")
+                                .clicked()
+                            {
+                                self.naming_branch = Some(String::new());
+                            }
+                        });
+                    }
+                });
                 ui.add_space(space::SP_1);
 
                 for entry in group {
@@ -316,14 +506,221 @@ impl App {
                         })
                         .color(color);
 
-                    if ui.selectable_label(is_head, label).clicked()
+                    let response = ui.selectable_label(is_head, label);
+
+                    // A click goes to where the branch points; checking it out
+                    // is a write, and writes are never one stray click away.
+                    if response.clicked()
                         && let Some(&row) = rows.get(&entry.target)
                     {
                         self.select(row);
                     }
+
+                    let name = entry.name.clone();
+                    response.context_menu(|ui| {
+                        if kind != RefKind::Tag && !is_head && ui.button("Check out").clicked() {
+                            self.write(Write::Checkout(name.clone()));
+                            ui.close();
+                        }
+                        if kind == RefKind::LocalBranch && !is_head {
+                            if ui.button("Delete").clicked() {
+                                self.write(Write::DeleteBranch {
+                                    name: name.clone(),
+                                    force: false,
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .button("Delete even if unmerged")
+                                .on_hover_text("Throws away commits that are on no other branch")
+                                .clicked()
+                            {
+                                self.write(Write::DeleteBranch {
+                                    name: name.clone(),
+                                    force: true,
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             }
         });
+    }
+
+    /// Fetch, pull and push, against the first remote there is.
+    ///
+    /// Choosing a remote is a decision worth a menu once a repository has more
+    /// than one; until that exists, acting on the first is what a single-remote
+    /// repository — nearly all of them — wants anyway.
+    fn remote_buttons(&mut self, ui: &mut egui::Ui) {
+        let Some(repo) = &self.repo else { return };
+        // Both are needed to push or pull: a detached HEAD has no branch to
+        // name, and without a remote there is nowhere to send it.
+        let against = repo.remotes.first().cloned().zip(repo.head.branch.clone());
+
+        let button = |ui: &mut egui::Ui, enabled: bool, label: &str| {
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).font(style::ui(text::FS_12))),
+            )
+        };
+
+        ui.add_space(space::SP_3);
+        if button(ui, true, "Refresh")
+            .on_hover_text("Read the history and the working tree again")
+            .clicked()
+        {
+            self.worker.send(Request::Reload);
+            self.worker.send(Request::Status);
+        }
+
+        let enabled = against.is_some() && !self.busy;
+        let pushed = button(ui, enabled, "Push").clicked();
+        let pulled = button(ui, enabled, "Pull")
+            .on_hover_text("Fetch and fast-forward; refuses to write a merge commit")
+            .clicked();
+        let fetched = button(ui, enabled, "Fetch").clicked();
+
+        let Some((remote, branch)) = against else {
+            return;
+        };
+        if pushed {
+            self.write(Write::Push {
+                remote,
+                branch,
+                // Harmless when an upstream is already set, and the thing the
+                // user meant when it is not.
+                set_upstream: true,
+            });
+        } else if pulled {
+            self.write(Write::Pull { remote, branch });
+        } else if fetched {
+            self.write(Write::Fetch(remote));
+        }
+    }
+
+    /// Where the current branch is and what is waiting, along the bottom.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        ui.horizontal_centered(|ui| {
+            ui.add_space(space::SP_5);
+
+            if let Some(repo) = &self.repo {
+                ui.label(
+                    RichText::new(repo.head.branch.as_deref().unwrap_or("detached HEAD"))
+                        .font(style::mono(text::FS_11))
+                        .color(p.fg_secondary),
+                );
+                ui.label(
+                    RichText::new(format!("{} commits", repo.commits.len()))
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                );
+            }
+
+            if let Some(status) = &self.status {
+                let staged = status.staged().count();
+                let unstaged = status.unstaged().count();
+                ui.label(
+                    RichText::new(format!("{staged} staged · {unstaged} not staged"))
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                );
+                if status.has_conflicts() {
+                    ui.label(
+                        RichText::new(format!("{} conflicted", status.conflicts().count()))
+                            .font(style::medium(text::FS_11))
+                            .color(p.danger),
+                    );
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(space::SP_5);
+                if let Some(note) = &self.note {
+                    ui.label(
+                        RichText::new(note)
+                            .font(style::ui(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+        });
+    }
+
+    fn new_branch_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(mut name) = self.naming_branch.clone() else {
+            return;
+        };
+        let p = self.palette;
+        // Branching from what is selected is what the graph is for; with
+        // nothing selected, HEAD is the only sensible default.
+        let start = self
+            .selected
+            .and_then(|row| self.repo.as_ref()?.commits.get(row))
+            .map(|commit| commit.id.to_string());
+
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("new-branch")).show(ui.ctx(), |ui| {
+            ui.set_width(320.0);
+            ui.label(
+                RichText::new("New branch")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(match &start {
+                    Some(id) => format!("from {}", &id[..7]),
+                    None => "from HEAD".to_owned(),
+                })
+                .font(style::mono(text::FS_11))
+                .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_3);
+
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .desired_width(f32::INFINITY)
+                    .font(style::mono(text::FS_13))
+                    .hint_text("branch name"),
+            );
+            field.request_focus();
+
+            let confirmed = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(space::SP_5);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let create = ui
+                        .add_enabled(
+                            !name.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new("Create").font(style::medium(text::FS_13)),
+                            )
+                            .fill(p.accent),
+                        )
+                        .clicked();
+                    if create || confirmed {
+                        self.write(Write::CreateBranch {
+                            name: name.trim().to_owned(),
+                            start: start.clone(),
+                        });
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if close || modal.should_close() {
+            self.naming_branch = None;
+        } else {
+            self.naming_branch = Some(name);
+        }
     }
 
     fn graph_view(&mut self, ui: &mut egui::Ui) {
@@ -628,121 +1025,15 @@ impl App {
                 });
 
             ui.separator();
-            self.diff_view(ui);
+            match &self.detail.diff {
+                Some(d) => diff::view(ui, &p, "commit-diff", d),
+                None => diff::spinner(ui, &p, "reading diff…"),
+            }
         });
 
         if let Some(path) = pick {
             self.select_file(path);
         }
-    }
-
-    fn diff_view(&self, ui: &mut egui::Ui) {
-        let p = self.palette;
-        let note = |ui: &mut egui::Ui, message: &str| {
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(
-                    RichText::new(message)
-                        .font(style::ui(text::FS_12))
-                        .color(p.fg_muted),
-                );
-            });
-        };
-
-        let Some(diff) = &self.detail.diff else {
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("reading diff…")
-                            .font(style::ui(text::FS_12))
-                            .color(p.fg_muted),
-                    );
-                });
-            });
-            return;
-        };
-
-        if diff.binary {
-            note(ui, "Binary file.");
-            return;
-        }
-        if diff.lines.is_empty() {
-            note(ui, "No textual changes.");
-            return;
-        }
-
-        let font = style::mono(text::FS_12);
-        let row_h = (text::FS_12 * text::LH_CODE).ceil();
-
-        egui::ScrollArea::both()
-            .id_salt("diff")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, diff.lines.len(), |ui, range| {
-                let width = ui.available_width().max(320.0);
-                let (_, painter) =
-                    ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
-                let top = painter.clip_rect().min;
-
-                for (n, line) in diff.lines[range].iter().enumerate() {
-                    let y = top.y + row_h * n as f32;
-                    let rect = egui::Rect::from_min_size(pos2(top.x, y), vec2(width, row_h));
-
-                    // A jelly fill plus a saturated stripe in the gutter, so a
-                    // change is legible on the light theme where a tinted
-                    // background alone nearly disappears.
-                    let (fill, stripe, fg) = match line {
-                        DiffLine::Added { .. } => {
-                            (Some(p.diff_add_bg), Some(p.diff_add_gutter), p.diff_add_fg)
-                        }
-                        DiffLine::Removed { .. } => {
-                            (Some(p.diff_del_bg), Some(p.diff_del_gutter), p.diff_del_fg)
-                        }
-                        DiffLine::Hunk(_) => (Some(p.bg_sunken), None, p.fg_muted),
-                        DiffLine::Context { .. } => (None, None, p.diff_ctx_fg),
-                    };
-                    if let Some(fill) = fill {
-                        painter.rect_filled(rect, 0, fill);
-                    }
-                    if let Some(stripe) = stripe {
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                pos2(top.x + GUTTER_W, y),
-                                vec2(STRIPE_W, row_h),
-                            ),
-                            0,
-                            stripe,
-                        );
-                    }
-
-                    // Two line-number columns, old then new, ahead of the stripe.
-                    let number = |value: Option<u32>, x: f32| {
-                        if let Some(value) = value {
-                            painter.text(
-                                pos2(top.x + x, y + row_h / 2.0),
-                                egui::Align2::RIGHT_CENTER,
-                                value,
-                                font.clone(),
-                                p.fg_muted,
-                            );
-                        }
-                    };
-                    number(line.old_line(), NUMBER_W);
-                    number(line.new_line(), GUTTER_W - space::SP_2);
-
-                    let sign = match line {
-                        DiffLine::Added { .. } => "+",
-                        DiffLine::Removed { .. } => "-",
-                        _ => " ",
-                    };
-                    painter.text(
-                        pos2(top.x + GUTTER_W + STRIPE_W + space::SP_3, y + row_h / 2.0),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{sign} {}", line.text()),
-                        font.clone(),
-                        fg,
-                    );
-                }
-            });
     }
 }
 
@@ -752,12 +1043,6 @@ impl App {
 const HASH_W: f32 = 62.0;
 const AUTHOR_W: f32 = 150.0;
 const AGE_W: f32 = 44.0;
-
-/// Diff gutter: an old and a new line-number column, then the stripe that
-/// marks the change.
-const NUMBER_W: f32 = 38.0;
-const GUTTER_W: f32 = NUMBER_W * 2.0;
-const STRIPE_W: f32 = 3.0;
 
 /// Abbreviated object id, at git's default length.
 fn short_hash(id: &ObjectId) -> String {

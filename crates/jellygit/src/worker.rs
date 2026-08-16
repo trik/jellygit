@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use jg_git::{Commit, FileChange, FileDiff, Head, ObjectId, RefEntry, Repo};
+use jg_git::{Commit, FileChange, FileDiff, Head, ObjectId, RefEntry, Repo, Status};
 use jg_graph::Layout;
 
 /// How much history to read. Enough to cover any repository a person browses
@@ -27,6 +27,7 @@ pub struct Loaded {
     pub refs_by_row: HashMap<usize, Vec<RefEntry>>,
     /// All refs, for the sidebar, including any that fell outside the window.
     pub refs: Vec<RefEntry>,
+    pub remotes: Vec<String>,
 }
 
 impl Loaded {
@@ -34,7 +35,13 @@ impl Loaded {
     ///
     /// A ref whose target is not in the window is kept in `refs` but has no
     /// row: it still belongs in the sidebar, it just cannot be drawn as a badge.
-    fn build(path: PathBuf, commits: Vec<Commit>, refs: Vec<RefEntry>, head: Head) -> Self {
+    fn build(
+        path: PathBuf,
+        commits: Vec<Commit>,
+        refs: Vec<RefEntry>,
+        head: Head,
+        remotes: Vec<String>,
+    ) -> Self {
         let layout = jg_graph::layout(&commits, |c| c.id, |c| c.parents.as_slice());
 
         let rows: HashMap<ObjectId, usize> =
@@ -54,6 +61,7 @@ impl Loaded {
             head,
             refs_by_row,
             refs,
+            remotes,
         }
     }
 }
@@ -61,8 +69,54 @@ impl Loaded {
 /// What the UI asks the worker to do.
 pub enum Request {
     Open(PathBuf),
+    /// Read history again, in place: a write moved the refs.
+    Reload,
     Changes(ObjectId),
     Diff(ObjectId, String),
+    Status,
+    /// A working-tree diff: `HEAD` against the index when `staged`, the index
+    /// against the file on disk when not.
+    WorkDiff {
+        path: String,
+        staged: bool,
+    },
+    Write(Write),
+}
+
+/// Something that changes the repository.
+///
+/// Kept apart from the reads so the worker can treat them uniformly: every one
+/// of them is followed by a fresh status, and the ones that move a ref are
+/// followed by a fresh history too.
+pub enum Write {
+    Stage(Vec<String>),
+    Unstage(Vec<String>),
+    StageAll,
+    UnstageAll,
+    Discard(Vec<String>),
+    Commit {
+        summary: String,
+        body: String,
+    },
+    Checkout(String),
+    CreateBranch {
+        name: String,
+        start: Option<String>,
+    },
+    DeleteBranch {
+        name: String,
+        force: bool,
+    },
+    Fetch(String),
+    Push {
+        remote: String,
+        branch: String,
+        set_upstream: bool,
+    },
+    Pull {
+        remote: String,
+        branch: String,
+    },
 }
 
 /// What comes back.
@@ -70,6 +124,14 @@ pub enum Reply {
     Opened(Box<Loaded>),
     Changes(ObjectId, Vec<FileChange>),
     Diff(ObjectId, String, FileDiff),
+    Status(Status),
+    WorkDiff {
+        path: String,
+        staged: bool,
+        diff: FileDiff,
+    },
+    /// A write landed, with a line to show for it.
+    Done(String),
     Failed(String),
 }
 
@@ -88,36 +150,16 @@ impl Worker {
         std::thread::Builder::new()
             .name("jellygit-git".into())
             .spawn(move || {
-                let mut repo: Option<Repo> = None;
+                let mut open: Option<(Repo, PathBuf)> = None;
 
                 for request in requests {
-                    let reply = match request {
-                        Request::Open(path) => match open(&path) {
-                            Ok((opened, loaded)) => {
-                                repo = Some(opened);
-                                Reply::Opened(Box::new(loaded))
-                            }
-                            Err(e) => Reply::Failed(e),
-                        },
-                        // A request that arrives before a repository is open, or
-                        // after one failed to open, is simply stale.
-                        Request::Changes(id) => match repo.as_ref().map(|r| r.changes(id)) {
-                            Some(Ok(changes)) => Reply::Changes(id, changes),
-                            Some(Err(e)) => Reply::Failed(e.to_string()),
-                            None => continue,
-                        },
-                        Request::Diff(id, path) => {
-                            match repo.as_ref().map(|r| r.file_diff(id, &path)) {
-                                Some(Ok(diff)) => Reply::Diff(id, path, diff),
-                                Some(Err(e)) => Reply::Failed(e.to_string()),
-                                None => continue,
-                            }
-                        }
-                    };
+                    let mut out: Vec<Reply> = Vec::new();
+                    handle(request, &mut open, &mut out);
 
                     // A send error means the UI is gone, so there is nothing
                     // left to do.
-                    if replies.send(reply).is_err() {
+                    let gone = out.into_iter().any(|reply| replies.send(reply).is_err());
+                    if gone {
                         break;
                     }
                     wake();
@@ -141,15 +183,192 @@ impl Worker {
     }
 }
 
-fn open(path: &Path) -> Result<(Repo, Loaded), String> {
-    let repo = Repo::open(path).map_err(|e| e.to_string())?;
+/// Serve one request, pushing everything it produces onto `out`.
+///
+/// A write produces more than one reply: the outcome, then the state that
+/// outcome invalidated. Refreshing here rather than making the UI ask keeps the
+/// screen from ever showing a working tree that is one action out of date.
+fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Reply>) {
+    if let Request::Open(path) = request {
+        match load(&path) {
+            Ok((repo, loaded)) => {
+                let status = repo.status();
+                *open = Some((repo, loaded.path.clone()));
+                out.push(Reply::Opened(Box::new(loaded)));
+                match status {
+                    Ok(status) => out.push(Reply::Status(status)),
+                    Err(e) => out.push(Reply::Failed(e.to_string())),
+                }
+            }
+            Err(e) => out.push(Reply::Failed(e)),
+        }
+        return;
+    }
 
+    // Anything else that arrives before a repository is open, or after one
+    // failed to open, is simply stale.
+    let Some((repo, path)) = open.as_ref() else {
+        return;
+    };
+
+    match request {
+        Request::Open(_) => unreachable!("handled above"),
+        Request::Reload => match reload(repo, path.clone()) {
+            Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
+            Err(e) => out.push(Reply::Failed(e)),
+        },
+        Request::Changes(id) => match repo.changes(id) {
+            Ok(changes) => out.push(Reply::Changes(id, changes)),
+            Err(e) => out.push(Reply::Failed(e.to_string())),
+        },
+        Request::Diff(id, path) => match repo.file_diff(id, &path) {
+            Ok(diff) => out.push(Reply::Diff(id, path, diff)),
+            Err(e) => out.push(Reply::Failed(e.to_string())),
+        },
+        Request::Status => match repo.status() {
+            Ok(status) => out.push(Reply::Status(status)),
+            Err(e) => out.push(Reply::Failed(e.to_string())),
+        },
+        Request::WorkDiff { path, staged } => {
+            let diff = if staged {
+                repo.staged_diff(&path)
+            } else {
+                repo.worktree_diff(&path)
+            };
+            match diff {
+                Ok(diff) => out.push(Reply::WorkDiff { path, staged, diff }),
+                Err(e) => out.push(Reply::Failed(e.to_string())),
+            }
+        }
+        Request::Write(write) => {
+            let moves_a_ref = write.moves_a_ref();
+            match perform(repo, write) {
+                Ok(note) => out.push(Reply::Done(note)),
+                Err(e) => {
+                    // The write did not happen, but it may have happened
+                    // partway — refresh regardless of which.
+                    out.push(Reply::Failed(e));
+                }
+            }
+
+            match repo.status() {
+                Ok(status) => out.push(Reply::Status(status)),
+                Err(e) => out.push(Reply::Failed(e.to_string())),
+            }
+            if moves_a_ref {
+                match reload(repo, path.clone()) {
+                    Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
+                    Err(e) => out.push(Reply::Failed(e)),
+                }
+            }
+        }
+    }
+}
+
+impl Write {
+    /// Whether the history on screen could have changed. Staging never moves a
+    /// ref, so the graph does not need walking again for it.
+    fn moves_a_ref(&self) -> bool {
+        !matches!(
+            self,
+            Write::Stage(_)
+                | Write::Unstage(_)
+                | Write::StageAll
+                | Write::UnstageAll
+                | Write::Discard(_)
+        )
+    }
+}
+
+/// Run one write and describe what it did, in the words the status bar shows.
+fn perform(repo: &Repo, write: Write) -> Result<String, String> {
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+
+    let note = match write {
+        Write::Stage(paths) => {
+            let note = format!("Staged {}", plural(paths.len(), "file", "files"));
+            repo.stage(&paths).map_err(|e| e.to_string())?;
+            note
+        }
+        Write::Unstage(paths) => {
+            let note = format!("Unstaged {}", plural(paths.len(), "file", "files"));
+            repo.unstage(&paths).map_err(|e| e.to_string())?;
+            note
+        }
+        Write::StageAll => {
+            repo.stage_all().map_err(|e| e.to_string())?;
+            "Staged everything".to_owned()
+        }
+        Write::UnstageAll => {
+            repo.unstage_all().map_err(|e| e.to_string())?;
+            "Unstaged everything".to_owned()
+        }
+        Write::Discard(paths) => {
+            let note = format!("Discarded {}", plural(paths.len(), "file", "files"));
+            repo.discard(&paths).map_err(|e| e.to_string())?;
+            note
+        }
+        Write::Commit { summary, body } => {
+            let id = repo.commit(&summary, &body).map_err(|e| e.to_string())?;
+            format!("Committed {}", &id.to_string()[..7])
+        }
+        Write::Checkout(target) => {
+            repo.checkout(&target).map_err(|e| e.to_string())?;
+            format!("Checked out {target}")
+        }
+        Write::CreateBranch { name, start } => {
+            repo.create_branch(&name, start.as_deref())
+                .map_err(|e| e.to_string())?;
+            format!("Created {name}")
+        }
+        Write::DeleteBranch { name, force } => {
+            repo.delete_branch(&name, force)
+                .map_err(|e| e.to_string())?;
+            format!("Deleted {name}")
+        }
+        Write::Fetch(remote) => {
+            repo.fetch(&remote).map_err(|e| e.to_string())?;
+            format!("Fetched {remote}")
+        }
+        Write::Push {
+            remote,
+            branch,
+            set_upstream,
+        } => {
+            repo.push(&remote, &branch, set_upstream)
+                .map_err(|e| e.to_string())?;
+            format!("Pushed {branch} to {remote}")
+        }
+        Write::Pull { remote, branch } => {
+            repo.pull(&remote, &branch).map_err(|e| e.to_string())?;
+            format!("Pulled {branch} from {remote}")
+        }
+    };
+
+    Ok(note)
+}
+
+fn load(path: &Path) -> Result<(Repo, Loaded), String> {
+    let repo = Repo::open(path).map_err(|e| e.to_string())?;
+    let at = repo.workdir().unwrap_or(path).to_path_buf();
+    let loaded = reload(&repo, at)?;
+
+    Ok((repo, loaded))
+}
+
+fn reload(repo: &Repo, path: PathBuf) -> Result<Loaded, String> {
     let commits = repo.history(HISTORY_LIMIT).map_err(|e| e.to_string())?;
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
-    let path = repo.workdir().unwrap_or(path).to_path_buf();
+    let remotes = repo.remotes().map_err(|e| e.to_string())?;
 
-    Ok((repo, Loaded::build(path, commits, refs, head)))
+    Ok(Loaded::build(path, commits, refs, head, remotes))
 }
 
 #[cfg(test)]
@@ -191,7 +410,7 @@ mod tests {
     #[test]
     fn every_commit_gets_a_layout_row() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
-        let loaded = Loaded::build("/tmp".into(), commits, vec![], head());
+        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![]);
 
         assert_eq!(loaded.layout.rows.len(), 2);
     }
@@ -200,7 +419,7 @@ mod tests {
     fn refs_are_grouped_against_the_row_they_point_at() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
         let refs = vec![branch("main", 2), branch("old", 1), branch("also-here", 2)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head());
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![]);
 
         let names = |row: usize| -> Vec<String> {
             let mut names: Vec<String> = loaded.refs_by_row[&row]
@@ -225,7 +444,7 @@ mod tests {
     fn a_ref_outside_the_window_is_listed_but_not_placed() {
         let commits = vec![commit(2, vec![])];
         let refs = vec![branch("main", 2), branch("far-away", 9)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head());
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![]);
 
         assert_eq!(loaded.refs.len(), 2, "the sidebar lists every branch");
         assert_eq!(loaded.refs_by_row.len(), 1);
@@ -248,6 +467,7 @@ mod tests {
                 branch: None,
                 target: None,
             },
+            vec![],
         );
 
         assert!(loaded.layout.rows.is_empty());
