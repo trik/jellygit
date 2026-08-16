@@ -40,6 +40,9 @@ const ROW_H: f32 = 26.0;
 /// Room kept clear for the scrollbar the hunk list grows when it is long.
 const SCROLLBAR_W: f32 = 14.0;
 /// Untouched lines kept either side of a conflict, matching what a diff shows.
+///
+/// A candidate for a user setting once there is a settings screen to put it on;
+/// see `docs/memory/project-jellygit.md` for the rest of that inventory.
 const CONTEXT: usize = 3;
 /// Line-number column of the inline view, and the stripe marking a conflict.
 const GUTTER_W: f32 = 46.0;

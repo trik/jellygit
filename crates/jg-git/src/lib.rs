@@ -133,6 +133,9 @@ pub struct FileDiff {
 }
 
 /// Unchanged lines kept either side of a change, as `git diff` does.
+///
+/// A candidate for a user setting, along with the conflict view's own context;
+/// see `docs/memory/project-jellygit.md`.
 const CONTEXT: u32 = 3;
 
 /// A commit, flattened into just what the graph and the commit list need.
