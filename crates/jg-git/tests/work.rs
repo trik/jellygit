@@ -6,7 +6,7 @@
 
 mod support;
 
-use jg_git::{FileStatus, Repo};
+use jg_git::{FileStatus, Integrate, Integrated, Pulled, Repo};
 use support::Fixture;
 
 /// The entry for `path`, or a panic naming what was actually reported.
@@ -668,44 +668,227 @@ fn fetching_brings_down_the_remote_branches() {
     assert_eq!(remote_main.target.to_string(), head);
 }
 
-#[test]
-fn pulling_fast_forwards_rather_than_merging() {
-    // Linear history is the house rule: a pull that cannot fast-forward should
-    // stop and say so, not quietly write a merge commit.
+/// An upstream with one commit, and a local repository tracking it.
+///
+/// The returned directory owns the bare repository the two share: drop it and
+/// they lose each other, so tests must keep it alive.
+fn tracking() -> (Fixture, Fixture, tempfile::TempDir) {
     let upstream = Fixture::empty();
     upstream.commit("shared");
     let bare = upstream.add_remote("origin");
     upstream.repo().push("origin", "main", true).expect("push");
 
-    let f = Fixture::empty();
-    f.git(&[
+    let local = Fixture::empty();
+    local.git(&[
         "remote",
         "add",
         "origin",
         bare.path().to_str().expect("utf-8 path"),
     ]);
-    f.repo().fetch("origin").expect("fetch");
-    f.git(&["checkout", "--quiet", "-b", "main", "origin/main"]);
+    local.repo().fetch("origin").expect("fetch");
+    local.git(&["checkout", "--quiet", "-b", "main", "origin/main"]);
 
+    (upstream, local, bare)
+}
+
+/// Move both branches off the commit they share, without colliding: `theirs`
+/// lands upstream, `ours` stays local.
+fn diverge(upstream: &Fixture, local: &Fixture) {
+    upstream.commit("theirs");
+    upstream.repo().push("origin", "main", false).expect("push");
+    local.commit("ours");
+}
+
+#[test]
+fn pulling_fast_forwards_when_it_can() {
+    let (upstream, local, _bare) = tracking();
     let ahead = upstream.commit("newer");
     upstream.repo().push("origin", "main", false).expect("push");
 
-    f.repo().pull("origin", "main").expect("pull");
-    assert_eq!(f.git(&["rev-parse", "HEAD"]), ahead);
+    match local.repo().pull("origin", "main").expect("pull") {
+        Pulled::FastForwarded { to } => assert_eq!(to.to_string(), ahead),
+        other => panic!("expected a fast-forward, got {other:?}"),
+    }
+    assert_eq!(local.git(&["rev-parse", "HEAD"]), ahead);
 
-    // Now diverge, and the same pull must refuse.
-    upstream.commit("theirs");
-    upstream.repo().push("origin", "main", false).expect("push");
-    f.commit("ours");
-
-    let err = f
-        .repo()
-        .pull("origin", "main")
-        .expect_err("must refuse to merge");
-    assert!(matches!(err, jg_git::Error::Command { .. }), "{err:?}");
+    // And again, with nothing new to bring down.
     assert_eq!(
-        f.git(&["rev-list", "--count", "--merges", "HEAD"]),
+        local.repo().pull("origin", "main").expect("pull"),
+        Pulled::UpToDate
+    );
+}
+
+#[test]
+fn pulling_a_diverged_branch_writes_nothing_and_says_how_far_apart() {
+    // Reconciling a divergence is the user's decision, so the pull stops at
+    // reporting one. Nothing is written until they have made it.
+    let (upstream, local, _bare) = tracking();
+    diverge(&upstream, &local);
+    upstream.commit("theirs again");
+    upstream.repo().push("origin", "main", false).expect("push");
+
+    let before = local.git(&["rev-parse", "HEAD"]);
+    let onto = match local.repo().pull("origin", "main").expect("pull") {
+        Pulled::Diverged {
+            onto,
+            ahead,
+            behind,
+        } => {
+            assert_eq!((ahead, behind), (1, 2));
+            onto
+        }
+        other => panic!("expected a divergence, got {other:?}"),
+    };
+
+    assert_eq!(
+        local.git(&["rev-parse", "HEAD"]),
+        before,
+        "HEAD must not move"
+    );
+    assert_eq!(
+        local.git(&["rev-list", "--count", "--merges", "HEAD"]),
         "0",
-        "a merge commit must not have been written"
+        "no merge commit may be written without being asked for"
+    );
+    // The fetch still happened: what to integrate is on disk and named.
+    assert_eq!(local.git(&["rev-parse", "origin/main"]), onto.to_string());
+}
+
+#[test]
+fn rebasing_a_diverged_branch_keeps_the_history_linear() {
+    let (upstream, local, _bare) = tracking();
+    diverge(&upstream, &local);
+
+    let Pulled::Diverged { onto, .. } = local.repo().pull("origin", "main").expect("pull") else {
+        panic!("expected a divergence");
+    };
+    assert_eq!(
+        local
+            .repo()
+            .integrate(onto, Integrate::Rebase, "origin/main")
+            .expect("rebase"),
+        Integrated::Done
+    );
+
+    assert_eq!(local.git(&["rev-list", "--count", "--merges", "HEAD"]), "0");
+    assert_eq!(
+        local.git(&["rev-parse", "HEAD~1"]),
+        onto.to_string(),
+        "ours should be replayed directly on top of theirs"
+    );
+    assert_eq!(local.git(&["log", "-1", "--format=%s"]), "ours");
+}
+
+#[test]
+fn merging_a_diverged_branch_writes_the_merge_commit() {
+    let (upstream, local, _bare) = tracking();
+    diverge(&upstream, &local);
+
+    let ours = local.git(&["rev-parse", "HEAD"]);
+    let Pulled::Diverged { onto, .. } = local.repo().pull("origin", "main").expect("pull") else {
+        panic!("expected a divergence");
+    };
+    assert_eq!(
+        local
+            .repo()
+            .integrate(onto, Integrate::Merge, "origin/main")
+            .expect("merge"),
+        Integrated::Done
+    );
+
+    assert_eq!(local.git(&["rev-list", "--count", "--merges", "HEAD"]), "1");
+    assert_eq!(local.git(&["rev-parse", "HEAD^1"]), ours);
+    assert_eq!(local.git(&["rev-parse", "HEAD^2"]), onto.to_string());
+    // Integrating by id is what makes the merge exact; it must not be what the
+    // message ends up saying. `Merge commit 'b06ac7f'` is no use to anyone
+    // reading the history later.
+    assert_eq!(
+        local.git(&["log", "-1", "--format=%s"]),
+        "Merge origin/main into main"
+    );
+}
+
+#[test]
+fn an_integration_that_conflicts_stops_for_the_user_rather_than_failing() {
+    // Both ways of reconciling can collide, and a collision is not an error:
+    // git has left the working tree half-done for someone to finish, which is
+    // exactly what the Conflicts screen is for.
+    for how in [Integrate::Rebase, Integrate::Merge] {
+        let (upstream, local, _bare) = tracking();
+        upstream.write("shared.txt", "theirs\n");
+        upstream.git(&["add", "."]);
+        upstream.git(&["commit", "--quiet", "-m", "theirs"]);
+        upstream.repo().push("origin", "main", false).expect("push");
+
+        local.write("shared.txt", "ours\n");
+        local.git(&["add", "."]);
+        local.git(&["commit", "--quiet", "-m", "ours"]);
+
+        let Pulled::Diverged { onto, .. } = local.repo().pull("origin", "main").expect("pull")
+        else {
+            panic!("expected a divergence");
+        };
+
+        assert_eq!(
+            local
+                .repo()
+                .integrate(onto, how, "origin/main")
+                .expect("integrate"),
+            Integrated::Stopped,
+            "{how:?} should stop, not fail"
+        );
+        assert!(local.repo().status().expect("status").has_conflicts());
+        assert!(local.repo().in_progress().expect("in progress").is_some());
+    }
+}
+
+#[test]
+fn an_integration_that_cannot_start_is_still_a_failure() {
+    // Nothing is in progress and nothing was written, so this is git refusing
+    // outright — it must not be dressed up as a conflict to resolve.
+    let (upstream, local, _bare) = tracking();
+    diverge(&upstream, &local);
+
+    let Pulled::Diverged { onto, .. } = local.repo().pull("origin", "main").expect("pull") else {
+        panic!("expected a divergence");
+    };
+    // An uncommitted change the integration would have to overwrite.
+    local.write("theirs.txt", "in the way\n");
+
+    let err = local
+        .repo()
+        .integrate(onto, Integrate::Merge, "origin/main")
+        .expect_err("must refuse");
+    assert!(matches!(err, jg_git::Error::Command { .. }), "{err:?}");
+    assert!(local.repo().in_progress().expect("in progress").is_none());
+}
+
+#[test]
+fn integrating_uses_what_the_user_was_shown_even_if_a_fetch_has_moved_on() {
+    // The choice is made against the commit the dialog described. A fetch in
+    // between moves FETCH_HEAD, and integrating that instead would quietly
+    // bring down more than was agreed to.
+    let (upstream, local, _bare) = tracking();
+    diverge(&upstream, &local);
+
+    let Pulled::Diverged { onto, .. } = local.repo().pull("origin", "main").expect("pull") else {
+        panic!("expected a divergence");
+    };
+
+    let later = upstream.commit("later still");
+    upstream.repo().push("origin", "main", false).expect("push");
+    local.repo().fetch("origin").expect("fetch");
+
+    local
+        .repo()
+        .integrate(onto, Integrate::Rebase, "origin/main")
+        .expect("rebase");
+
+    assert_eq!(local.git(&["rev-parse", "HEAD~1"]), onto.to_string());
+    assert!(
+        local
+            .try_git(&["merge-base", "--is-ancestor", &later, "HEAD"])
+            .is_err(),
+        "a commit fetched after the choice was made must not be pulled in by it"
     );
 }

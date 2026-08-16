@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
-    Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, ObjectId, RefEntry, Repo, Status,
-    Take,
+    Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate, Integrated, ObjectId,
+    Pulled, RefEntry, Repo, Status, Take,
 };
 use jg_graph::Layout;
 
@@ -122,6 +122,13 @@ pub enum Write {
         remote: String,
         branch: String,
     },
+    /// Reconcile a branch a pull found had diverged, the way the user chose.
+    Integrate {
+        onto: ObjectId,
+        how: Integrate,
+        /// What `onto` is called, for the line the status bar shows.
+        label: String,
+    },
     /// Write `takes` into the already-parsed conflicted file at `path`.
     Resolve {
         path: String,
@@ -152,6 +159,15 @@ pub enum Reply {
         path: String,
         staged: bool,
         diff: FileDiff,
+    },
+    /// A pull found the branch and its upstream had both moved. Nothing was
+    /// written: how to reconcile them is the user's to choose.
+    Diverged {
+        remote: String,
+        branch: String,
+        onto: ObjectId,
+        ahead: usize,
+        behind: usize,
     },
     /// A write landed, with a line to show for it.
     Done(String),
@@ -267,7 +283,7 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
         }
         Request::Write(write) => {
             let moves_a_ref = write.moves_a_ref();
-            match perform(repo, write) {
+            match perform(repo, write, out) {
                 Ok(note) => out.push(Reply::Done(note)),
                 Err(e) => {
                     // The write did not happen, but it may have happened
@@ -321,7 +337,10 @@ fn refresh(repo: &Repo, out: &mut Vec<Reply>) {
 }
 
 /// Run one write and describe what it did, in the words the status bar shows.
-fn perform(repo: &Repo, write: Write) -> Result<String, String> {
+///
+/// A write that needs something back from the user pushes onto `out` as well:
+/// the note alone cannot carry what the question is about.
+fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, String> {
     let plural = |n: usize, one: &str, many: &str| {
         if n == 1 {
             format!("1 {one}")
@@ -386,8 +405,41 @@ fn perform(repo: &Repo, write: Write) -> Result<String, String> {
             format!("Pushed {branch} to {remote}")
         }
         Write::Pull { remote, branch } => {
-            repo.pull(&remote, &branch).map_err(|e| e.to_string())?;
-            format!("Pulled {branch} from {remote}")
+            match repo.pull(&remote, &branch).map_err(|e| e.to_string())? {
+                Pulled::UpToDate => format!("Already up to date with {remote}/{branch}"),
+                Pulled::FastForwarded { .. } => format!("Pulled {branch} from {remote}"),
+                Pulled::Diverged {
+                    onto,
+                    ahead,
+                    behind,
+                } => {
+                    let note = format!("{branch} and {remote}/{branch} have diverged");
+                    out.push(Reply::Diverged {
+                        remote,
+                        branch,
+                        onto,
+                        ahead,
+                        behind,
+                    });
+                    note
+                }
+            }
+        }
+        Write::Integrate { onto, how, label } => {
+            let verb = match how {
+                Integrate::Rebase => "Rebase",
+                Integrate::Merge => "Merge",
+            };
+            match repo
+                .integrate(onto, how, &label)
+                .map_err(|e| e.to_string())?
+            {
+                Integrated::Done => match how {
+                    Integrate::Rebase => format!("Rebased onto {label}"),
+                    Integrate::Merge => format!("Merged {label}"),
+                },
+                Integrated::Stopped => format!("{verb} stopped on conflicts"),
+            }
         }
         Write::Resolve { path, file, takes } => {
             let done = repo

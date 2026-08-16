@@ -19,6 +19,43 @@ use std::process::{Command, Stdio};
 
 use crate::{Error, FileDiff, ObjectId, Repo, diff_blobs};
 
+/// What a pull did, or found it could not do on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pulled {
+    /// Nothing came down that the branch does not already contain.
+    UpToDate,
+    /// The branch had not moved, so it was moved to the fetched tip. No commit
+    /// was written.
+    FastForwarded { to: ObjectId },
+    /// Both sides have commits the other does not. Nothing was written.
+    Diverged {
+        /// The fetched tip, to hand back to [`Repo::integrate`].
+        onto: ObjectId,
+        /// Commits on this branch that `onto` does not have.
+        ahead: usize,
+        /// Commits `onto` has that this branch does not.
+        behind: usize,
+    },
+}
+
+/// How to reconcile a branch that has diverged from what was fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrate {
+    /// Replay this branch's commits on top of the fetched tip, leaving the
+    /// history linear.
+    Rebase,
+    /// Join the two with a merge commit, leaving both sides as they were.
+    Merge,
+}
+
+/// Whether an integration ran to the end or stopped for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrated {
+    Done,
+    /// It collided, and git is waiting on the conflicts being resolved.
+    Stopped,
+}
+
 /// How one side of a path changed: `HEAD` against the index, or the index
 /// against the file on disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,20 +373,101 @@ impl Repo {
         Ok(())
     }
 
-    /// Fetch and fast-forward.
+    /// Fetch, and fast-forward if that is all it takes.
     ///
-    /// A pull that cannot fast-forward fails instead of writing a merge commit:
-    /// merging is a decision, and one the user should make deliberately rather
-    /// than discover in their history afterwards.
-    ///
-    /// **Provisional.** Refusing is only half an answer — a diverged branch is
-    /// the common case, and there is nothing here to get past one. Whether this
-    /// should rebase, offer the choice, or defer to the user's own
-    /// `pull.rebase` is still open; see `docs/memory/project-jellygit.md`.
-    pub fn pull(&self, remote: &str, branch: &str) -> Result<(), Error> {
+    /// A branch that has moved on both sides is reported rather than
+    /// reconciled: rebasing and merging leave different histories behind, and
+    /// which one to write is the user's call, not this layer's. Nothing but the
+    /// fetch happens in that case — call [`Repo::integrate`] with the reported
+    /// `onto` once they have chosen.
+    pub fn pull(&self, remote: &str, branch: &str) -> Result<Pulled, Error> {
         self.git(&["fetch", "--quiet", remote, branch])?;
-        self.git(&["merge", "--ff-only", "--quiet", "FETCH_HEAD"])?;
-        Ok(())
+        let onto = self.rev_parse("FETCH_HEAD")?;
+
+        // An unborn branch has no commits of its own to reconcile with.
+        let Some(head) = self.head()?.target else {
+            return self.fast_forward(onto);
+        };
+        if head == onto {
+            return Ok(Pulled::UpToDate);
+        }
+
+        match self.gap(head, onto)? {
+            // Nothing came down that HEAD does not already contain.
+            (_, 0) => Ok(Pulled::UpToDate),
+            (0, _) => self.fast_forward(onto),
+            (ahead, behind) => Ok(Pulled::Diverged {
+                onto,
+                ahead,
+                behind,
+            }),
+        }
+    }
+
+    fn fast_forward(&self, onto: ObjectId) -> Result<Pulled, Error> {
+        self.git(&["merge", "--ff-only", "--quiet", &onto.to_string()])?;
+        Ok(Pulled::FastForwarded { to: onto })
+    }
+
+    /// How many commits each side has that the other does not.
+    fn gap(&self, head: ObjectId, onto: ObjectId) -> Result<(usize, usize), Error> {
+        let range = format!("{head}...{onto}");
+        let out = self.git(&["rev-list", "--left-right", "--count", &range])?;
+
+        let mut counts = out.split_whitespace().map(str::parse::<usize>);
+        match (counts.next(), counts.next()) {
+            (Some(Ok(ahead)), Some(Ok(behind))) => Ok((ahead, behind)),
+            _ => Err(Error::Parse(format!(
+                "rev-list --count {range} said {out:?}"
+            ))),
+        }
+    }
+
+    /// Reconcile the current branch with `onto`, the way the user asked for.
+    ///
+    /// `onto` is taken by id rather than read from `FETCH_HEAD` so that what is
+    /// integrated is the commit the user was told about, even if something has
+    /// fetched again since they were asked. `named` is what to call it in a
+    /// merge message — an id integrates exactly, but `Merge commit 'b06ac7f'`
+    /// is not something anyone wants to find in their history later.
+    pub fn integrate(
+        &self,
+        onto: ObjectId,
+        how: Integrate,
+        named: &str,
+    ) -> Result<Integrated, Error> {
+        // Whether git stopped for the user is judged against what was already
+        // going on: refusing to start *because* something is in progress must
+        // not read as having stopped partway through this one.
+        let was_stopped = self.in_progress()?.is_some();
+
+        let onto = onto.to_string();
+        let message = match self.head()?.branch {
+            Some(branch) => format!("Merge {named} into {branch}"),
+            None => format!("Merge {named}"),
+        };
+        let args: Vec<&str> = match how {
+            Integrate::Rebase => vec!["rebase", "--quiet", &onto],
+            // `--no-ff` so the commit the user asked for is written even if
+            // `onto` turns out to be an ancestor after all. Spelling the
+            // message out beats `--no-edit`, which would leave git naming a
+            // raw id: a GUI has no terminal to open an editor on either way.
+            Integrate::Merge => vec!["merge", "--no-ff", "--quiet", "-m", &message, &onto],
+        };
+
+        match self.git(&args) {
+            Ok(_) => Ok(Integrated::Done),
+            Err(e) => {
+                // A collision is not a failure: git has left the working tree
+                // half-applied for someone to finish, which is a state the
+                // Conflicts screen exists to get out of.
+                if !was_stopped && self.in_progress()?.is_some() {
+                    Ok(Integrated::Stopped)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     /// What committing right now would record for `path`: `HEAD` against the

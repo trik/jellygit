@@ -9,6 +9,44 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Pull asks instead of refusing.** A branch that has moved on both sides is
+  the common case, and until now it was met with an error and no way past it.
+  The fetch still happens, and then the two histories are put to the user:
+  **rebase and fast-forward**, **merge**, or **cancel**.
+  - Nothing is written before the answer — not even the fetch's effect on the
+    branch — so cancelling is a complete answer and leaves the repository
+    exactly as it was.
+  - The question says how far apart the two are, in commits.
+  - What gets integrated is the commit the dialog described, by id. A fetch in
+    between moves `FETCH_HEAD`; it must not quietly change what was agreed to.
+  - Either way can collide, and a collision is not an error: git has stopped
+    with the working tree half-applied, so the Conflicts screen opens on it
+    rather than a red banner appearing.
+  - A merge records `Merge origin/main into main` rather than git's
+    `Merge commit 'b06ac7f'`, which is what merging by id would otherwise leave
+    in the history.
+  - A pull with nothing to bring down now says so instead of reporting a pull.
+
+### Changed
+
+- The Conflicts screen opens when conflicts **appear** rather than for as long
+  as they are there. It used to be reachable only from the Changes screen, so a
+  rebase started from the history left the user where they were; now it opens
+  from wherever they are. Clicking back to the history mid-conflict sticks,
+  which it would not have under a rule that kept re-asserting itself.
+
+### Fixed
+
+- **"Take theirs" answered the wrong hunk.** The loop over the two sides
+  shadowed the hunk index with its own column index, so every "take theirs"
+  went to hunk 1 and every "take ours" to hunk 0, whichever hunk was clicked.
+  The screen counted the answer and showed the file as resolved; the file on
+  disk kept its markers and stayed conflicted, with nothing on screen admitting
+  it. Answers are now refused outright if they name a hunk the file does not
+  have, so the same mistake cannot corrupt the set silently again.
+
+### Added
+
 - **Conflicts.** A stopped merge, rebase, cherry-pick or revert is now
   recognised for what it is, shown with what it was applying and how far it got,
   and resolvable without leaving the app.
@@ -66,10 +104,7 @@ The format follows [Keep a Changelog], and the project adheres to
     one that is not.
   - **Branches**: create from the selected commit or `HEAD`, check out, delete,
     and delete-if-unmerged, from the sidebar.
-  - **Remotes**: fetch, push, and a pull that fast-forwards or fails. A pull
-    that cannot fast-forward stops rather than writing a merge commit, so a
-    merge is always a decision rather than something found in the history
-    afterwards.
+  - **Remotes**: fetch, push, and a pull that fast-forwards.
   - A status bar carrying the current branch, what is staged, what is
     conflicted, and the last thing that happened.
 - git runs with `GIT_TERMINAL_PROMPT=0`: a GUI has no terminal to prompt on, so
@@ -86,10 +121,6 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Known limitations
 
-- **Pull behaviour is provisional.** A diverged branch is refused outright, with
-  nothing offered to get past it — and diverging is the common case. Whether the
-  app should rebase, offer the choice, or defer to the user's own `pull.rebase`
-  setting is still open.
 - The file lists show no per-file line counts; the design system's `FileRow`
   specifies them. They need a `--numstat` pass that is not written yet.
 - Fetch, push and pull act on the first remote configured. Choosing between

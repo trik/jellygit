@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
-use jg_git::{ChangeKind, FileChange, FileDiff, InProgress, ObjectId, RefKind, Status};
+use jg_git::{ChangeKind, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Status};
 
 use crate::commit::{Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
@@ -21,6 +21,64 @@ enum View {
     History,
     Changes,
     Conflicts,
+}
+
+/// Which screen a change in the working tree should move to, if any.
+///
+/// The move happens when conflicts *appear*, not for as long as they are
+/// there: a stopped merge is not something to leave someone to discover, but
+/// someone who has clicked back to the history in the middle of one meant to
+/// go there, and dragging them back on the next refresh would be a fight.
+/// Leaving is the other way round — once the operation is over the tab is gone,
+/// and staying would strand them on an empty screen.
+fn follow(view: View, conflicted: bool, was_conflicted: bool, stopped: bool) -> Option<View> {
+    if conflicted && !was_conflicted {
+        return Some(View::Conflicts);
+    }
+    if view == View::Conflicts && !stopped {
+        return Some(View::History);
+    }
+    None
+}
+
+/// A pull that found both sides had moved, waiting on the user to say how to
+/// reconcile them.
+///
+/// Nothing has been written at this point beyond the fetch, so dismissing this
+/// is a complete answer: the repository is exactly as it was.
+struct Diverged {
+    remote: String,
+    branch: String,
+    onto: ObjectId,
+    ahead: usize,
+    behind: usize,
+}
+
+impl Diverged {
+    /// What `onto` is called, for the buttons and the status bar.
+    fn upstream(&self) -> String {
+        format!("{}/{}", self.remote, self.branch)
+    }
+
+    /// The sentence the dialog leads with. In commits rather than numbers,
+    /// because "1 commits" is the sort of thing that makes a tool look unfinished.
+    fn summary(&self) -> String {
+        let commits = |n: usize| {
+            if n == 1 {
+                "1 commit".to_owned()
+            } else {
+                format!("{n} commits")
+            }
+        };
+
+        format!(
+            "{} has {} that {} does not, and is missing {} from it.",
+            self.branch,
+            commits(self.ahead),
+            self.upstream(),
+            commits(self.behind),
+        )
+    }
 }
 
 /// What the detail pane is showing for the selected commit.
@@ -64,6 +122,11 @@ pub struct App {
     conflicts: Conflicts,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
+    /// A pull waiting on the user to say how to reconcile a divergence.
+    diverged: Option<Diverged>,
+    /// Whether the last refresh saw conflicts, so that arriving at them can be
+    /// told apart from sitting in them.
+    was_conflicted: bool,
 
     theme: Theme,
     palette: Palette,
@@ -103,6 +166,8 @@ impl App {
             changes: Changes::default(),
             conflicts: Conflicts::default(),
             naming_branch: None,
+            diverged: None,
+            was_conflicted: false,
             theme,
             palette,
         }
@@ -186,6 +251,21 @@ impl App {
                         self.changes.diff = Some(diff);
                     }
                 }
+                Reply::Diverged {
+                    remote,
+                    branch,
+                    onto,
+                    ahead,
+                    behind,
+                } => {
+                    self.diverged = Some(Diverged {
+                        remote,
+                        branch,
+                        onto,
+                        ahead,
+                        behind,
+                    });
+                }
                 Reply::Done(note) => {
                     self.busy = false;
                     // Only now: a commit that git refused should leave the
@@ -209,21 +289,16 @@ impl App {
         self.follow_the_conflicts();
     }
 
-    /// Put the user on the Conflicts screen when there are conflicts, and take
-    /// them off it when there are not.
-    ///
-    /// A stopped merge is not something to leave someone to discover, and the
-    /// tab disappears once it is over — staying would strand them on an empty
-    /// screen with no way back to it.
+    /// Put the user on the Conflicts screen when conflicts appear, and take
+    /// them off it when the operation is over.
     fn follow_the_conflicts(&mut self) {
         let conflicted = self.status.as_ref().is_some_and(Status::has_conflicts);
         let stopped = conflicted || self.in_progress.is_some();
 
-        match self.view {
-            View::Changes if conflicted => self.view = View::Conflicts,
-            View::Conflicts if !stopped => self.view = View::History,
-            _ => {}
+        if let Some(view) = follow(self.view, conflicted, self.was_conflicted, stopped) {
+            self.view = view;
         }
+        self.was_conflicted = conflicted;
     }
 
     /// Act on what the Changes screen reported the user did.
@@ -438,6 +513,7 @@ impl eframe::App for App {
         });
 
         self.new_branch_dialog(ui);
+        self.diverged_dialog(ui);
     }
 }
 
@@ -668,7 +744,7 @@ impl App {
         let enabled = against.is_some() && !self.busy;
         let pushed = button(ui, enabled, "Push").clicked();
         let pulled = button(ui, enabled, "Pull")
-            .on_hover_text("Fetch and fast-forward; refuses to write a merge commit")
+            .on_hover_text("Fetch and fast-forward, or ask how to reconcile a divergence")
             .clicked();
         let fetched = button(ui, enabled, "Fetch").clicked();
 
@@ -810,6 +886,95 @@ impl App {
             self.naming_branch = None;
         } else {
             self.naming_branch = Some(name);
+        }
+    }
+
+    /// Ask how to reconcile a branch a pull found had diverged.
+    ///
+    /// The two ways out leave different histories behind, so the choice is put
+    /// to the user rather than guessed at from configuration. Dismissing the
+    /// dialog is a real answer — the fetch already happened and nothing else
+    /// has, so walking away leaves the repository exactly where it was.
+    fn diverged_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(diverged) = &self.diverged else {
+            return;
+        };
+        let p = self.palette;
+        let upstream = diverged.upstream();
+        let summary = diverged.summary();
+        let onto = diverged.onto;
+
+        let mut chosen: Option<Integrate> = None;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("diverged")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("The branches have diverged")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(summary)
+                    .font(style::ui(text::FS_13))
+                    .color(p.fg_secondary),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new("Nothing has been changed yet.")
+                    .font(style::ui(text::FS_11))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_5);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let rebase = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Rebase and fast-forward")
+                                    .font(style::medium(text::FS_13)),
+                            )
+                            .fill(p.accent),
+                        )
+                        .on_hover_text(format!(
+                            "Replay your commits on top of {upstream}, leaving the history linear"
+                        ))
+                        .clicked();
+                    let merge = ui
+                        .button(RichText::new("Merge").font(style::ui(text::FS_13)))
+                        .on_hover_text(
+                            "Join the two with a merge commit, leaving both sides as they are",
+                        )
+                        .clicked();
+                    if ui
+                        .button(RichText::new("Cancel").font(style::ui(text::FS_13)))
+                        .on_hover_text("Leave the branch as it is; what was fetched stays fetched")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+
+                    if rebase {
+                        chosen = Some(Integrate::Rebase);
+                    } else if merge {
+                        chosen = Some(Integrate::Merge);
+                    }
+                });
+            });
+        });
+
+        if let Some(how) = chosen {
+            self.write(Write::Integrate {
+                onto,
+                how,
+                label: upstream,
+            });
+            close = true;
+        }
+        if close || modal.should_close() {
+            self.diverged = None;
         }
     }
 
@@ -1242,7 +1407,58 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_age, format_date};
+    use super::{Diverged, View, follow, format_age, format_date};
+
+    #[test]
+    fn conflicts_appearing_opens_the_screen_whatever_was_on_it() {
+        for from in [View::History, View::Changes] {
+            assert_eq!(follow(from, true, false, true), Some(View::Conflicts));
+        }
+    }
+
+    #[test]
+    fn conflicts_that_are_merely_still_there_leave_the_view_alone() {
+        // Someone who clicked back to the history mid-conflict meant to.
+        assert_eq!(follow(View::History, true, true, true), None);
+        assert_eq!(follow(View::Conflicts, true, true, true), None);
+    }
+
+    #[test]
+    fn the_screen_closes_once_the_operation_is_over() {
+        assert_eq!(
+            follow(View::Conflicts, false, true, false),
+            Some(View::History)
+        );
+    }
+
+    #[test]
+    fn a_resolved_but_unfinished_operation_stays_on_the_screen() {
+        // Every conflict answered, nothing continued yet: the Continue button
+        // is on the screen this would have closed.
+        assert_eq!(follow(View::Conflicts, false, true, true), None);
+    }
+
+    fn diverged(ahead: usize, behind: usize) -> Diverged {
+        Diverged {
+            remote: "origin".into(),
+            branch: "main".into(),
+            onto: super::ObjectId::from_bytes_or_panic(&[1; 20]),
+            ahead,
+            behind,
+        }
+    }
+
+    #[test]
+    fn a_divergence_is_described_in_commits_not_bare_numbers() {
+        assert_eq!(
+            diverged(1, 1).summary(),
+            "main has 1 commit that origin/main does not, and is missing 1 commit from it."
+        );
+        assert_eq!(
+            diverged(2, 3).summary(),
+            "main has 2 commits that origin/main does not, and is missing 3 commits from it."
+        );
+    }
 
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;

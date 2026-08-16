@@ -16,7 +16,7 @@ pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
     conflict_starts, parse as parse_conflicts,
 };
-pub use work::{FileStatus, Status, StatusEntry};
+pub use work::{FileStatus, Integrate, Integrated, Pulled, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.
 #[derive(Debug, thiserror::Error)]
