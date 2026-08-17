@@ -538,18 +538,50 @@ impl Repo {
     }
 
     fn git_bytes(&self, args: &[impl AsRef<str>]) -> Result<Vec<u8>, Error> {
+        self.run(args, None)
+    }
+
+    /// Run git with `input` on its standard input, for the commands that read a
+    /// patch rather than take one as an argument.
+    pub(crate) fn git_stdin(&self, args: &[impl AsRef<str>], input: &[u8]) -> Result<(), Error> {
+        self.run(args, Some(input))?;
+        Ok(())
+    }
+
+    fn run(&self, args: &[impl AsRef<str>], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
         let dir: &Path = self.workdir().ok_or(Error::Bare)?;
         let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
 
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(&args)
             .current_dir(dir)
             // A GUI has no terminal to prompt on. Without this, a fetch needing
             // a password blocks forever behind a prompt nobody can see;
             // credential *helpers* still run, so configured credentials work.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .output()?;
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let out = match input {
+            None => command.output()?,
+            Some(input) => {
+                let mut child = command.spawn()?;
+                // Dropped before waiting, so git sees end-of-input rather than
+                // both sides sitting on a pipe that never closes.
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| Error::Parse("git did not offer a standard input".to_owned()))?;
+                std::io::Write::write_all(&mut stdin, input)?;
+                drop(stdin);
+                child.wait_with_output()?
+            }
+        };
 
         if out.status.success() {
             return Ok(out.stdout);
@@ -571,7 +603,7 @@ impl Repo {
 ///
 /// Without this a file genuinely called `*.rs` would be expanded as a glob and
 /// stage its neighbours instead.
-fn pathspec(path: impl AsRef<str>) -> String {
+pub(crate) fn pathspec(path: impl AsRef<str>) -> String {
     format!(":(literal,top){}", path.as_ref())
 }
 

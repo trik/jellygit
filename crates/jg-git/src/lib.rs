@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 pub use gix::ObjectId;
 
 mod conflict;
+mod patch;
 mod work;
 pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
     conflict_starts, parse as parse_conflicts,
 };
+pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use work::{FileStatus, Integrate, Integrated, Pulled, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.

@@ -8,7 +8,7 @@
 //! functions.
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
-use jg_git::{FileDiff, FileStatus, Status, StatusEntry};
+use jg_git::{Chosen, FileDiff, FileStatus, Patch, Status, StatusEntry};
 
 use crate::diff;
 use crate::style;
@@ -36,9 +36,27 @@ pub enum Action {
     StageAll,
     UnstageAll,
     Discard(Vec<String>),
-    Commit { summary: String, body: String },
+    Commit {
+        summary: String,
+        body: String,
+    },
+    /// Move only part of a file between the two halves.
+    Hunks {
+        path: String,
+        chosen: Vec<Chosen>,
+        staged: bool,
+    },
     Select(Selection),
     Refresh,
+}
+
+/// `1 hunk`, `3 hunks`.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// Why the commit button is not available. Ordered by how much it matters:
@@ -138,6 +156,10 @@ pub struct Changes {
     pub summary: String,
     pub body: String,
     pub selection: Option<Selection>,
+    /// The selected file's changes, hunk by hunk, and what the screen stages
+    /// from. Held rather than re-read so a choice acts on what was on screen.
+    pub patch: Option<Patch>,
+    /// The whole-file view, for a file with no hunks to choose between.
     pub diff: Option<FileDiff>,
     /// Paths waiting on a "really throw this away?" answer. Discarding is the
     /// one action here that destroys work no commit holds.
@@ -150,6 +172,7 @@ impl Changes {
         self.summary.clear();
         self.body.clear();
         self.selection = None;
+        self.patch = None;
         self.diff = None;
     }
 
@@ -162,6 +185,7 @@ impl Changes {
         });
         if !still_there {
             self.selection = None;
+            self.patch = None;
             self.diff = None;
         }
     }
@@ -236,7 +260,9 @@ impl Changes {
             });
 
             ui.separator();
-            self.diff_pane(ui, p);
+            if let Some(a) = self.diff_pane(ui, p, busy) {
+                action = Some(a);
+            }
         });
 
         if let Some(a) = self.confirm_discard(ui, p) {
@@ -520,11 +546,13 @@ impl Changes {
         action
     }
 
-    fn diff_pane(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let Some(selection) = &self.selection else {
+    fn diff_pane(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool) -> Option<Action> {
+        let Some(selection) = self.selection.clone() else {
             diff::note(ui, p, "Pick a file to see what changed.");
-            return;
+            return None;
         };
+        let staged = selection.side == Side::Staged;
+        let mut action = None;
 
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
@@ -534,21 +562,48 @@ impl Changes {
                         .color(p.fg_primary),
                 );
                 ui.label(
-                    RichText::new(match selection.side {
-                        Side::Staged => "staged",
-                        Side::Unstaged => "not staged",
-                    })
-                    .font(style::ui(text::FS_11))
-                    .color(p.fg_muted),
+                    RichText::new(if staged { "staged" } else { "not staged" })
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
                 );
+                if let Some(patch) = &self.patch
+                    && !patch.hunks.is_empty()
+                {
+                    ui.label(
+                        RichText::new(plural(patch.hunks.len(), "hunk", "hunks"))
+                            .font(style::mono(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                }
             });
             ui.separator();
 
-            match &self.diff {
-                Some(d) => diff::view(ui, p, "worktree-diff", d),
-                None => diff::spinner(ui, p, "reading diff…"),
+            match (&self.patch, &self.diff) {
+                (Some(patch), _) if !patch.hunks.is_empty() => {
+                    let verb = if staged { "Unstage" } else { "Stage" };
+                    if let Some(diff::Clicked::Hunk(n)) =
+                        diff::patch_view(ui, p, "worktree-patch", patch, verb, busy)
+                    {
+                        // Every other hunk left alone: the point of the button
+                        // is that it acts on the one it sits on.
+                        let mut chosen = vec![Chosen::Nothing; patch.hunks.len()];
+                        chosen[n] = Chosen::Whole;
+                        action = Some(Action::Hunks {
+                            path: selection.path.clone(),
+                            chosen,
+                            staged,
+                        });
+                    }
+                }
+                // No hunks to choose between: an untracked file, which is not
+                // in the index to be patched against, or a binary one.
+                (_, Some(d)) => diff::view(ui, p, "worktree-diff", d),
+                (Some(patch), None) if patch.binary => diff::note(ui, p, "Binary file."),
+                _ => diff::spinner(ui, p, "reading diff…"),
             }
         });
+
+        action
     }
 
     /// Ask before throwing work away. This is the only action on the screen

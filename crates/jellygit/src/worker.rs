@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
-    Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate, Integrated, ObjectId,
-    Pulled, RefEntry, Repo, Status, Take,
+    Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate, Integrated,
+    ObjectId, Patch, Pulled, RefEntry, Repo, Status, Take,
 };
 use jg_graph::Layout;
 
@@ -77,9 +77,10 @@ pub enum Request {
     Changes(ObjectId),
     Diff(ObjectId, String),
     Status,
-    /// A working-tree diff: `HEAD` against the index when `staged`, the index
+    /// What a working-tree file has changed, as a patch that can be staged a
+    /// piece at a time: `HEAD` against the index when `staged`, the index
     /// against the file on disk when not.
-    WorkDiff {
+    WorkPatch {
         path: String,
         staged: bool,
     },
@@ -96,6 +97,19 @@ pub enum Request {
 pub enum Write {
     Stage(Vec<String>),
     Unstage(Vec<String>),
+    /// Stage or unstage only the chosen parts of an already-read patch.
+    ///
+    /// The patch travels with the choices, as a conflict's parse does: the
+    /// user chose against what was on screen, and re-reading it here could
+    /// pick up an edit made in the meantime and stage something they never
+    /// saw. A patch that no longer applies is refused by git, which is the
+    /// right answer.
+    Hunks {
+        path: String,
+        patch: Box<Patch>,
+        chosen: Vec<Chosen>,
+        staged: bool,
+    },
     StageAll,
     UnstageAll,
     Discard(Vec<String>),
@@ -155,10 +169,15 @@ pub enum Reply {
         path: String,
         file: Option<Box<ConflictFile>>,
     },
-    WorkDiff {
+    WorkPatch {
         path: String,
         staged: bool,
-        diff: FileDiff,
+        patch: Box<Patch>,
+        /// What to show when the patch has no hunks to show. An untracked file
+        /// is not in the index, so there is nothing to diff it against and
+        /// nothing to stage a piece of — but its contents are still worth
+        /// seeing before staging the whole thing.
+        whole: Option<FileDiff>,
     },
     /// A pull found the branch and its upstream had both moved. Nothing was
     /// written: how to reconcile them is the user's to choose.
@@ -270,17 +289,15 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
             }),
             Err(e) => out.push(Reply::Failed(e.to_string())),
         },
-        Request::WorkDiff { path, staged } => {
-            let diff = if staged {
-                repo.staged_diff(&path)
-            } else {
-                repo.worktree_diff(&path)
-            };
-            match diff {
-                Ok(diff) => out.push(Reply::WorkDiff { path, staged, diff }),
-                Err(e) => out.push(Reply::Failed(e.to_string())),
-            }
-        }
+        Request::WorkPatch { path, staged } => match work_patch(repo, &path, staged) {
+            Ok((patch, whole)) => out.push(Reply::WorkPatch {
+                path,
+                staged,
+                patch: Box::new(patch),
+                whole,
+            }),
+            Err(e) => out.push(Reply::Failed(e.to_string())),
+        },
         Request::Write(write) => {
             let moves_a_ref = write.moves_a_ref();
             match perform(repo, write, out) {
@@ -311,6 +328,7 @@ impl Write {
             self,
             Write::Stage(_)
                 | Write::Unstage(_)
+                | Write::Hunks { .. }
                 | Write::StageAll
                 | Write::UnstageAll
                 | Write::Discard(_)
@@ -359,6 +377,27 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             let note = format!("Unstaged {}", plural(paths.len(), "file", "files"));
             repo.unstage(&paths).map_err(|e| e.to_string())?;
             note
+        }
+        Write::Hunks {
+            path,
+            patch,
+            chosen,
+            staged,
+        } => {
+            let taken = chosen.iter().filter(|c| **c != Chosen::Nothing).count();
+            let done = if staged {
+                repo.unstage_hunks(&patch, &chosen)
+            } else {
+                repo.stage_hunks(&patch, &chosen)
+            }
+            .map_err(|e| e.to_string())?;
+
+            let verb = if staged { "Unstaged" } else { "Staged" };
+            if done {
+                format!("{verb} {} of {path}", plural(taken, "hunk", "hunks"))
+            } else {
+                "Nothing was chosen".to_owned()
+            }
         }
         Write::StageAll => {
             repo.stage_all().map_err(|e| e.to_string())?;
@@ -477,6 +516,26 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
     };
 
     Ok(note)
+}
+
+/// A file's patch, and a whole-file diff to fall back on when it has no hunks.
+///
+/// Deciding here rather than in the UI keeps the second read on the side that
+/// has the repository open: the screen would otherwise have to ask, be told
+/// "nothing", and ask again.
+fn work_patch(repo: &Repo, path: &str, staged: bool) -> Result<(Patch, Option<FileDiff>), String> {
+    let patch = repo.patch(path, staged).map_err(|e| e.to_string())?;
+    if !patch.hunks.is_empty() || patch.binary {
+        return Ok((patch, None));
+    }
+
+    let whole = if staged {
+        repo.staged_diff(path)
+    } else {
+        repo.worktree_diff(path)
+    };
+
+    Ok((patch, Some(whole.map_err(|e| e.to_string())?)))
 }
 
 fn load(path: &Path) -> Result<(Repo, Loaded), String> {

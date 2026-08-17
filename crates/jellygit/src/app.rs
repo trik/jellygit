@@ -234,12 +234,28 @@ impl App {
                     self.changes.reconcile(&status);
                     self.conflicts.reconcile(&status);
                     self.status = Some(status);
+
+                    // The patch on screen described the working tree as it was
+                    // before whatever prompted this refresh. Staging one hunk
+                    // of three leaves two, and a stale patch would go on
+                    // offering the one already taken.
+                    if let Some(selection) = &self.changes.selection {
+                        self.worker.send(Request::WorkPatch {
+                            path: selection.path.clone(),
+                            staged: selection.side == Side::Staged,
+                        });
+                    }
                 }
                 Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
                 Reply::Conflict { path, file } => {
                     self.conflicts.loaded(&path, file.map(|f| *f));
                 }
-                Reply::WorkDiff { path, staged, diff } => {
+                Reply::WorkPatch {
+                    path,
+                    staged,
+                    patch,
+                    whole,
+                } => {
                     // A reply for a file the user has since clicked away from
                     // is stale, and would overwrite the one they are waiting on.
                     let wanted = self
@@ -248,7 +264,8 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.path == path && (s.side == Side::Staged) == staged);
                     if wanted {
-                        self.changes.diff = Some(diff);
+                        self.changes.patch = Some(*patch);
+                        self.changes.diff = whole;
                     }
                 }
                 Reply::Diverged {
@@ -313,7 +330,25 @@ impl App {
                 self.committing = true;
                 self.write(Write::Commit { summary, body });
             }
-            Action::Select(selection) => self.worker.send(Request::WorkDiff {
+            Action::Hunks {
+                path,
+                chosen,
+                staged,
+            } => {
+                // The screen holds the patch the user chose against; sending it
+                // along is what stops a re-read from staging an edit they never
+                // saw.
+                let Some(patch) = self.changes.patch.clone() else {
+                    return;
+                };
+                self.write(Write::Hunks {
+                    path,
+                    patch: Box::new(patch),
+                    chosen,
+                    staged,
+                });
+            }
+            Action::Select(selection) => self.worker.send(Request::WorkPatch {
                 path: selection.path,
                 staged: selection.side == Side::Staged,
             }),

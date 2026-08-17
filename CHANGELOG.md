@@ -9,6 +9,36 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Staging a hunk at a time.** Each hunk in the Changes screen carries its own
+  **Stage** — or **Unstage**, on the staged side — so an unrelated fix caught in
+  the same file no longer has to be committed along with everything else.
+  - The patch is git's own. `git diff` prints it, jellygit splits it into hunks,
+    and the chosen parts are reassembled and fed back to `git apply --cached`.
+    Building it out of the app's own diff type would mean inventing the parts
+    that type discards — the `index` line, `\ No newline at end of file`,
+    rename headers — and a patch git printed is a patch git will accept.
+  - **The pane now draws the patch it stages from.** It used to draw a diff
+    computed separately, which chunks hunks its own way: the hunks on screen
+    and the hunks being staged could have disagreed.
+  - Only the index moves. The file on disk is what the user is looking at, and
+    staging has never been a reason to rewrite it.
+  - The patch travels with the choice, as a conflict's parse does, so a hunk is
+    staged as it was on screen rather than as it is by the time the click is
+    served. A patch that no longer applies is refused by git.
+  - An untracked file has nothing in the index to diff against, so it has no
+    hunks and falls back to the whole-file view. It is staged whole.
+  - The underlying layer takes single lines as well as whole hunks, and both
+    directions are covered by tests against real `git apply`; only the whole-
+    hunk buttons are wired up so far.
+
+### Fixed
+
+- The diff pane went on showing a hunk after it had been staged. Nothing
+  re-read the patch once the write landed, so the screen offered a hunk that
+  had already moved.
+
+### Added
+
 - **Pull asks instead of refusing.** A branch that has moved on both sides is
   the common case, and until now it was met with an error and no way past it.
   The fetch still happens, and then the two histories are put to the user:
@@ -121,6 +151,8 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Known limitations
 
+- Line-level staging is built and tested in `jg-git` but has no controls yet:
+  the diff pane offers whole hunks only.
 - The file lists show no per-file line counts; the design system's `FileRow`
   specifies them. They need a `--numstat` pass that is not written yet.
 - Fetch, push and pull act on the first remote configured. Choosing between
