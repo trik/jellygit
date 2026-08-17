@@ -44,6 +44,25 @@ fn follow(view: View, conflicted: bool, was_conflicted: bool, stopped: bool) -> 
     None
 }
 
+/// Which remote the fetch, pull and push buttons act on.
+///
+/// The user's own choice while it still exists, and otherwise what git would
+/// have picked. Resolving it every frame rather than validating the choice when
+/// the repository changes means opening another repository, or dropping a
+/// remote in a terminal, needs no invalidation to stay honest — the stale name
+/// simply stops matching and the default answers instead.
+fn acting_on<'a>(
+    remotes: &'a [String],
+    default: Option<&'a str>,
+    chosen: Option<&'a str>,
+) -> Option<&'a str> {
+    let known = |name: Option<&'a str>| name.filter(|n| remotes.iter().any(|r| r == n));
+
+    known(chosen)
+        .or_else(|| known(default))
+        .or_else(|| remotes.first().map(String::as_str))
+}
+
 /// The changed-file list beside a commit's diff, matching the height the
 /// design system gives a file row.
 const FILE_LIST_W: f32 = 260.0;
@@ -142,6 +161,9 @@ pub struct App {
     /// Whether the last refresh saw conflicts, so that arriving at them can be
     /// told apart from sitting in them.
     was_conflicted: bool,
+    /// The remote the user picked, if they have. Resolved against what is
+    /// actually configured every time it is used — see [`acting_on`].
+    chosen_remote: Option<String>,
 
     theme: Theme,
     palette: Palette,
@@ -186,6 +208,7 @@ impl App {
             showing_stashes: false,
             stashing: None,
             was_conflicted: false,
+            chosen_remote: None,
             theme,
             palette,
         }
@@ -854,16 +877,21 @@ impl App {
         }
     }
 
-    /// Fetch, pull and push, against the first remote there is.
+    /// Fetch, pull and push, against the remote named beside them.
     ///
-    /// Choosing a remote is a decision worth a menu once a repository has more
-    /// than one; until that exists, acting on the first is what a single-remote
-    /// repository — nearly all of them — wants anyway.
+    /// Which one that is only becomes a question worth putting on screen once a
+    /// repository has more than one; with a single remote the picker would be a
+    /// control with nothing to pick, so the name goes on the tooltips instead.
     fn remote_buttons(&mut self, ui: &mut egui::Ui) {
         let Some(repo) = &self.repo else { return };
-        // Both are needed to push or pull: a detached HEAD has no branch to
-        // name, and without a remote there is nowhere to send it.
-        let against = repo.remotes.first().cloned().zip(repo.head.branch.clone());
+        let remotes = repo.remotes.clone();
+        let branch = repo.head.branch.clone();
+        let remote = acting_on(
+            &remotes,
+            repo.default_remote.as_deref(),
+            self.chosen_remote.as_deref(),
+        )
+        .map(str::to_owned);
 
         let button = |ui: &mut egui::Ui, enabled: bool, label: &str| {
             ui.add_enabled(
@@ -881,12 +909,32 @@ impl App {
             self.worker.send(Request::Status);
         }
 
+        // Both are needed to push or pull: a detached HEAD has no branch to
+        // name, and without a remote there is nowhere to send it.
+        let against = remote.clone().zip(branch.clone());
         let enabled = against.is_some() && !self.busy;
-        let pushed = button(ui, enabled, "Push").clicked();
-        let pulled = button(ui, enabled, "Pull")
-            .on_hover_text("Fetch and fast-forward, or ask how to reconcile a divergence")
+        let at = |verb: &str| match (&remote, &branch) {
+            (Some(remote), Some(branch)) => format!("{verb} {branch} — {remote}"),
+            _ => format!("{verb} — nothing to {} against", verb.to_lowercase()),
+        };
+
+        let pushed = button(ui, enabled, "Push")
+            .on_hover_text(at("Push"))
             .clicked();
-        let fetched = button(ui, enabled, "Fetch").clicked();
+        let pulled = button(ui, enabled, "Pull")
+            .on_hover_text(format!(
+                "{} — fast-forward, or ask how to reconcile a divergence",
+                at("Pull")
+            ))
+            .clicked();
+        let fetched = button(ui, enabled, "Fetch")
+            .on_hover_text(match &remote {
+                Some(remote) => format!("Fetch {remote}"),
+                None => "No remote is configured".to_owned(),
+            })
+            .clicked();
+
+        self.remote_picker(ui, &remotes, remote.as_deref());
 
         let Some((remote, branch)) = against else {
             return;
@@ -904,6 +952,51 @@ impl App {
         } else if fetched {
             self.write(Write::Fetch(remote));
         }
+    }
+
+    /// Which remote the three buttons act on, where there is a choice.
+    ///
+    /// The choice is remembered for as long as the window is open and no
+    /// further: writing it to the repository's config would be jellygit
+    /// quietly changing what a plain `git push` in a terminal does, which is
+    /// not a client's decision to make. Every session therefore starts on
+    /// git's own answer, which is the one the terminal would give too.
+    fn remote_picker(&mut self, ui: &mut egui::Ui, remotes: &[String], acting_on: Option<&str>) {
+        if remotes.len() < 2 {
+            return;
+        }
+        let Some(acting_on) = acting_on else { return };
+        let font = style::mono(text::FS_11);
+        let name = |text: &str| RichText::new(text).font(font.clone());
+
+        // Sized to the longest name it can be showing, so that picking one
+        // does not resize the toolbar under the pointer. Left to itself the
+        // box takes a fixed width far wider than any remote is named.
+        let widest = remotes
+            .iter()
+            .map(|remote| {
+                ui.painter()
+                    .layout_no_wrap(remote.clone(), font.clone(), Color32::PLACEHOLDER)
+                    .rect
+                    .width()
+            })
+            .fold(0.0_f32, f32::max);
+
+        egui::ComboBox::from_id_salt("remote-picker")
+            .width(widest)
+            .selected_text(name(acting_on))
+            .show_ui(ui, |ui| {
+                for remote in remotes {
+                    if ui
+                        .selectable_label(remote == acting_on, name(remote))
+                        .clicked()
+                    {
+                        self.chosen_remote = Some(remote.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Which remote to fetch, pull and push against");
     }
 
     /// Where the current branch is and what is waiting, along the bottom.
@@ -1761,7 +1854,46 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Diverged, View, follow, format_age, format_date};
+    use super::{Diverged, View, acting_on, follow, format_age, format_date};
+
+    /// The names a repository with somewhere to push has.
+    fn remotes() -> Vec<String> {
+        ["origin", "fork"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn nothing_is_acted_on_without_a_remote() {
+        assert_eq!(acting_on(&[], None, None), None);
+        assert_eq!(acting_on(&[], Some("origin"), Some("fork")), None);
+    }
+
+    #[test]
+    fn the_default_is_used_until_the_user_picks() {
+        assert_eq!(acting_on(&remotes(), Some("fork"), None), Some("fork"));
+    }
+
+    #[test]
+    fn a_choice_beats_the_default() {
+        assert_eq!(
+            acting_on(&remotes(), Some("origin"), Some("fork")),
+            Some("fork")
+        );
+    }
+
+    #[test]
+    fn a_remote_that_has_gone_falls_back_rather_than_acting_on_a_name_that_is_not_there() {
+        // Opening another repository leaves the old choice behind, and a
+        // remote can be dropped in a terminal while the window is open.
+        assert_eq!(
+            acting_on(&remotes(), Some("origin"), Some("elsewhere")),
+            Some("origin")
+        );
+        assert_eq!(
+            acting_on(&remotes(), Some("elsewhere"), Some("gone")),
+            Some("origin"),
+            "with neither name still configured, the first remote is all that is left"
+        );
+    }
 
     #[test]
     fn conflicts_appearing_opens_the_screen_whatever_was_on_it() {

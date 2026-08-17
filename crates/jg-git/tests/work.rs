@@ -625,6 +625,100 @@ fn remotes_are_listed_by_name() {
 }
 
 #[test]
+fn a_remote_configured_since_opening_is_seen_after_a_reload() {
+    // Configuration is read once, when the repository is opened, so a long-
+    // lived handle goes stale the moment a remote is added or dropped in a
+    // terminal. Refs are re-read on every call and so never show this.
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let mut repo = f.repo();
+    assert_eq!(repo.remotes().expect("remotes"), ["origin"]);
+
+    let _fork = f.add_remote("fork");
+    assert_eq!(
+        repo.remotes().expect("remotes"),
+        ["origin"],
+        "a handle opened beforehand cannot be expected to have noticed by itself"
+    );
+
+    repo.reload().expect("reload");
+
+    assert_eq!(repo.remotes().expect("remotes"), ["fork", "origin"]);
+}
+
+#[test]
+fn a_reload_notices_a_remote_that_has_gone() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let _fork = f.add_remote("fork");
+    let mut repo = f.repo();
+
+    f.git(&["remote", "remove", "fork"]);
+    repo.reload().expect("reload");
+
+    assert_eq!(repo.remotes().expect("remotes"), ["origin"]);
+    assert_eq!(repo.default_remote().as_deref(), Some("origin"));
+}
+
+#[test]
+fn a_repository_without_remotes_has_no_default() {
+    let f = Fixture::empty();
+    f.commit("one");
+
+    assert_eq!(f.repo().default_remote(), None);
+}
+
+#[test]
+fn the_only_remote_is_the_default_whatever_it_is_called() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _remote = f.add_remote("upstream");
+
+    assert_eq!(f.repo().default_remote().as_deref(), Some("upstream"));
+}
+
+#[test]
+fn origin_is_the_default_among_several() {
+    // The point of the test is that this is not the first name in any order
+    // the names might arrive in: `alpha` sorts first and `zulu` was added last.
+    let f = Fixture::empty();
+    f.commit("one");
+    let _alpha = f.add_remote("alpha");
+    let _origin = f.add_remote("origin");
+    let _zulu = f.add_remote("zulu");
+
+    assert_eq!(f.repo().default_remote().as_deref(), Some("origin"));
+}
+
+#[test]
+fn the_branchs_own_upstream_beats_origin() {
+    // A branch tracking a fork is acting on the fork, whatever else is
+    // configured — which is what `git push` with no arguments would do too.
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let _fork = f.add_remote("fork");
+    f.repo().push("fork", "main", true).expect("push");
+
+    assert_eq!(f.repo().default_remote().as_deref(), Some("fork"));
+}
+
+#[test]
+fn a_detached_head_still_has_a_default() {
+    // There is no branch to read a configured upstream from, but there is
+    // still only one place the buttons could sensibly act on.
+    let f = Fixture::empty();
+    let head = f.commit("one");
+    f.commit("two");
+    let _origin = f.add_remote("origin");
+    f.repo().checkout(&head).expect("checkout");
+
+    assert_eq!(f.repo().default_remote().as_deref(), Some("origin"));
+}
+
+#[test]
 fn pushing_puts_the_branch_on_the_remote() {
     let f = Fixture::empty();
     let head = f.commit("one");

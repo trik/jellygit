@@ -513,6 +513,20 @@ impl Repo {
         Ok(())
     }
 
+    /// Read the repository's own configuration again.
+    ///
+    /// Refs, objects and the working tree are read on every call, but
+    /// configuration is snapshotted when the repository is opened — so a
+    /// handle held across a `git remote add` in a terminal reports the remotes
+    /// as they were. Anything that reads config wants this first if the answer
+    /// is being shown to someone who can change it from elsewhere.
+    pub fn reload(&mut self) -> Result<(), Error> {
+        self.inner
+            .reload()
+            .map_err(|e| Error::Open(Box::new(gix::discover::Error::Open(e))))?;
+        Ok(())
+    }
+
     /// Every configured remote, by name.
     pub fn remotes(&self) -> Result<Vec<String>, Error> {
         Ok(self
@@ -521,6 +535,34 @@ impl Repo {
             .into_iter()
             .map(|name| name.to_string())
             .collect())
+    }
+
+    /// The remote to act on when the user has not said, chosen as git does.
+    ///
+    /// That is the checked-out branch's own upstream first — a branch tracking
+    /// a fork is worked against the fork, whatever else is configured — then
+    /// the only remote there is, then `origin`. `None` means there is nothing
+    /// to choose from, or a name that no longer resolves; either way the caller
+    /// has a list of its own to fall back on.
+    ///
+    /// Asked for the fetch direction, so that one answer serves all three
+    /// buttons. Splitting it by direction would let `remote.pushDefault` send a
+    /// push somewhere other than the remote named on screen.
+    pub fn default_remote(&self) -> Option<String> {
+        let direction = gix::remote::Direction::Fetch;
+        // `into_remote` reads the branch's own configuration and gives up
+        // entirely on a detached or unborn HEAD, where there is no branch to
+        // read — but the branch-independent default is still the right answer
+        // there, and gitoxide's own documentation says to pair the two.
+        let remote = self
+            .inner
+            .head()
+            .ok()?
+            .into_remote(direction)
+            .or_else(|| self.inner.find_default_remote(direction))?
+            .ok()?;
+
+        remote.name().map(|name| name.as_bstr().to_string())
     }
 
     pub fn fetch(&self, remote: &str) -> Result<(), Error> {

@@ -9,6 +9,31 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **A remote picker.** Fetch, pull and push act on the remote named beside them,
+  and with more than one configured a picker says which — and lets it be
+  changed.
+  - **The default is git's own**: the checked-out branch's upstream first, so a
+    branch tracking a fork is worked against the fork; then the only remote
+    there is; then `origin`. This replaces acting on whichever remote sorted
+    first, which in a repository with a fork was usually the wrong one.
+  - **With a single remote there is no picker**, since there would be nothing to
+    pick. The name goes on the buttons' tooltips instead — *Push main — origin*
+    — so where a click is about to send work is always readable.
+  - **A choice lasts as long as the window and no longer.** Recording it in the
+    repository's config would be jellygit quietly changing what a plain
+    `git push` in a terminal does, which is not a client's decision to make.
+  - A choice that stops matching anything configured falls back to the default
+    rather than acting on a name that is not there.
+
+### Fixed
+
+- **Refresh now re-reads the repository's configuration, not just its refs and
+  objects.** gitoxide snapshots config when a repository is opened, and
+  jellygit holds one handle for as long as the window is open — so a remote
+  added or dropped in a terminal was invisible however many times Refresh was
+  pressed, while the refs beside it updated. Found by driving the new picker:
+  it went on offering a remote that `git remote -v` no longer listed.
+
 - **Per-file line counts**, `+42 −8` at the end of every file row, as the
   design system's `FileRow` asks for. In the working tree they come from
   `--numstat`, for the same reason the status does — they have to agree exactly
@@ -225,7 +250,8 @@ The format follows [Keep a Changelog], and the project adheres to
 ### Known limitations
 
 - Fetch, push and pull act on the first remote configured. Choosing between
-  several is worth a menu once anything here has more than one.
+  several is worth a menu once anything here has more than one. *(Resolved by
+  the remote picker, above.)*
 
 ### Added
 

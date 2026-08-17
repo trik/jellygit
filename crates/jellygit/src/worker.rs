@@ -31,6 +31,8 @@ pub struct Loaded {
     /// All refs, for the sidebar, including any that fell outside the window.
     pub refs: Vec<RefEntry>,
     pub remotes: Vec<String>,
+    /// The one to act on when the user has not picked, as git would choose it.
+    pub default_remote: Option<String>,
 }
 
 impl Loaded {
@@ -44,6 +46,7 @@ impl Loaded {
         refs: Vec<RefEntry>,
         head: Head,
         remotes: Vec<String>,
+        default_remote: Option<String>,
     ) -> Self {
         let layout = jg_graph::layout(&commits, |c| c.id, |c| c.parents.as_slice());
 
@@ -65,6 +68,7 @@ impl Loaded {
             refs_by_row,
             refs,
             remotes,
+            default_remote,
         }
     }
 }
@@ -280,7 +284,9 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
 
     // Anything else that arrives before a repository is open, or after one
     // failed to open, is simply stale.
-    let Some((repo, path)) = open.as_ref() else {
+    // Taken mutably for `Reload` alone; every other request reborrows it
+    // shared, which is what they all take.
+    let Some((repo, path)) = open.as_mut() else {
         return;
     };
 
@@ -594,20 +600,36 @@ fn work_patch(repo: &Repo, path: &str, staged: bool) -> Result<(Patch, Option<Fi
 }
 
 fn load(path: &Path) -> Result<(Repo, Loaded), String> {
-    let repo = Repo::open(path).map_err(|e| e.to_string())?;
+    let mut repo = Repo::open(path).map_err(|e| e.to_string())?;
     let at = repo.workdir().unwrap_or(path).to_path_buf();
-    let loaded = reload(&repo, at)?;
+    let loaded = reload(&mut repo, at)?;
 
     Ok((repo, loaded))
 }
 
-fn reload(repo: &Repo, path: PathBuf) -> Result<Loaded, String> {
+/// Read the repository again, in place.
+///
+/// The configuration is re-read too, not just the refs and the objects: a
+/// remote added or dropped in a terminal is exactly the kind of thing someone
+/// presses Refresh about, and gitoxide caches config for the life of the
+/// handle. It costs a reopen, which the history walk below dwarfs.
+fn reload(repo: &mut Repo, path: PathBuf) -> Result<Loaded, String> {
+    repo.reload().map_err(|e| e.to_string())?;
+
     let commits = repo.history(HISTORY_LIMIT).map_err(|e| e.to_string())?;
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;
+    let default_remote = repo.default_remote();
 
-    Ok(Loaded::build(path, commits, refs, head, remotes))
+    Ok(Loaded::build(
+        path,
+        commits,
+        refs,
+        head,
+        remotes,
+        default_remote,
+    ))
 }
 
 #[cfg(test)]
@@ -649,7 +671,7 @@ mod tests {
     #[test]
     fn every_commit_gets_a_layout_row() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
-        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![]);
+        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None);
 
         assert_eq!(loaded.layout.rows.len(), 2);
     }
@@ -658,7 +680,7 @@ mod tests {
     fn refs_are_grouped_against_the_row_they_point_at() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
         let refs = vec![branch("main", 2), branch("old", 1), branch("also-here", 2)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![]);
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None);
 
         let names = |row: usize| -> Vec<String> {
             let mut names: Vec<String> = loaded.refs_by_row[&row]
@@ -683,7 +705,7 @@ mod tests {
     fn a_ref_outside_the_window_is_listed_but_not_placed() {
         let commits = vec![commit(2, vec![])];
         let refs = vec![branch("main", 2), branch("far-away", 9)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![]);
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None);
 
         assert_eq!(loaded.refs.len(), 2, "the sidebar lists every branch");
         assert_eq!(loaded.refs_by_row.len(), 1);
@@ -707,6 +729,7 @@ mod tests {
                 target: None,
             },
             vec![],
+            None,
         );
 
         assert!(loaded.layout.rows.is_empty());
