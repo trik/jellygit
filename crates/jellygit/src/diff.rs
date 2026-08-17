@@ -173,10 +173,101 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff) {
         });
 }
 
+#[cfg(test)]
+mod tests {
+    use super::Picked;
+    use jg_git::Chosen;
+
+    #[test]
+    fn picked_lines_are_grouped_under_the_hunk_they_belong_to() {
+        let mut picked = Picked::default();
+        picked.toggle(0, 3);
+        picked.toggle(2, 1);
+        picked.toggle(0, 7);
+
+        assert_eq!(
+            picked.chosen(3),
+            [
+                Chosen::Lines(vec![3, 7]),
+                // A hunk nobody picked from is left alone rather than emptied.
+                Chosen::Nothing,
+                Chosen::Lines(vec![1]),
+            ]
+        );
+    }
+
+    #[test]
+    fn picking_the_same_line_twice_puts_it_back() {
+        let mut picked = Picked::default();
+        picked.toggle(1, 4);
+        picked.toggle(1, 4);
+
+        assert!(picked.is_empty());
+        assert_eq!(picked.chosen(2), [Chosen::Nothing, Chosen::Nothing]);
+    }
+}
+
 /// Which row of a patch a click landed on.
 pub enum Clicked {
     /// The stage/unstage button on hunk `n`'s header.
     Hunk(usize),
+    /// A changed line, at `line` of hunk `hunk`, to add to or drop from the
+    /// selection.
+    Line { hunk: usize, line: usize },
+    /// The button that acts on whatever lines are selected.
+    Selection,
+}
+
+/// Which lines of which hunks the user has picked out.
+///
+/// Empty means "no line selection", which is what makes the per-hunk buttons
+/// the plain reading of the screen until someone starts choosing lines.
+#[derive(Default)]
+pub struct Picked {
+    lines: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl Picked {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    pub fn toggle(&mut self, hunk: usize, line: usize) {
+        if !self.lines.remove(&(hunk, line)) {
+            self.lines.insert((hunk, line));
+        }
+    }
+
+    fn has(&self, hunk: usize, line: usize) -> bool {
+        self.lines.contains(&(hunk, line))
+    }
+
+    /// The selection as the patch layer wants it: one entry per hunk.
+    pub fn chosen(&self, hunks: usize) -> Vec<jg_git::Chosen> {
+        (0..hunks)
+            .map(|h| {
+                let lines: Vec<usize> = self
+                    .lines
+                    .iter()
+                    .filter(|(hunk, _)| *hunk == h)
+                    .map(|(_, line)| *line)
+                    .collect();
+                if lines.is_empty() {
+                    jg_git::Chosen::Nothing
+                } else {
+                    jg_git::Chosen::Lines(lines)
+                }
+            })
+            .collect()
+    }
 }
 
 /// Paint `patch`, with a button on each hunk header to stage or unstage that
@@ -190,6 +281,7 @@ pub fn patch_view(
     id: &str,
     patch: &Patch,
     verb: &str,
+    picked: &Picked,
     busy: bool,
 ) -> Option<Clicked> {
     if patch.binary {
@@ -254,22 +346,38 @@ pub fn patch_view(
                         pos2(rect.max.x - BUTTON_W - space::SP_3, y),
                         vec2(BUTTON_W, row_h),
                     );
+                    // Once lines are being picked out, a whole-hunk button
+                    // beside them would be ambiguous about which it acts on.
+                    let label = if picked.is_empty() {
+                        verb.to_owned()
+                    } else {
+                        format!("{verb} {}", picked.len())
+                    };
                     if ui
                         .put(
                             at,
-                            egui::Button::new(RichText::new(verb).font(style::ui(text::FS_11)))
+                            egui::Button::new(RichText::new(label).font(style::ui(text::FS_11)))
                                 .frame(true),
                         )
-                        .on_hover_text("Only this hunk")
+                        .on_hover_text(if picked.is_empty() {
+                            "Only this hunk".to_owned()
+                        } else {
+                            format!("Only the {} selected lines", picked.len())
+                        })
                         .clicked()
                         && !busy
                     {
-                        clicked = Some(Clicked::Hunk(h));
+                        clicked = Some(if picked.is_empty() {
+                            Clicked::Hunk(h)
+                        } else {
+                            Clicked::Selection
+                        });
                     }
                     continue;
                 };
 
-                let line = &hunk.lines[line];
+                let at = line;
+                let line = &hunk.lines[at];
                 let sign = match line.kind {
                     PatchLineKind::Added => '+',
                     PatchLineKind::Removed => '-',
@@ -292,6 +400,43 @@ pub fn patch_view(
                     },
                     &font,
                 );
+
+                // A hunk that cannot be divided is offered whole or not at all,
+                // so its lines are not worth clicking.
+                if !line.is_change() || !hunk.divisible() {
+                    continue;
+                }
+
+                let hit = ui.interact(rect, egui::Id::new((id, h, at)), Sense::click());
+                if picked.has(h, at) {
+                    // A tick in the margin, left of the line numbers: the row is
+                    // already tinted by what it does to the file, so another
+                    // fill would say two things at once.
+                    painter.text(
+                        pos2(rect.min.x + space::SP_2, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "✔",
+                        font.clone(),
+                        p.accent,
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        0,
+                        egui::Stroke::new(1.0, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if hit.hovered() {
+                    painter.text(
+                        pos2(rect.min.x + space::SP_2, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "✔",
+                        font.clone(),
+                        p.fg_muted,
+                    );
+                }
+                if hit.clicked() && !busy {
+                    clicked = Some(Clicked::Line { hunk: h, line: at });
+                }
             }
         });
 

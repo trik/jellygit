@@ -27,9 +27,19 @@ The format follows [Keep a Changelog], and the project adheres to
     served. A patch that no longer applies is refused by git.
   - An untracked file has nothing in the index to diff against, so it has no
     hunks and falls back to the whole-file view. It is staged whole.
-  - The underlying layer takes single lines as well as whole hunks, and both
-    directions are covered by tests against real `git apply`; only the whole-
-    hunk buttons are wired up so far.
+- **Staging single lines.** Clicking a changed line picks it out; the hunk's
+  button then reads **Stage 2** and acts on the selection instead of the hunk.
+  This is the case whole-hunk staging cannot express: two unrelated edits close
+  enough together that git puts them in one hunk.
+  - Unstaging is the mirror image, and the difference is not cosmetic. Staging
+    leaves an unchosen *removal* as context and drops an unchosen addition;
+    unstaging leaves an unchosen *addition* as context and drops the removal.
+    Whichever side the index is on has to be left intact.
+  - A hunk carrying `\ No newline at end of file` against a changed line is
+    offered whole only. Taking half of that change would need the file's last
+    line both to end the file and to be followed by another.
+  - The selection is dropped whenever the patch is re-read: line 4 of hunk 2
+    means nothing once the hunks have been recut.
 
 ### Fixed
 
@@ -151,8 +161,6 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Known limitations
 
-- Line-level staging is built and tested in `jg-git` but has no controls yet:
-  the diff pane offers whole hunks only.
 - The file lists show no per-file line counts; the design system's `FileRow`
   specifies them. They need a `--numstat` pass that is not written yet.
 - Fetch, push and pull act on the first remote configured. Choosing between

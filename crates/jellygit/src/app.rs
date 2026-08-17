@@ -264,8 +264,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.path == path && (s.side == Side::Staged) == staged);
                     if wanted {
-                        self.changes.patch = Some(*patch);
-                        self.changes.diff = whole;
+                        self.changes.patched(*patch, whole);
                     }
                 }
                 Reply::Diverged {

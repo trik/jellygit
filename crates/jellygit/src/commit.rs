@@ -161,6 +161,10 @@ pub struct Changes {
     pub patch: Option<Patch>,
     /// The whole-file view, for a file with no hunks to choose between.
     pub diff: Option<FileDiff>,
+    /// Lines picked out of the patch, when the user is choosing more finely
+    /// than a whole hunk. Cleared whenever the patch underneath it changes:
+    /// line 4 of hunk 2 means nothing once the hunks have been recut.
+    picked: diff::Picked,
     /// Paths waiting on a "really throw this away?" answer. Discarding is the
     /// one action here that destroys work no commit holds.
     pending_discard: Option<Vec<String>>,
@@ -174,6 +178,16 @@ impl Changes {
         self.selection = None;
         self.patch = None;
         self.diff = None;
+        self.picked.clear();
+    }
+
+    /// Take a freshly read patch, and forget which lines were picked out of the
+    /// last one. Line 4 of hunk 2 means nothing once the hunks have been recut,
+    /// and a selection that survives a restage would act on lines nobody chose.
+    pub fn patched(&mut self, patch: Patch, whole: Option<FileDiff>) {
+        self.patch = Some(patch);
+        self.diff = whole;
+        self.picked.clear();
     }
 
     /// Drop a selection that the working tree no longer has, so the diff pane
@@ -187,6 +201,7 @@ impl Changes {
             self.selection = None;
             self.patch = None;
             self.diff = None;
+            self.picked.clear();
         }
     }
 
@@ -581,13 +596,31 @@ impl Changes {
             match (&self.patch, &self.diff) {
                 (Some(patch), _) if !patch.hunks.is_empty() => {
                     let verb = if staged { "Unstage" } else { "Stage" };
-                    if let Some(diff::Clicked::Hunk(n)) =
-                        diff::patch_view(ui, p, "worktree-patch", patch, verb, busy)
-                    {
+                    let hunks = patch.hunks.len();
+                    let chosen = match diff::patch_view(
+                        ui,
+                        p,
+                        "worktree-patch",
+                        patch,
+                        verb,
+                        &self.picked,
+                        busy,
+                    ) {
                         // Every other hunk left alone: the point of the button
                         // is that it acts on the one it sits on.
-                        let mut chosen = vec![Chosen::Nothing; patch.hunks.len()];
-                        chosen[n] = Chosen::Whole;
+                        Some(diff::Clicked::Hunk(n)) => {
+                            let mut chosen = vec![Chosen::Nothing; hunks];
+                            chosen[n] = Chosen::Whole;
+                            Some(chosen)
+                        }
+                        Some(diff::Clicked::Selection) => Some(self.picked.chosen(hunks)),
+                        Some(diff::Clicked::Line { hunk, line }) => {
+                            self.picked.toggle(hunk, line);
+                            None
+                        }
+                        None => None,
+                    };
+                    if let Some(chosen) = chosen {
                         action = Some(Action::Hunks {
                             path: selection.path.clone(),
                             chosen,
