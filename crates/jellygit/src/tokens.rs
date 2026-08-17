@@ -93,6 +93,7 @@ pub mod space {
     pub const SP_6: f32 = 16.0;
     pub const SP_7: f32 = 20.0;
     pub const SP_8: f32 = 24.0;
+    pub const SP_9: f32 = 32.0;
 }
 
 /// Chrome metrics. The design system calls these load-bearing for the app kit,
@@ -116,7 +117,8 @@ pub mod radius {
     pub const PILL: u8 = 255;
 }
 
-/// Type sizes. Product surfaces live in 11–15px.
+/// Type sizes. Product surfaces live in 11–15px; the ramp goes on well past
+/// this, but the sizes above are for marketing pages that are not built here.
 pub mod text {
     pub const FS_11: f32 = 11.0;
     pub const FS_12: f32 = 12.0;
@@ -124,6 +126,9 @@ pub mod text {
     pub const FS_14: f32 = 14.0;
     pub const FS_15: f32 = 15.0;
     pub const FS_17: f32 = 17.0;
+    /// The one size above the product range the app uses: the Clone screen's
+    /// heading, which the design system sets at `--fs-24`.
+    pub const FS_24: f32 = 24.0;
 
     /// Line height for UI text.
     pub const LH_UI: f32 = 1.4;

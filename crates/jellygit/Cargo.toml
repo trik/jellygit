@@ -20,3 +20,4 @@ egui.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
 rfd.workspace = true
+directories = "6"

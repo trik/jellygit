@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 
 pub use gix::ObjectId;
 
+mod clone;
 mod conflict;
 mod patch;
 mod stash;
 mod work;
+pub use clone::{Progress, clone, destination};
 pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
     conflict_starts, parse as parse_conflicts,
@@ -57,6 +59,10 @@ pub enum Error {
     NothingInProgress,
     #[error("{0} is not a conflicted text file")]
     NotConflicted(PathBuf),
+    /// The user asked for it to stop. Not a failure, and worth its own variant
+    /// so that a screen can tell "you stopped this" from "this went wrong".
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// How a path changed between a commit and its first parent.

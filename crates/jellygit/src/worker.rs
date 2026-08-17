@@ -7,11 +7,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
-    Integrated, ObjectId, Patch, Pulled, RefEntry, Repo, Stash, Status, Take,
+    Integrated, ObjectId, Patch, Progress, Pulled, RefEntry, Repo, Stash, Status, Take,
 };
 use jg_graph::Layout;
 
@@ -90,6 +92,14 @@ pub enum Request {
     },
     /// The markers in a conflicted file, for the Conflicts screen.
     Conflict(String),
+    /// Bring `url` down into `into`. Runs on a thread of its own — a clone
+    /// takes minutes, and the repository already open has to stay usable
+    /// throughout, cancelling included.
+    Clone {
+        url: String,
+        into: PathBuf,
+    },
+    CancelClone,
     Write(Write),
 }
 
@@ -209,6 +219,13 @@ pub enum Reply {
         ahead: usize,
         behind: usize,
     },
+    /// One step of a clone, as git reported it.
+    Cloning(Progress),
+    /// A clone finished, and the repository is on disk at this path.
+    Cloned(PathBuf),
+    /// A clone stopped: `None` where the user asked it to, which is not an
+    /// error and should not be shown as one.
+    CloneEnded(Option<String>),
     /// A write landed, with a line to show for it.
     Done(String),
     Failed(String),
@@ -222,26 +239,58 @@ pub struct Worker {
 impl Worker {
     /// Spawn the worker. `wake` is called whenever a reply is ready, so that a
     /// window sitting idle repaints instead of waiting for the next input event.
-    pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (to_worker, requests) = channel::<Request>();
         let (replies, from_worker) = channel::<Reply>();
+        let wake = Arc::new(wake);
 
         std::thread::Builder::new()
             .name("jellygit-git".into())
-            .spawn(move || {
-                let mut open: Option<(Repo, PathBuf)> = None;
+            .spawn({
+                let wake = Arc::clone(&wake);
+                move || {
+                    let mut open: Option<(Repo, PathBuf)> = None;
+                    // Set while a clone is in flight, and the only way to reach it:
+                    // it is running on another thread and this one must stay free
+                    // to serve the repository that is already open.
+                    let mut cloning: Option<Arc<AtomicBool>> = None;
 
-                for request in requests {
-                    let mut out: Vec<Reply> = Vec::new();
-                    handle(request, &mut open, &mut out);
+                    for request in requests {
+                        match request {
+                            Request::Clone { url, into } => {
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                cloning = Some(Arc::clone(&cancel));
+                                let replies = replies.clone();
+                                let wake = Arc::clone(&wake);
+                                std::thread::Builder::new()
+                                    .name("jellygit-clone".into())
+                                    .spawn(move || {
+                                        run_clone(&url, &into, &cancel, &replies, &*wake)
+                                    })
+                                    .expect("spawn the clone thread");
+                                continue;
+                            }
+                            Request::CancelClone => {
+                                if let Some(cancel) = &cloning {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                                continue;
+                            }
+                            request => {
+                                let mut out: Vec<Reply> = Vec::new();
+                                handle(request, &mut open, &mut out);
 
-                    // A send error means the UI is gone, so there is nothing
-                    // left to do.
-                    let gone = out.into_iter().any(|reply| replies.send(reply).is_err());
-                    if gone {
-                        break;
+                                // A send error means the UI is gone, so there is nothing
+                                // left to do.
+                                let gone =
+                                    out.into_iter().any(|reply| replies.send(reply).is_err());
+                                if gone {
+                                    break;
+                                }
+                                wake();
+                            }
+                        }
                     }
-                    wake();
                 }
             })
             .expect("spawn the git worker");
@@ -292,6 +341,9 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
 
     match request {
         Request::Open(_) => unreachable!("handled above"),
+        Request::Clone { .. } | Request::CancelClone => {
+            unreachable!("served on the clone thread, not here")
+        }
         Request::Reload => match reload(repo, path.clone()) {
             Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
             Err(e) => out.push(Reply::Failed(e)),
@@ -605,6 +657,39 @@ fn load(path: &Path) -> Result<(Repo, Loaded), String> {
     let loaded = reload(&mut repo, at)?;
 
     Ok((repo, loaded))
+}
+
+/// Run a clone to its end, reporting each step git reports.
+///
+/// On its own thread, with its own copy of the reply channel: every progress
+/// line wakes the UI, and the worker thread carries on serving whatever
+/// repository is already open in the meantime.
+fn run_clone(
+    url: &str,
+    into: &Path,
+    cancel: &AtomicBool,
+    replies: &Sender<Reply>,
+    wake: &(dyn Fn() + Send + Sync),
+) {
+    let sent = jg_git::clone(
+        url,
+        into,
+        |progress| {
+            let _ = replies.send(Reply::Cloning(progress));
+            wake();
+        },
+        cancel,
+    );
+
+    let reply = match sent {
+        Ok(()) => Reply::Cloned(into.to_path_buf()),
+        // Stopping on request is an outcome, not a failure — the screen shows
+        // it as having gone back to where it started.
+        Err(jg_git::Error::Cancelled) => Reply::CloneEnded(None),
+        Err(e) => Reply::CloneEnded(Some(e.to_string())),
+    };
+    let _ = replies.send(reply);
+    wake();
 }
 
 /// Read the repository again, in place.

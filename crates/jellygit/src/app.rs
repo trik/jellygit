@@ -9,10 +9,12 @@ use jg_git::{
     Status,
 };
 
+use crate::clone::{self, CloneScreen};
 use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
+use crate::recent::Recent;
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
@@ -24,6 +26,7 @@ enum View {
     History,
     Changes,
     Conflicts,
+    Clone,
 }
 
 /// Which screen a change in the working tree should move to, if any.
@@ -147,6 +150,9 @@ pub struct App {
     in_progress: Option<InProgress>,
     changes: Changes,
     conflicts: Conflicts,
+    cloning: CloneScreen,
+    /// Repositories opened before, for the Clone screen to offer back.
+    recent: Recent,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
     /// A pull waiting on the user to say how to reconcile a divergence.
@@ -181,7 +187,12 @@ impl App {
         let worker = Worker::spawn(move || ctx.request_repaint());
 
         let opening = open.is_some();
+        // The one opened from the command line counts as recent too — it is
+        // the most recent there is — and this is the only way in that does not
+        // go through `App::open`.
+        let mut recent = Recent::load();
         if let Some(path) = open {
+            recent.remember(&path);
             worker.send(Request::Open(path));
         }
 
@@ -202,6 +213,8 @@ impl App {
             in_progress: None,
             changes: Changes::default(),
             conflicts: Conflicts::default(),
+            cloning: CloneScreen::default(),
+            recent,
             naming_branch: None,
             diverged: None,
             stashes: Vec::new(),
@@ -233,6 +246,11 @@ impl App {
     fn open(&mut self, path: PathBuf) {
         self.opening = true;
         self.error = None;
+        // Remembered on the way in rather than once it loads: a path that
+        // turns out not to be a repository is still one the user meant to go
+        // back to, and the list is offered with no promise that every entry
+        // still opens.
+        self.recent.remember(&path);
         self.worker.send(Request::Open(path));
     }
 
@@ -333,6 +351,21 @@ impl App {
                     }
                     self.note = Some(note);
                 }
+                Reply::Cloning(progress) => {
+                    self.cloning.state = clone::State::Running(Some(progress));
+                }
+                Reply::Cloned(path) => {
+                    self.cloning.state = clone::State::Done(path);
+                }
+                // The clone screen shows its own outcome, so this does not go
+                // to the error bar: a failure belongs beside the URL that
+                // caused it, and a cancellation is not a failure at all.
+                Reply::CloneEnded(why) => {
+                    self.cloning.state = match why {
+                        Some(why) => clone::State::Failed(why),
+                        None => clone::State::Idle,
+                    };
+                }
                 Reply::Failed(message) => {
                     self.opening = false;
                     self.busy = false;
@@ -419,6 +452,38 @@ impl App {
         }
     }
 
+    /// Act on what the Clone screen reported the user did.
+    fn act_on_clone(&mut self, action: clone::Action) {
+        match action {
+            clone::Action::Clone { url, into } => {
+                // Straight to the worker rather than through `write`: a clone
+                // touches no repository that is open, so it must not be held
+                // off by, or hold off, anything happening in one.
+                self.cloning.state = clone::State::Running(None);
+                self.worker.send(Request::Clone { url, into });
+            }
+            clone::Action::Cancel => self.worker.send(Request::CancelClone),
+            clone::Action::Open(path) => {
+                self.cloning.state = clone::State::Idle;
+                self.view = View::History;
+                self.open(path);
+            }
+            clone::Action::Browse => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    // A folder that is already a repository is one to open; any
+                    // other is where a clone should land. Guessing wrong either
+                    // way is worse than reading what is there.
+                    if path.join(".git").exists() {
+                        self.view = View::History;
+                        self.open(path);
+                    } else {
+                        self.cloning.into = path.display().to_string();
+                    }
+                }
+            }
+        }
+    }
+
     /// Act on what the Conflicts screen reported the user did.
     fn act_on_conflict(&mut self, action: conflicts::Action) {
         match action {
@@ -493,9 +558,15 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(space::SP_5);
-                    if ui.button("Open repository…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
+                    // The shortcut the design system puts on the Clone screen,
+                    // bound where it belongs — opening a repository is not
+                    // something to have to be on a particular screen for.
+                    let asked = ui
+                        .button("Open repository…")
+                        .on_hover_text("Open a repository  ·  Ctrl+O")
+                        .clicked()
+                        || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+                    if asked && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         self.open(path);
                     }
 
@@ -618,6 +689,17 @@ impl eframe::App for App {
                     self.act_on_conflict(action);
                 }
             }
+            View::Clone => {
+                let recent = std::mem::take(&mut self.recent);
+                // Refreshed here rather than held: opening something moves
+                // where the next clone would sensibly land.
+                self.cloning.base = recent.parent();
+                let action = self.cloning.ui(ui, &p, recent.paths());
+                self.recent = recent;
+                if let Some(action) = action {
+                    self.act_on_clone(action);
+                }
+            }
         });
 
         self.new_branch_dialog(ui);
@@ -650,6 +732,7 @@ impl App {
             (View::History, "History"),
             (View::Changes, "Changes"),
             (View::Conflicts, "Conflicts"),
+            (View::Clone, "Clone"),
         ] {
             if view == View::Conflicts && !stopped {
                 continue;

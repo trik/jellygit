@@ -9,6 +9,29 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The Clone screen**, built from the design system's `CloneScreen`: a remote
+  URL, where it should land, and the clone itself with progress as git reports
+  it.
+  - **The count, not just the bar**, as the design system asks — and the *phase*
+    with it, because git's phases each have their own total and 100% of
+    *Counting objects* is not nearly done. The transfer rate is shown where git
+    prints one.
+  - **Cancel** stops the clone and takes the half-made directory away with it,
+    so the next attempt does not fail for a second reason. Stopping on request
+    is reported as an outcome and not as an error.
+  - **The destination is proposed from the URL** — `…/owner/repo.git` offers
+    `repo` — under the directory the repositories already opened live in.
+    Never a bare relative name: `git clone` resolves one against the directory
+    it was run from, and a window has no such directory to speak of.
+  - **A failure shows what git said**, minus the narration around it: where git
+    marked lines as `fatal:` those are the message, rather than *Cloning
+    into '…'* reading as part of the problem.
+  - **Recent repositories**, the one thing jellygit now keeps between runs — a
+    list of paths at `<config>/jellygit/recent` and nothing else. Everything
+    opened goes in it, whether cloned, browsed to, or named on the command line.
+  - **Browse** reads what it is given: a folder that is already a repository is
+    opened, any other becomes the place to clone into.
+
 - **A remote picker.** Fetch, pull and push act on the remote named beside them,
   and with more than one configured a picker says which — and lets it be
   changed.

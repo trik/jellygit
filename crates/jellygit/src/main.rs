@@ -1,10 +1,12 @@
 //! jellygit — a fast, native git GUI.
 
 mod app;
+mod clone;
 mod commit;
 mod conflicts;
 mod diff;
 mod graph;
+mod recent;
 mod style;
 mod tokens;
 mod worker;
