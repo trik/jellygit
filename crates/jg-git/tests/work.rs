@@ -892,3 +892,100 @@ fn integrating_uses_what_the_user_was_shown_even_if_a_fetch_has_moved_on() {
         "a commit fetched after the choice was made must not be pulled in by it"
     );
 }
+
+// ------------------------------------------------------------- amending ----
+
+#[test]
+fn amending_replaces_the_last_commit_rather_than_adding_one() {
+    let f = Fixture::empty();
+    f.commit("first");
+    let second = f.commit("second");
+    let parent = f.git(&["rev-parse", "HEAD~1"]);
+
+    let id = f.repo().amend("reworded", "").expect("amend");
+
+    assert_eq!(
+        f.git(&["rev-list", "--count", "HEAD"]),
+        "2",
+        "no new commit"
+    );
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]), "reworded");
+    assert_eq!(
+        f.git(&["rev-parse", "HEAD~1"]),
+        parent,
+        "the parent is kept"
+    );
+    assert_ne!(id.to_string(), second, "and it is a different commit");
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), id.to_string());
+}
+
+#[test]
+fn amending_folds_in_whatever_is_staged() {
+    let f = Fixture::empty();
+    f.commit("first");
+    f.write("extra.txt", "late addition");
+    let repo = f.repo();
+    repo.stage(&["extra.txt"]).expect("stage");
+
+    repo.amend("first, with the file I forgot", "")
+        .expect("amend");
+
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "1");
+    assert!(f.git(&["show", "--stat", "HEAD"]).contains("extra.txt"));
+    assert!(repo.status().expect("status").is_clean());
+}
+
+#[test]
+fn amending_keeps_the_original_author() {
+    // Rewording someone else's commit must not quietly claim it.
+    let f = Fixture::empty();
+    f.commit("theirs");
+    f.git(&[
+        "commit",
+        "--amend",
+        "--quiet",
+        "--no-edit",
+        "--author",
+        "Someone Else <else@example.com>",
+    ]);
+    let author = f.git(&["log", "-1", "--format=%an <%ae>"]);
+
+    f.repo().amend("reworded", "").expect("amend");
+
+    assert_eq!(f.git(&["log", "-1", "--format=%an <%ae>"]), author);
+}
+
+#[test]
+fn amending_keeps_the_body_a_paragraph_below_the_summary() {
+    let f = Fixture::empty();
+    f.commit("first");
+
+    f.repo().amend("summary", "and why").expect("amend");
+
+    assert_eq!(
+        f.git(&["log", "-1", "--format=%B"]).trim(),
+        "summary\n\nand why"
+    );
+}
+
+#[test]
+fn there_is_nothing_to_amend_before_the_first_commit() {
+    let f = Fixture::empty();
+    f.write("first.txt", "hello");
+    let repo = f.repo();
+    repo.stage(&["first.txt"]).expect("stage");
+
+    let err = repo.amend("summary", "").expect_err("must refuse");
+
+    assert!(matches!(err, jg_git::Error::NothingToAmend), "{err:?}");
+}
+
+#[test]
+fn amending_still_needs_a_summary() {
+    let f = Fixture::empty();
+    f.commit("first");
+
+    let err = f.repo().amend("   ", "").expect_err("must refuse");
+
+    assert!(matches!(err, jg_git::Error::EmptySummary), "{err:?}");
+}

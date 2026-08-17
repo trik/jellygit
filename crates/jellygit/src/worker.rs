@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
-    Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate, Integrated,
-    ObjectId, Patch, Pulled, RefEntry, Repo, Status, Take,
+    Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
+    Integrated, ObjectId, Patch, Pulled, RefEntry, Repo, Stash, Status, Take,
 };
 use jg_graph::Layout;
 
@@ -117,6 +117,22 @@ pub enum Write {
         summary: String,
         body: String,
     },
+    /// Replace the last commit with this message and whatever is staged.
+    Amend {
+        summary: String,
+        body: String,
+    },
+    StashPush {
+        message: String,
+        untracked: bool,
+    },
+    StashApply {
+        index: usize,
+        pop: bool,
+    },
+    StashDrop {
+        index: usize,
+    },
     Checkout(String),
     CreateBranch {
         name: String,
@@ -165,6 +181,7 @@ pub enum Reply {
     Status(Status),
     /// What operation, if any, the repository is stopped in the middle of.
     InProgress(Option<Box<InProgress>>),
+    Stashes(Vec<Stash>),
     Conflict {
         path: String,
         file: Option<Box<ConflictFile>>,
@@ -334,6 +351,11 @@ impl Write {
                 | Write::Discard(_)
                 | Write::Resolve { .. }
                 | Write::TakeFile { .. }
+                // Stashing moves no branch: it writes its own commits and
+                // reaches the working tree, neither of which the graph shows.
+                | Write::StashPush { .. }
+                | Write::StashApply { .. }
+                | Write::StashDrop { .. }
         )
     }
 }
@@ -350,6 +372,12 @@ fn refresh(repo: &Repo, out: &mut Vec<Reply>) {
     }
     match repo.in_progress() {
         Ok(state) => out.push(Reply::InProgress(state.map(Box::new))),
+        Err(e) => out.push(Reply::Failed(e.to_string())),
+    }
+    // Along with the rest: a stash push empties the working tree and a pop
+    // fills it, so the two are never independently out of date.
+    match repo.stashes() {
+        Ok(stashes) => out.push(Reply::Stashes(stashes)),
         Err(e) => out.push(Reply::Failed(e.to_string())),
     }
 }
@@ -415,6 +443,33 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
         Write::Commit { summary, body } => {
             let id = repo.commit(&summary, &body).map_err(|e| e.to_string())?;
             format!("Committed {}", &id.to_string()[..7])
+        }
+        Write::Amend { summary, body } => {
+            let id = repo.amend(&summary, &body).map_err(|e| e.to_string())?;
+            format!("Amended to {}", &id.to_string()[..7])
+        }
+        Write::StashPush { message, untracked } => {
+            if repo
+                .stash_push(&message, untracked)
+                .map_err(|e| e.to_string())?
+            {
+                "Stashed the working tree".to_owned()
+            } else {
+                "Nothing to stash".to_owned()
+            }
+        }
+        Write::StashApply { index, pop } => {
+            match repo.stash_apply(index, pop).map_err(|e| e.to_string())? {
+                Applied::Clean if pop => "Popped the stash".to_owned(),
+                Applied::Clean => "Applied the stash".to_owned(),
+                // Worth saying: git keeps a stash it could not apply, and
+                // someone who read "popped" would think it was gone.
+                Applied::Conflicted => "The stash conflicts — it has been kept".to_owned(),
+            }
+        }
+        Write::StashDrop { index } => {
+            repo.stash_drop(index).map_err(|e| e.to_string())?;
+            "Dropped the stash".to_owned()
         }
         Write::Checkout(target) => {
             repo.checkout(&target).map_err(|e| e.to_string())?;

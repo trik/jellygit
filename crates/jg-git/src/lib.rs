@@ -12,12 +12,14 @@ pub use gix::ObjectId;
 
 mod conflict;
 mod patch;
+mod stash;
 mod work;
 pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
     conflict_starts, parse as parse_conflicts,
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
+pub use stash::{Applied, Stash};
 pub use work::{FileStatus, Integrate, Integrated, Pulled, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.
@@ -49,6 +51,8 @@ pub enum Error {
     NothingStaged,
     #[error("a commit needs a summary")]
     EmptySummary,
+    #[error("there is no commit to amend")]
+    NothingToAmend,
     #[error("nothing is in progress")]
     NothingInProgress,
     #[error("{0} is not a conflicted text file")]

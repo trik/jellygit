@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
-use jg_git::{ChangeKind, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Status};
+use jg_git::{
+    ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Stash,
+    Status,
+};
 
 use crate::commit::{Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
@@ -124,6 +127,13 @@ pub struct App {
     naming_branch: Option<String>,
     /// A pull waiting on the user to say how to reconcile a divergence.
     diverged: Option<Diverged>,
+    /// What is put away, newest first.
+    stashes: Vec<Stash>,
+    /// Whether the stash list is open.
+    showing_stashes: bool,
+    /// Message being typed into the "put this aside" dialog, when it is open,
+    /// and whether untracked files should go too.
+    stashing: Option<(String, bool)>,
     /// Whether the last refresh saw conflicts, so that arriving at them can be
     /// told apart from sitting in them.
     was_conflicted: bool,
@@ -167,6 +177,9 @@ impl App {
             conflicts: Conflicts::default(),
             naming_branch: None,
             diverged: None,
+            stashes: Vec::new(),
+            showing_stashes: false,
+            stashing: None,
             was_conflicted: false,
             theme,
             palette,
@@ -247,6 +260,7 @@ impl App {
                     }
                 }
                 Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
+                Reply::Stashes(stashes) => self.stashes = stashes,
                 Reply::Conflict { path, file } => {
                     self.conflicts.loaded(&path, file.map(|f| *f));
                 }
@@ -325,10 +339,32 @@ impl App {
             Action::StageAll => self.write(Write::StageAll),
             Action::UnstageAll => self.write(Write::UnstageAll),
             Action::Discard(paths) => self.write(Write::Discard(paths)),
-            Action::Commit { summary, body } => {
+            Action::Commit {
+                summary,
+                body,
+                amend,
+            } => {
                 self.committing = true;
-                self.write(Write::Commit { summary, body });
+                if amend {
+                    self.write(Write::Amend { summary, body });
+                } else {
+                    self.write(Write::Commit { summary, body });
+                }
             }
+            // Only when the box is empty: filling it in is a convenience, and
+            // overwriting something already typed would be losing work.
+            Action::Amending(true) => {
+                if self.changes.summary.trim().is_empty()
+                    && let Some((summary, body)) = self
+                        .head_commit()
+                        .map(|c| (c.summary.clone(), c.body.clone()))
+                {
+                    self.changes.summary = summary;
+                    self.changes.body = body;
+                }
+            }
+            Action::Amending(false) => {}
+            Action::Stash => self.stashing = Some((String::new(), false)),
             Action::Hunks {
                 path,
                 chosen,
@@ -397,6 +433,13 @@ impl App {
         };
         self.diff_cache.clear();
         self.worker.send(Request::Changes(commit.id));
+    }
+
+    /// The commit `HEAD` is on, out of the history already loaded.
+    fn head_commit(&self) -> Option<&Commit> {
+        let repo = self.repo.as_ref()?;
+        let head = repo.head.target?;
+        repo.commits.iter().find(|c| c.id == head)
     }
 
     fn select_file(&mut self, path: String) {
@@ -526,7 +569,10 @@ impl eframe::App for App {
             View::History => self.graph_view(ui),
             View::Changes => {
                 let status = self.status.take();
-                let action = self.changes.ui(ui, &p, status.as_ref(), self.busy);
+                let committed = self.repo.as_ref().is_some_and(|r| r.head.target.is_some());
+                let action = self
+                    .changes
+                    .ui(ui, &p, status.as_ref(), committed, self.busy);
                 self.status = status;
                 if let Some(action) = action {
                     self.act(action);
@@ -548,6 +594,7 @@ impl eframe::App for App {
 
         self.new_branch_dialog(ui);
         self.diverged_dialog(ui);
+        self.stash_dialogs(ui);
     }
 }
 
@@ -746,6 +793,60 @@ impl App {
                 }
             }
         });
+
+        self.stash_card(ui);
+    }
+
+    /// The design system's pinned card at the foot of the sidebar: how much is
+    /// put away, and the way in to it.
+    fn stash_card(&mut self, ui: &mut egui::Ui) {
+        if self.repo.is_none() {
+            return;
+        }
+        let p = self.palette;
+        let n = self.stashes.len();
+
+        // Pushed to the bottom of the panel rather than left to follow the
+        // branch list, which is what "pinned" means and what stops it drifting
+        // up the sidebar in a repository with three branches.
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(space::SP_4);
+            ui.horizontal(|ui| {
+                ui.add_space(space::SP_4);
+                let (rect, hit) = ui.allocate_exact_size(
+                    vec2(chrome::SIDEBAR_W - space::SP_4 * 2.0, 30.0),
+                    Sense::click(),
+                );
+                ui.painter().rect_filled(rect, radius::MD, p.accent_soft);
+                ui.painter().text(
+                    pos2(rect.min.x + space::SP_3, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    match n {
+                        0 => "Nothing stashed".to_owned(),
+                        1 => "1 stash".to_owned(),
+                        n => format!("{n} stashes"),
+                    },
+                    style::ui(text::FS_11),
+                    if n == 0 { p.fg_muted } else { p.fg_secondary },
+                );
+                ui.painter().text(
+                    pos2(rect.max.x - space::SP_3, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Ctrl+S",
+                    style::mono(text::FS_11),
+                    p.fg_muted,
+                );
+                if hit.on_hover_text("What has been put aside").clicked() {
+                    self.showing_stashes = true;
+                }
+            });
+        });
+
+        // The shortcut the design system puts on the card. Command on macOS,
+        // Ctrl elsewhere, which is what egui's `command` already means.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.showing_stashes = true;
+        }
     }
 
     /// Fetch, pull and push, against the first remote there is.
@@ -1009,6 +1110,175 @@ impl App {
         }
         if close || modal.should_close() {
             self.diverged = None;
+        }
+    }
+
+    /// Putting work aside, and the list of what has been put aside.
+    ///
+    /// The design system pins a "N stashes" card to the foot of the sidebar but
+    /// specifies no list behind it, so the list is a dialog: a fourth screen for
+    /// something reached occasionally would cost more than it is worth.
+    fn stash_dialogs(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+
+        if let Some((mut message, mut untracked)) = self.stashing.clone() {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::new("stash-push")).show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new("Put the working tree aside")
+                        .font(style::semibold(text::FS_15))
+                        .color(p.fg_primary),
+                );
+                ui.add_space(space::SP_3);
+
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut message)
+                        .desired_width(f32::INFINITY)
+                        .font(style::ui(text::FS_13))
+                        .hint_text("What is this, for later?"),
+                );
+                field.request_focus();
+                let confirmed = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                ui.add_space(space::SP_3);
+                ui.checkbox(
+                    &mut untracked,
+                    RichText::new("Take untracked files too").font(style::ui(text::FS_12)),
+                )
+                .on_hover_text("Files git does not know about are left alone by default");
+                ui.add_space(space::SP_5);
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let go = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Stash").font(style::medium(text::FS_13)),
+                                )
+                                .fill(p.accent),
+                            )
+                            .clicked();
+                        if go || confirmed {
+                            self.write(Write::StashPush {
+                                message: message.trim().to_owned(),
+                                untracked,
+                            });
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+            if close || modal.should_close() {
+                self.stashing = None;
+            } else {
+                self.stashing = Some((message, untracked));
+            }
+        }
+
+        if !self.showing_stashes {
+            return;
+        }
+        let mut close = false;
+        let mut act: Option<Write> = None;
+
+        let modal = egui::Modal::new(egui::Id::new("stash-list")).show(ui.ctx(), |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                RichText::new("Stashes")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+
+            if self.stashes.is_empty() {
+                ui.label(
+                    RichText::new("Nothing is put away.")
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                );
+            }
+
+            for stash in &self.stashes {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("stash@{{{}}}", stash.index))
+                            .font(style::mono(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                    if let Some(branch) = &stash.branch {
+                        ui.label(
+                            RichText::new(branch)
+                                .font(style::mono(text::FS_11))
+                                .color(p.accent),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&stash.message)
+                            .font(style::ui(text::FS_12))
+                            .color(p.fg_primary),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let small = |ui: &mut egui::Ui, label: &str| {
+                            ui.add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new(label).font(style::ui(text::FS_11)),
+                                ),
+                            )
+                        };
+                        if small(ui, "Drop")
+                            .on_hover_text("Throw this away. There is no undo.")
+                            .clicked()
+                        {
+                            act = Some(Write::StashDrop { index: stash.index });
+                        }
+                        if small(ui, "Apply")
+                            .on_hover_text("Put the work back and keep the stash")
+                            .clicked()
+                        {
+                            act = Some(Write::StashApply {
+                                index: stash.index,
+                                pop: false,
+                            });
+                        }
+                        if small(ui, "Pop")
+                            .on_hover_text("Put the work back and forget the stash")
+                            .clicked()
+                        {
+                            act = Some(Write::StashApply {
+                                index: stash.index,
+                                pop: true,
+                            });
+                        }
+                    });
+                });
+                ui.add_space(space::SP_2);
+            }
+
+            ui.add_space(space::SP_3);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if let Some(write) = act {
+            self.write(write);
+            // Applying or dropping renumbers everything below it, so the list
+            // on screen is out of date the moment it is acted on.
+            close = true;
+        }
+        if close || modal.should_close() {
+            self.showing_stashes = false;
         }
     }
 

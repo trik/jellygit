@@ -9,6 +9,43 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Stash.** A **Stash** control on the Changes screen puts the working tree
+  aside, with a name and a choice about untracked files; the design system's
+  pinned card at the foot of the sidebar says how much is put away and opens
+  the list, on <kbd>⌘</kbd><kbd>S</kbd>.
+  - **Pop**, **Apply** and **Drop** per entry. Apply is the one that keeps the
+    stash; the buttons say which is which on hover rather than leaving it to be
+    learned.
+  - Stashing a clean tree reports "nothing to stash". git exits successfully
+    having done nothing, which would otherwise read as "your work is safely put
+    away" when there was no work.
+  - Untracked files are left where they are unless asked for.
+  - **A stash that collides is not a failure**: the work lands in the tree with
+    markers around it and the Conflicts screen opens on it, as a stopped merge
+    does. git keeps an entry it could not apply, and so does jellygit — dropping
+    it would destroy the only copy of that work. Nothing is there to abort or
+    continue, so the screen shows no operation banner; resolving the file is all
+    there is to do, and the entry is left to drop by hand.
+- **Amend.** A checkbox by the commit button replaces the last commit instead of
+  adding one, filling the message in from `HEAD` so a typo can be corrected
+  where it is read.
+  - Amending needs nothing staged: rewording on its own is a normal thing to
+    want, and refusing it would mean reaching for the terminal.
+  - The message is only filled in when the box is empty, so ticking it never
+    overwrites something already typed.
+  - The original author is kept — git's default, and the right one, since
+    rewording somebody else's commit must not quietly claim it.
+  - The button warns that this rewrites history, so a commit already pushed
+    will need a forced push.
+
+### Changed
+
+- The reason the commit button is unavailable moved to its own line. At the
+  panel width the design system asks for there is no room for a sentence beside
+  a checkbox and a button, and the three of them overlapped.
+
+### Added
+
 - **Staging a hunk at a time.** Each hunk in the Changes screen carries its own
   **Stage** — or **Unstage**, on the staged side — so an unrelated fix caught in
   the same file no longer has to be committed along with everything else.

@@ -321,6 +321,44 @@ impl Repo {
         self.rev_parse("HEAD")
     }
 
+    /// Replace the last commit with one carrying this message and whatever is
+    /// staged now.
+    ///
+    /// Nothing needs to be staged: rewording on its own is a normal thing to
+    /// want, and refusing it would mean reaching for the terminal. The original
+    /// author is kept — git's default, and the right one, since rewording
+    /// somebody else's commit must not quietly claim it.
+    ///
+    /// This rewrites history. A commit that has been pushed will need a forced
+    /// push afterwards, which is the caller's problem to warn about.
+    pub fn amend(&self, summary: &str, body: &str) -> Result<ObjectId, Error> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(Error::EmptySummary);
+        }
+        if self.head()?.target.is_none() {
+            return Err(Error::NothingToAmend);
+        }
+
+        let mut args = vec![
+            "commit".to_owned(),
+            "--amend".to_owned(),
+            "--quiet".to_owned(),
+            // Amending a commit that changed nothing is how a reword works.
+            "--allow-empty".to_owned(),
+            "-m".to_owned(),
+            summary.to_owned(),
+        ];
+        let body = body.trim();
+        if !body.is_empty() {
+            args.push("-m".to_owned());
+            args.push(body.to_owned());
+        }
+        self.git(&args)?;
+
+        self.rev_parse("HEAD")
+    }
+
     /// Create a branch at `start`, or at `HEAD`. It is not checked out.
     pub fn create_branch(&self, name: &str, start: Option<&str>) -> Result<(), Error> {
         let mut args = vec!["branch".to_owned(), name.to_owned()];

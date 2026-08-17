@@ -39,7 +39,15 @@ pub enum Action {
     Commit {
         summary: String,
         body: String,
+        /// Replace the last commit rather than adding one.
+        amend: bool,
     },
+    /// The amend box was ticked or unticked. The app answers by filling the
+    /// message in from `HEAD`, which is the only thing here that needs a
+    /// repository.
+    Amending(bool),
+    /// Put the working tree aside.
+    Stash,
     /// Move only part of a file between the two halves.
     Hunks {
         path: String,
@@ -65,6 +73,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 pub enum Blocked {
     NoRepository,
     Conflicts,
+    NothingToAmend,
     NothingStaged,
     NoSummary,
 }
@@ -74,6 +83,7 @@ impl Blocked {
         match self {
             Blocked::NoRepository => "No repository open.",
             Blocked::Conflicts => "Resolve the conflicts first.",
+            Blocked::NothingToAmend => "There is no commit to amend yet.",
             Blocked::NothingStaged => "Stage something to commit.",
             Blocked::NoSummary => "A commit needs a summary.",
         }
@@ -85,14 +95,26 @@ impl Blocked {
 pub const SUMMARY_BUDGET: usize = 72;
 
 /// Whether a commit can be made, and if not, the first reason it cannot.
-pub fn commit_blocked(status: Option<&Status>, summary: &str) -> Option<Blocked> {
+///
+/// Amending needs nothing staged — rewording on its own is a normal thing to
+/// want — but it does need a commit to amend, which an unborn branch has not
+/// got. `committed` says whether there is one.
+pub fn commit_blocked(
+    status: Option<&Status>,
+    summary: &str,
+    amend: bool,
+    committed: bool,
+) -> Option<Blocked> {
     let Some(status) = status else {
         return Some(Blocked::NoRepository);
     };
     if status.has_conflicts() {
         return Some(Blocked::Conflicts);
     }
-    if status.staged().next().is_none() {
+    if amend && !committed {
+        return Some(Blocked::NothingToAmend);
+    }
+    if !amend && status.staged().next().is_none() {
         return Some(Blocked::NothingStaged);
     }
     if summary.trim().is_empty() {
@@ -149,7 +171,7 @@ const STATUS_W: f32 = 12.0;
 /// Width of the working-tree column, from the design system's commit screen.
 const PANEL_W: f32 = 340.0;
 /// Room for the message box below the file lists.
-const COMMIT_H: f32 = 176.0;
+const COMMIT_H: f32 = 196.0;
 
 #[derive(Default)]
 pub struct Changes {
@@ -161,6 +183,8 @@ pub struct Changes {
     pub patch: Option<Patch>,
     /// The whole-file view, for a file with no hunks to choose between.
     pub diff: Option<FileDiff>,
+    /// Whether the next commit replaces the last one rather than adding to it.
+    pub amend: bool,
     /// Lines picked out of the patch, when the user is choosing more finely
     /// than a whole hunk. Cleared whenever the patch underneath it changes:
     /// line 4 of hunk 2 means nothing once the hunks have been recut.
@@ -175,6 +199,7 @@ impl Changes {
     pub fn committed(&mut self) {
         self.summary.clear();
         self.body.clear();
+        self.amend = false;
         self.selection = None;
         self.patch = None;
         self.diff = None;
@@ -210,6 +235,7 @@ impl Changes {
         ui: &mut egui::Ui,
         p: &Palette,
         status: Option<&Status>,
+        committed: bool,
         busy: bool,
     ) -> Option<Action> {
         let Some(status) = status else {
@@ -250,6 +276,21 @@ impl Changes {
                         {
                             action = Some(Action::Refresh);
                         }
+                        if ui
+                            .add_enabled(
+                                !status.is_clean() && !busy,
+                                egui::Button::new(
+                                    RichText::new("Stash")
+                                        .font(style::ui(text::FS_11))
+                                        .color(p.fg_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Put the working tree aside for now")
+                            .clicked()
+                        {
+                            action = Some(Action::Stash);
+                        }
                     });
                 });
 
@@ -269,7 +310,7 @@ impl Changes {
                         }
                     });
 
-                if let Some(a) = self.message_box(ui, p, status, busy) {
+                if let Some(a) = self.message_box(ui, p, status, committed, busy) {
                     action = Some(a);
                 }
             });
@@ -483,6 +524,7 @@ impl Changes {
         ui: &mut egui::Ui,
         p: &Palette,
         status: &Status,
+        committed: bool,
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
@@ -506,7 +548,7 @@ impl Changes {
         );
         ui.add_space(space::SP_3);
 
-        let blocked = commit_blocked(Some(status), &self.summary);
+        let blocked = commit_blocked(Some(status), &self.summary, self.amend, committed);
         let staged = status.staged().count();
 
         ui.horizontal(|ui| {
@@ -520,10 +562,27 @@ impl Changes {
                 .color(if over { p.warning } else { p.fg_muted }),
             );
 
+            if ui
+                .checkbox(
+                    &mut self.amend,
+                    RichText::new("Amend").font(style::ui(text::FS_11)),
+                )
+                .on_hover_text(
+                    "Replace the last commit instead of adding one. \
+                     Rewrites history: a commit already pushed will need a forced push.",
+                )
+                .changed()
+            {
+                action = Some(Action::Amending(self.amend));
+            }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = match staged {
-                    1 => "Commit 1 file".to_owned(),
-                    n => format!("Commit {n} files"),
+                let label = match (self.amend, staged) {
+                    (true, 0) => "Amend".to_owned(),
+                    (true, 1) => "Amend with 1 file".to_owned(),
+                    (true, n) => format!("Amend with {n} files"),
+                    (false, 1) => "Commit 1 file".to_owned(),
+                    (false, n) => format!("Commit {n} files"),
                 };
                 let button = ui.add_enabled(
                     blocked.is_none() && !busy,
@@ -534,18 +593,23 @@ impl Changes {
                     action = Some(Action::Commit {
                         summary: self.summary.trim().to_owned(),
                         body: self.body.trim().to_owned(),
+                        amend: self.amend,
                     });
                 }
 
-                if let Some(blocked) = blocked {
-                    ui.label(
-                        RichText::new(blocked.message())
-                            .font(style::ui(text::FS_11))
-                            .color(p.fg_muted),
-                    );
-                }
             });
         });
+
+        // On its own line, not squeezed in beside the button: at this panel
+        // width there is no room for a sentence next to a checkbox and a
+        // button, and the three of them overlapped.
+        if let Some(blocked) = blocked {
+            ui.label(
+                RichText::new(blocked.message())
+                    .font(style::ui(text::FS_11))
+                    .color(p.fg_muted),
+            );
+        }
 
         // The same shortcut the design system puts on the button.
         if blocked.is_none()
@@ -555,6 +619,7 @@ impl Changes {
             action = Some(Action::Commit {
                 summary: self.summary.trim().to_owned(),
                 body: self.body.trim().to_owned(),
+                amend: self.amend,
             });
         }
 
@@ -744,21 +809,77 @@ mod tests {
         )]);
 
         assert_eq!(
-            commit_blocked(Some(&nothing), "a summary"),
+            commit_blocked(Some(&nothing), "a summary", false, true),
             Some(Blocked::NothingStaged)
         );
         assert_eq!(
-            commit_blocked(Some(&staged), "   "),
+            commit_blocked(Some(&staged), "   ", false, true),
             Some(Blocked::NoSummary)
         );
-        assert_eq!(commit_blocked(Some(&staged), "a summary"), None);
         assert_eq!(
-            commit_blocked(None, "a summary"),
+            commit_blocked(Some(&staged), "a summary", false, true),
+            None
+        );
+        assert_eq!(
+            commit_blocked(None, "a summary", false, true),
             Some(Blocked::NoRepository)
         );
     }
 
     /// An unstaged edit is not something to commit, however much of it there is.
+    #[test]
+    fn amending_needs_nothing_staged() {
+        // Rewording on its own is a normal thing to want, and refusing it here
+        // would mean reaching for the terminal to do it.
+        let nothing = status(vec![]);
+
+        assert_eq!(
+            commit_blocked(Some(&nothing), "a better summary", true, true),
+            None
+        );
+        assert_eq!(
+            commit_blocked(Some(&nothing), "a better summary", false, true),
+            Some(Blocked::NothingStaged)
+        );
+    }
+
+    #[test]
+    fn amending_still_needs_a_commit_to_amend() {
+        let staged = status(vec![entry(
+            "a.rs",
+            FileStatus::Modified,
+            FileStatus::Unmodified,
+        )]);
+
+        assert_eq!(
+            commit_blocked(Some(&staged), "a summary", true, false),
+            Some(Blocked::NothingToAmend)
+        );
+    }
+
+    #[test]
+    fn amending_still_needs_a_summary() {
+        let nothing = status(vec![]);
+
+        assert_eq!(
+            commit_blocked(Some(&nothing), "  ", true, true),
+            Some(Blocked::NoSummary)
+        );
+    }
+
+    /// A conflict outranks everything, amend included: git will not write a
+    /// commit with unmerged paths whichever button was pressed.
+    #[test]
+    fn a_conflict_blocks_an_amend_too() {
+        let mut conflicted = entry("a.rs", FileStatus::Modified, FileStatus::Modified);
+        conflicted.conflicted = true;
+
+        assert_eq!(
+            commit_blocked(Some(&status(vec![conflicted])), "a summary", true, true),
+            Some(Blocked::Conflicts)
+        );
+    }
+
     #[test]
     fn an_unstaged_change_does_not_unblock_the_button() {
         let loose = status(vec![entry(
@@ -768,7 +889,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            commit_blocked(Some(&loose), "a summary"),
+            commit_blocked(Some(&loose), "a summary", false, true),
             Some(Blocked::NothingStaged)
         );
     }
@@ -782,7 +903,10 @@ mod tests {
 
         let status = status(vec![conflicted]);
 
-        assert_eq!(commit_blocked(Some(&status), ""), Some(Blocked::Conflicts));
+        assert_eq!(
+            commit_blocked(Some(&status), "", false, true),
+            Some(Blocked::Conflicts)
+        );
     }
 
     #[test]
