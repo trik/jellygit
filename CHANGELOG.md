@@ -9,6 +9,32 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Per-file line counts**, `+42 −8` at the end of every file row, as the
+  design system's `FileRow` asks for. In the working tree they come from
+  `--numstat`, for the same reason the status does — they have to agree exactly
+  with what the diff pane shows and the commit will record. In a commit's file
+  list they are counted on gitoxide from the same `diff_blobs` the diff pane
+  draws from, so the number beside a file and the picture behind it cannot
+  disagree.
+  - Staged and unstaged counts are kept apart, because a file staged one way
+    and edited again since has a different count on each side.
+  - **An untracked file counts as entirely added.** `git diff` says nothing
+    about a file it does not know, and a row with no count beside rows that
+    have one reads as broken rather than as new. Counting it means reading it,
+    so files over 1 MB are left uncounted, and so are all of them once there
+    are more than 200 — a list that long is not being read row by row.
+  - A binary file has no count, on either side.
+
+### Changed
+
+- **The commit's file list is painted rather than laid out**, so its paths
+  truncate from the *left* like the Changes screen's — the design system asks
+  for that so the file name never disappears, and `commit.r…` is not a name.
+  Adding the counts made the old right-truncation worse, which is how it was
+  noticed.
+
+### Added
+
 - **Stash.** A **Stash** control on the Changes screen puts the working tree
   aside, with a name and a choice about untracked files; the design system's
   pinned card at the foot of the sidebar says how much is put away and opens
@@ -198,8 +224,6 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Known limitations
 
-- The file lists show no per-file line counts; the design system's `FileRow`
-  specifies them. They need a `--numstat` pass that is not written yet.
 - Fetch, push and pull act on the first remote configured. Choosing between
   several is worth a menu once anything here has more than one.
 

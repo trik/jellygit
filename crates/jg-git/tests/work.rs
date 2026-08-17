@@ -989,3 +989,179 @@ fn amending_still_needs_a_summary() {
 
     assert!(matches!(err, jg_git::Error::EmptySummary), "{err:?}");
 }
+
+// ------------------------------------------------------- line counts ----
+
+/// Ten lines, committed, so an edit has something to be counted against.
+fn ten_lines() -> Fixture {
+    let f = Fixture::empty();
+    f.write("n.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "ten"]);
+    f
+}
+
+#[test]
+fn an_edited_file_reports_what_it_added_and_removed() {
+    let f = ten_lines();
+    f.write("n.txt", "1\n2\nthree\n4\n5\n6\n7\n8\n9\n10\nextra\n");
+
+    let e = entry(&f.repo(), "n.txt");
+
+    assert_eq!(
+        e.worktree_lines,
+        Some(jg_git::Lines {
+            added: 2,
+            removed: 1
+        })
+    );
+    assert_eq!(e.index_lines, None, "nothing is staged");
+}
+
+#[test]
+fn the_two_sides_are_counted_apart() {
+    // A file staged one way and edited again since has a different count on
+    // each side, which is the whole reason they are kept apart.
+    let f = ten_lines();
+    f.write("n.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nstaged\n");
+    let repo = f.repo();
+    repo.stage(&["n.txt"]).expect("stage");
+    f.write("n.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nstaged\nand more\n");
+
+    let e = entry(&repo, "n.txt");
+
+    assert_eq!(
+        e.index_lines,
+        Some(jg_git::Lines {
+            added: 1,
+            removed: 0
+        })
+    );
+    assert_eq!(
+        e.worktree_lines,
+        Some(jg_git::Lines {
+            added: 1,
+            removed: 0
+        })
+    );
+}
+
+#[test]
+fn an_untracked_file_counts_as_entirely_added() {
+    // `git diff` says nothing about a file it does not know, but a row with no
+    // count beside rows that have one reads as broken rather than as new.
+    let f = ten_lines();
+    f.write("new.txt", "one\ntwo\nthree\n");
+
+    let e = entry(&f.repo(), "new.txt");
+
+    assert_eq!(
+        e.worktree_lines,
+        Some(jg_git::Lines {
+            added: 3,
+            removed: 0
+        })
+    );
+}
+
+#[test]
+fn a_file_with_no_final_newline_still_counts_its_last_line() {
+    let f = ten_lines();
+    f.write("new.txt", "one\ntwo");
+
+    let e = entry(&f.repo(), "new.txt");
+
+    assert_eq!(
+        e.worktree_lines,
+        Some(jg_git::Lines {
+            added: 2,
+            removed: 0
+        })
+    );
+}
+
+#[test]
+fn a_binary_file_has_no_counts_to_report() {
+    let f = ten_lines();
+    std::fs::write(f.path().join("blob.bin"), [0u8, 159, 146, 150]).expect("write");
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "binary"]);
+    std::fs::write(f.path().join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
+
+    assert_eq!(entry(&f.repo(), "blob.bin").worktree_lines, None);
+}
+
+#[test]
+fn an_untracked_binary_file_has_no_counts_either() {
+    let f = ten_lines();
+    std::fs::write(f.path().join("blob.bin"), [0u8, 159, 146, 150]).expect("write");
+
+    assert_eq!(entry(&f.repo(), "blob.bin").worktree_lines, None);
+}
+
+#[test]
+fn a_rename_counts_against_the_path_it_moved_to() {
+    let f = Fixture::empty();
+    f.write(
+        "before.txt",
+        "a line that is long enough to be matched up\n"
+            .repeat(4)
+            .as_str(),
+    );
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "add"]);
+    f.git(&["mv", "before.txt", "after.txt"]);
+    f.write(
+        "after.txt",
+        "a line that is long enough to be matched up\n"
+            .repeat(4)
+            .as_str(),
+    );
+    f.git(&["add", "."]);
+
+    let e = entry(&f.repo(), "after.txt");
+
+    assert_eq!(e.index, FileStatus::Renamed);
+    assert_eq!(
+        e.index_lines,
+        Some(jg_git::Lines {
+            added: 0,
+            removed: 0
+        }),
+        "a pure rename changes no lines, and says so rather than saying nothing"
+    );
+}
+
+#[test]
+fn a_commits_files_carry_their_line_counts() {
+    let f = ten_lines();
+    f.write("n.txt", "1\n2\nthree\n4\n5\n6\n7\n8\n9\n10\n");
+    f.write("added.txt", "brand\nnew\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "second"]);
+    let head = f.repo().head().expect("head").target.expect("a commit");
+
+    let changes = f.repo().changes(head).expect("changes");
+
+    let of = |path: &str| {
+        changes
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("no {path}"))
+            .lines
+    };
+    assert_eq!(
+        of("n.txt"),
+        Some(jg_git::Lines {
+            added: 1,
+            removed: 1
+        })
+    );
+    assert_eq!(
+        of("added.txt"),
+        Some(jg_git::Lines {
+            added: 2,
+            removed: 0
+        })
+    );
+}

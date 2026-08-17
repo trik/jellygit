@@ -92,6 +92,41 @@ fn paint(
     );
 }
 
+/// Paint `+42 −8` ending at `right`, and say how wide it was.
+///
+/// The design system's `FileRow` puts these at the end of the row: added in the
+/// success green, removed in the danger red, and a real minus sign rather than
+/// a hyphen. The width comes back so the path beside them can be given what is
+/// left rather than running underneath.
+pub fn counts(
+    painter: &egui::Painter,
+    p: &Palette,
+    right: egui::Pos2,
+    lines: Option<jg_git::Lines>,
+) -> f32 {
+    let Some(lines) = lines else {
+        return 0.0;
+    };
+
+    let font = style::mono(text::FS_11);
+    let mut x = right.x;
+    let mut width = 0.0;
+
+    // Right to left, so each is placed against what has already been drawn.
+    for (text, colour) in [
+        (format!("−{}", lines.removed), p.diff_del_fg),
+        (format!("+{}", lines.added), p.diff_add_fg),
+    ] {
+        let galley = painter.layout_no_wrap(text, font.clone(), colour);
+        let w = galley.size().x;
+        painter.galley(pos2(x - w, right.y - galley.size().y / 2.0), galley, colour);
+        x -= w + space::SP_2;
+        width += w + space::SP_2;
+    }
+
+    width
+}
+
 /// A quiet line of prose where a diff would go.
 ///
 /// Laid out top-down explicitly: these are called from inside horizontal

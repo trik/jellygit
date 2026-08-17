@@ -9,7 +9,7 @@ use jg_git::{
     Status,
 };
 
-use crate::commit::{Action, Changes, Side};
+use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
@@ -43,6 +43,11 @@ fn follow(view: View, conflicted: bool, was_conflicted: bool, stopped: bool) -> 
     }
     None
 }
+
+/// The changed-file list beside a commit's diff, matching the height the
+/// design system gives a file row.
+const FILE_LIST_W: f32 = 260.0;
+const FILE_ROW_H: f32 = 22.0;
 
 /// A pull that found both sides had moved, waiting on the user to say how to
 /// reconcile them.
@@ -1547,14 +1552,10 @@ impl App {
                 .max_width(280.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_width(260.0);
+                    ui.set_min_width(FILE_LIST_W);
                     // The enclosing `horizontal_top` would otherwise make the
                     // file rows flow sideways off the edge of the pane.
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        // Paths are long and the pane is narrow; truncating
-                        // keeps one file to one row.
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-
                         for change in &changes {
                             let (mark, color) = match &change.kind {
                                 ChangeKind::Added => ("+", p.success),
@@ -1564,19 +1565,68 @@ impl App {
                             };
                             let selected = self.detail.file.as_deref() == Some(&change.path);
 
-                            let label = ui.selectable_label(
-                                selected,
-                                RichText::new(format!("{mark} {}", change.path))
-                                    .font(style::mono(text::FS_11))
-                                    .color(color),
+                            // Painted rather than laid out, for the same reason
+                            // the Changes screen paints its rows: a path has to
+                            // run off the *left* so the file name survives, and
+                            // a laid-out label truncates the other end.
+                            let width = ui.available_width();
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(width, FILE_ROW_H), Sense::click());
+                            let painter = ui.painter_at(rect);
+                            if selected {
+                                painter.rect_filled(rect, radius::XS, p.bg_selected);
+                            } else if response.hovered() {
+                                painter.rect_filled(rect, radius::XS, p.bg_hover);
+                            }
+
+                            let font = style::mono(text::FS_11);
+                            let x = rect.min.x + space::SP_3;
+                            painter.text(
+                                pos2(x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                mark,
+                                font.clone(),
+                                color,
                             );
-                            let label = match &change.kind {
-                                ChangeKind::Renamed { from } => {
-                                    label.on_hover_text(format!("renamed from {from}"))
-                                }
-                                _ => label.on_hover_text(&change.path),
+
+                            let counted = diff::counts(
+                                &painter,
+                                &p,
+                                pos2(rect.max.x - space::SP_3, rect.center().y),
+                                change.lines,
+                            );
+
+                            // Past the mark, which is one monospace character.
+                            let start = x + space::SP_4 + space::SP_3;
+                            let end = rect.max.x - space::SP_3 - counted;
+                            let (dir, name) = commit::split_path(&change.path);
+                            let dir_galley =
+                                painter.layout_no_wrap(dir.to_owned(), font.clone(), p.fg_muted);
+                            let name_galley = painter.layout_no_wrap(name.to_owned(), font, color);
+                            let full = dir_galley.size().x + name_galley.size().x;
+                            let text_x = if full > end - start {
+                                end - full
+                            } else {
+                                start
                             };
-                            if label.clicked() {
+                            let y = rect.center().y - dir_galley.size().y / 2.0;
+                            let clip = painter.with_clip_rect(egui::Rect::from_min_max(
+                                pos2(start, rect.min.y),
+                                pos2(end, rect.max.y),
+                            ));
+                            clip.galley(pos2(text_x, y), dir_galley, p.fg_muted);
+                            clip.galley(
+                                pos2(text_x + full - name_galley.size().x, y),
+                                name_galley,
+                                color,
+                            );
+
+                            let response = match &change.kind {
+                                ChangeKind::Renamed { from } => response
+                                    .on_hover_text(format!("{}\nrenamed from {from}", change.path)),
+                                _ => response.on_hover_text(&change.path),
+                            };
+                            if response.clicked() {
                                 pick = Some(change.path.clone());
                             }
                         }

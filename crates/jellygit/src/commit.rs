@@ -457,9 +457,20 @@ impl Changes {
         );
         x += STATUS_W + space::SP_3;
 
+        let lines = match side {
+            Side::Staged => entry.index_lines,
+            Side::Unstaged => entry.worktree_lines,
+        };
+        let counted = diff::counts(
+            &painter,
+            p,
+            pos2(rect.max.x - space::SP_3, rect.center().y),
+            lines,
+        );
+
         // Paths run off the left rather than the right when they are too long:
         // the file name is what identifies the row, and it lives at the end.
-        let end = rect.max.x - space::SP_3;
+        let end = rect.max.x - space::SP_3 - counted;
         let font = style::mono(text::FS_12);
         let (dir, name) = split_path(&entry.path);
         let dir_galley = painter.layout_no_wrap(dir.to_owned(), font.clone(), p.fg_muted);
@@ -596,7 +607,6 @@ impl Changes {
                         amend: self.amend,
                     });
                 }
-
             });
         });
 
@@ -778,6 +788,8 @@ mod tests {
             worktree,
             from: None,
             conflicted: false,
+            index_lines: None,
+            worktree_lines: None,
         }
     }
 

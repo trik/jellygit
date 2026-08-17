@@ -14,6 +14,7 @@
 //! on the hot path this project exists to fix. Blobs, trees and history stay
 //! with gitoxide.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -104,6 +105,22 @@ impl FileStatus {
     }
 }
 
+/// How many lines a change added and removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// How large a file will be read to count its lines. Past this it is reported
+/// without a count rather than pulled into memory on every refresh.
+const COUNTABLE: u64 = 1 << 20;
+
+/// How many untracked files are worth counting. A list this long is not being
+/// read row by row, and a repository missing a `.gitignore` should not cost a
+/// pass over its whole build directory every time the status is taken.
+const COUNTABLE_UNTRACKED: usize = 200;
+
 /// One path in the working tree, with both halves of its state.
 ///
 /// A path can be in both halves at once — staged one way and edited again
@@ -120,6 +137,11 @@ pub struct StatusEntry {
     pub from: Option<String>,
     /// The path is unmerged and has to be resolved before it can be committed.
     pub conflicted: bool,
+    /// Lines each side changed, where there is a number to give: `None` for a
+    /// binary file, for a side with nothing on it, and for a file too large or
+    /// too numerous to be worth reading.
+    pub index_lines: Option<Lines>,
+    pub worktree_lines: Option<Lines>,
 }
 
 /// The working tree, as the commit screen sees it.
@@ -178,7 +200,114 @@ impl Repo {
 
         let mut entries = parse_status(&out);
         entries.sort_by(|a, b| a.path.cmp(&b.path));
+        self.count_lines(&mut entries)?;
+
         Ok(Status { entries })
+    }
+
+    /// Fill in each entry's line counts.
+    ///
+    /// The tracked side comes from `--numstat`, for the same reason the status
+    /// does: it has to agree exactly with what the diff pane and the commit
+    /// will do. Untracked files are counted here instead, because `git diff`
+    /// says nothing about a file it does not know — and a row with no count
+    /// beside rows that have one reads as broken rather than as new.
+    fn count_lines(&self, entries: &mut [StatusEntry]) -> Result<(), Error> {
+        let staged = self.numstat(true)?;
+        let worktree = self.numstat(false)?;
+
+        let untracked = entries
+            .iter()
+            .filter(|e| e.worktree == FileStatus::Untracked)
+            .count();
+        let count_untracked = untracked <= COUNTABLE_UNTRACKED;
+
+        for entry in entries {
+            entry.index_lines = staged.get(&entry.path).copied().flatten();
+            entry.worktree_lines = if entry.worktree == FileStatus::Untracked {
+                count_untracked
+                    .then(|| self.count_new(&entry.path))
+                    .flatten()
+            } else {
+                worktree.get(&entry.path).copied().flatten()
+            };
+        }
+
+        Ok(())
+    }
+
+    /// Lines added and removed per path. The value is `None` for a file git
+    /// reported as binary, which `--numstat` writes as `-` on both counts.
+    fn numstat(&self, cached: bool) -> Result<HashMap<String, Option<Lines>>, Error> {
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "--find-renames",
+        ];
+        if cached {
+            args.push("--cached");
+        }
+        let out = self.git(&args)?;
+
+        let mut counts = HashMap::new();
+        // `-z` writes `added\tremoved\tpath\0`, except for a rename, where the
+        // path is empty and the old and new names follow as their own records.
+        let mut fields = out.split('\0');
+        while let Some(head) = fields.next() {
+            let mut parts = head.splitn(3, '\t');
+            let (Some(added), Some(removed), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                // The empty string after the final NUL, and nothing else.
+                continue;
+            };
+
+            let path = if path.is_empty() {
+                let _from = fields.next();
+                match fields.next() {
+                    Some(to) => to,
+                    None => continue,
+                }
+            } else {
+                path
+            };
+
+            counts.insert(
+                path.to_owned(),
+                match (added.parse(), removed.parse()) {
+                    (Ok(added), Ok(removed)) => Some(Lines { added, removed }),
+                    // `-\t-\t` — git calls it binary.
+                    _ => None,
+                },
+            );
+        }
+
+        Ok(counts)
+    }
+
+    /// A file git has never seen is entirely added, so its line count is its
+    /// length. Binary detection follows git's own rule: a NUL byte near the
+    /// start means it is not text.
+    fn count_new(&self, path: &str) -> Option<Lines> {
+        let at = self.workdir()?.join(path);
+        if std::fs::metadata(&at).ok()?.len() > COUNTABLE {
+            return None;
+        }
+        let bytes = std::fs::read(&at).ok()?;
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            return None;
+        }
+
+        // A last line with no newline after it is still a line.
+        let mut added = bytes.iter().filter(|b| **b == b'\n').count() as u32;
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            added += 1;
+        }
+
+        Some(Lines { added, removed: 0 })
     }
 
     /// Stage `paths` exactly as given, deletions included.
@@ -678,6 +807,8 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     worktree,
                     from: None,
                     conflicted: false,
+                    index_lines: None,
+                    worktree_lines: None,
                 });
             }
             // Rename or copy: same, plus a score, and the source path follows
@@ -698,6 +829,8 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     worktree,
                     from: Some(text(source)),
                     conflicted: false,
+                    index_lines: None,
+                    worktree_lines: None,
                 });
             }
             // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
@@ -713,6 +846,8 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     worktree,
                     from: None,
                     conflicted: true,
+                    index_lines: None,
+                    worktree_lines: None,
                 });
             }
             Some(b'?') => entries.push(StatusEntry {
@@ -721,6 +856,8 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                 worktree: FileStatus::Untracked,
                 from: None,
                 conflicted: false,
+                index_lines: None,
+                worktree_lines: None,
             }),
             // `!` is an ignored path, which is not asked for, and `#` a header,
             // which is not either.

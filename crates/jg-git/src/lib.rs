@@ -20,7 +20,7 @@ pub use conflict::{
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use stash::{Applied, Stash};
-pub use work::{FileStatus, Integrate, Integrated, Pulled, Status, StatusEntry};
+pub use work::{FileStatus, Integrate, Integrated, Lines, Pulled, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +76,9 @@ pub enum ChangeKind {
 pub struct FileChange {
     pub path: String,
     pub kind: ChangeKind,
+    /// Lines added and removed against the first parent, or `None` for a
+    /// binary file.
+    pub lines: Option<Lines>,
 }
 
 /// A single rendered line of a diff. Line endings are stripped.
@@ -364,9 +367,24 @@ impl Repo {
                 Some(FileChange {
                     path: path.to_string(),
                     kind,
+                    lines: None,
                 })
             })
             .collect();
+
+        // Counted here rather than by shelling out to `--numstat`: this is a
+        // read, it is not the hot path gitoxide is there for, and `diff_blobs`
+        // is the same code the diff pane draws from — so the number beside a
+        // file and the picture behind it can never disagree.
+        for change in &mut out {
+            let before = match (&old, &change.kind) {
+                (Some(old), ChangeKind::Renamed { from }) => self.blob_at(old, from)?,
+                (Some(old), _) => self.blob_at(old, &change.path)?,
+                (None, _) => None,
+            };
+            let after = self.blob_at(&new, &change.path)?;
+            change.lines = count(&diff_blobs(before, after));
+        }
 
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
@@ -426,6 +444,27 @@ impl Repo {
 ///
 /// A path missing from both sides is not an error: callers ask about paths they
 /// have not checked, and an empty diff is the honest answer.
+/// How many lines a rendered diff adds and removes. `None` for a binary file,
+/// which has no lines to count.
+fn count(diff: &FileDiff) -> Option<Lines> {
+    if diff.binary {
+        return None;
+    }
+
+    Some(Lines {
+        added: diff
+            .lines
+            .iter()
+            .filter(|l| matches!(l, DiffLine::Added { .. }))
+            .count() as u32,
+        removed: diff
+            .lines
+            .iter()
+            .filter(|l| matches!(l, DiffLine::Removed { .. }))
+            .count() as u32,
+    })
+}
+
 fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> FileDiff {
     let (before, after) = match (before, after) {
         (None, None) => return FileDiff::default(),

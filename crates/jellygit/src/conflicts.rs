@@ -969,6 +969,8 @@ mod tests {
             worktree: FileStatus::Modified,
             from: None,
             conflicted: true,
+            index_lines: None,
+            worktree_lines: None,
         }
     }
 
