@@ -346,7 +346,7 @@ impl Repo {
             "--no-ext-diff".to_owned(),
             "--no-textconv".to_owned(),
             "--no-color".to_owned(),
-            format!("-U{}", crate::CONTEXT),
+            format!("-U{}", self.options().diff_context),
         ];
         if staged {
             args.push("--cached".to_owned());

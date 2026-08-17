@@ -14,7 +14,9 @@ use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
+use crate::prefs::Prefs;
 use crate::recent::Recent;
+use crate::settings::Settings;
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
@@ -27,6 +29,7 @@ enum View {
     Changes,
     Conflicts,
     Clone,
+    Settings,
 }
 
 /// Which screen a change in the working tree should move to, if any.
@@ -153,6 +156,8 @@ pub struct App {
     cloning: CloneScreen,
     /// Repositories opened before, for the Clone screen to offer back.
     recent: Recent,
+    settings: Settings,
+    prefs: Prefs,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
     /// A pull waiting on the user to say how to reconcile a divergence.
@@ -177,7 +182,8 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
-        let theme = Theme::default();
+        let settings = Settings::load();
+        let theme = settings.theme;
         let palette = Palette::new(theme);
 
         cc.egui_ctx.set_fonts(style::fonts());
@@ -191,6 +197,11 @@ impl App {
         // the most recent there is — and this is the only way in that does not
         // go through `App::open`.
         let mut recent = Recent::load();
+        // Before the open: the worker reads a repository with whatever it was
+        // last told, and the first thing it is told must not arrive second.
+        worker.send(Request::Options(settings.options));
+        worker.send(Request::HistoryLimit(settings.history_limit));
+
         if let Some(path) = open {
             recent.remember(&path);
             worker.send(Request::Open(path));
@@ -207,7 +218,10 @@ impl App {
             view: View::default(),
             selected: None,
             detail: Detail::default(),
-            metrics: Metrics::default(),
+            metrics: Metrics {
+                row_height: settings.density.row_height(),
+                ..Metrics::default()
+            },
             diff_cache: HashMap::new(),
             status: None,
             in_progress: None,
@@ -215,6 +229,8 @@ impl App {
             conflicts: Conflicts::default(),
             cloning: CloneScreen::default(),
             recent,
+            settings,
+            prefs: Prefs::default(),
             naming_branch: None,
             diverged: None,
             stashes: Vec::new(),
@@ -238,9 +254,49 @@ impl App {
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
-        self.theme = theme;
-        self.palette = Palette::new(theme);
-        style::apply(ctx, &self.palette);
+        self.apply(
+            ctx,
+            Settings {
+                theme,
+                ..self.settings
+            },
+        );
+    }
+
+    /// Take `settings`, put them where they are read, and write them out.
+    ///
+    /// The repository layer keeps its own copy on the worker thread, so the
+    /// ones it cares about are sent rather than reached for; everything else is
+    /// read straight off `self.settings` where it is needed.
+    fn apply(&mut self, ctx: &egui::Context, settings: Settings) {
+        let was = self.settings;
+        self.settings = settings;
+
+        if settings.theme != was.theme {
+            self.theme = settings.theme;
+            self.palette = Palette::new(settings.theme);
+            style::apply(ctx, &self.palette);
+        }
+        self.metrics.row_height = settings.density.row_height();
+
+        if settings.options != was.options {
+            self.worker.send(Request::Options(settings.options));
+        }
+        if settings.history_limit != was.history_limit {
+            self.worker
+                .send(Request::HistoryLimit(settings.history_limit));
+        }
+        // A diff already fetched was taken with the old context.
+        if settings.options.diff_context != was.options.diff_context {
+            self.diff_cache.clear();
+            self.worker.send(Request::Reload);
+            self.worker.send(Request::Status);
+        } else if settings.options != was.options || settings.history_limit != was.history_limit {
+            self.worker.send(Request::Reload);
+            self.worker.send(Request::Status);
+        }
+
+        settings.save();
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -334,13 +390,25 @@ impl App {
                     ahead,
                     behind,
                 } => {
-                    self.diverged = Some(Diverged {
+                    let diverged = Diverged {
                         remote,
                         branch,
                         onto,
                         ahead,
                         behind,
-                    });
+                    };
+                    // Asking is the default and the point of the dialog, but
+                    // someone who always rebases has said so once and should
+                    // not be asked again every pull.
+                    if self.settings.pull_asks {
+                        self.diverged = Some(diverged);
+                    } else {
+                        self.write(Write::Integrate {
+                            onto,
+                            how: Integrate::Rebase,
+                            label: diverged.upstream(),
+                        });
+                    }
                 }
                 Reply::Done(note) => {
                     self.busy = false;
@@ -680,13 +748,25 @@ impl eframe::App for App {
             View::Conflicts => {
                 let status = self.status.take();
                 let state = self.in_progress.take();
-                let action = self
-                    .conflicts
-                    .ui(ui, &p, status.as_ref(), state.as_ref(), self.busy);
+                let action = self.conflicts.ui(
+                    ui,
+                    &p,
+                    status.as_ref(),
+                    state.as_ref(),
+                    self.busy,
+                    self.settings.conflict_context,
+                    self.settings.conflict_view,
+                );
                 self.status = status;
                 self.in_progress = state;
                 if let Some(action) = action {
                     self.act_on_conflict(action);
+                }
+            }
+            View::Settings => {
+                let mut settings = self.settings;
+                if self.prefs.ui(ui, &p, &mut settings) {
+                    self.apply(&ctx, settings);
                 }
             }
             View::Clone => {
@@ -733,6 +813,7 @@ impl App {
             (View::Changes, "Changes"),
             (View::Conflicts, "Conflicts"),
             (View::Clone, "Clone"),
+            (View::Settings, "Settings"),
         ] {
             if view == View::Conflicts && !stopped {
                 continue;

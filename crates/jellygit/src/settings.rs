@@ -1,0 +1,280 @@
+//! What the Settings screen sets, and how it survives a restart.
+//!
+//! Stored as `key = value` lines, which is the shape git's own config has —
+//! readable, diffable, and editable by hand when something here turns out to
+//! have no control for it yet. Unknown keys are ignored and missing ones take
+//! their default, so a file written by an older or newer build always loads:
+//! that is the whole of the compatibility story, and the reason there is no
+//! version field.
+//!
+//! Every setting here changes something the app actually does. Nothing is on
+//! this screen that the rest of the code does not read — a switch wired to a
+//! preference nobody consults is worse than an absent one.
+
+use std::path::PathBuf;
+
+use jg_git::Options;
+
+use crate::conflicts::FileView;
+use crate::tokens::{Theme, chrome};
+
+/// How tall a row in the commit list is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    /// 28px, the design system's `--row-h`.
+    #[default]
+    Compact,
+    /// 34px, `--row-h-comfortable`: easier to hit with a trackpad.
+    Comfortable,
+}
+
+impl Density {
+    pub fn row_height(self) -> f32 {
+        match self {
+            Density::Compact => chrome::ROW_H,
+            Density::Comfortable => chrome::ROW_H_COMFORTABLE,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Density::Compact => "28 px",
+            Density::Comfortable => "34 px",
+        }
+    }
+}
+
+/// Everything the Settings screen can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub theme: Theme,
+    pub density: Density,
+    /// How much history is read. Bounds the work for a pathological repository
+    /// rather than the one being looked at.
+    pub history_limit: usize,
+    /// Untouched lines shown around a conflict. Its own setting rather than
+    /// sharing the diff's: a conflict is read to decide between two versions,
+    /// which usually wants more of the file around it than a diff does.
+    pub conflict_context: usize,
+    /// Which of the two conflict views opens first.
+    pub conflict_view: FileView,
+    /// Whether `pull` asks how to reconcile a divergence, or always rebases.
+    /// Asking is the default — which history to write is the user's to choose,
+    /// not something a client should decide on their behalf.
+    pub pull_asks: bool,
+    /// The choices the repository layer is read with.
+    pub options: Options,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            density: Density::default(),
+            history_limit: 100_000,
+            conflict_context: 3,
+            conflict_view: FileView::default(),
+            pull_asks: true,
+            options: Options::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Read them, or the defaults where there is nothing to read.
+    pub fn load() -> Self {
+        file()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    /// Write them out. A failure is not reported: the consequence is that a
+    /// choice does not outlive the window, and there is nothing useful to say
+    /// about it in the middle of a settings screen.
+    pub fn save(&self) {
+        let Some(file) = file() else { return };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, self.render());
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+
+            // A value that will not parse leaves the default in place. The
+            // alternative is refusing to start over one bad line.
+            match key {
+                "theme" => {
+                    out.theme = if value == "light" {
+                        Theme::Light
+                    } else {
+                        Theme::Dark
+                    }
+                }
+                "density" => {
+                    out.density = if value == "comfortable" {
+                        Density::Comfortable
+                    } else {
+                        Density::Compact
+                    }
+                }
+                "history-limit" => set(&mut out.history_limit, value),
+                "diff-context" => set(&mut out.options.diff_context, value),
+                "conflict-context" => set(&mut out.conflict_context, value),
+                "conflict-view" => {
+                    out.conflict_view = if value == "inline" {
+                        FileView::Inline
+                    } else {
+                        FileView::SideBySide
+                    }
+                }
+                "pull-asks" => set(&mut out.pull_asks, value),
+                "fetch-prunes" => set(&mut out.options.fetch_prunes, value),
+                "untracked-files-all" => set(&mut out.options.untracked_all, value),
+                "countable-bytes" => set(&mut out.options.countable_bytes, value),
+                "countable-untracked" => set(&mut out.options.countable_untracked, value),
+                _ => {}
+            }
+        }
+
+        out
+    }
+
+    fn render(&self) -> String {
+        let theme = match self.theme {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        };
+        let density = match self.density {
+            Density::Compact => "compact",
+            Density::Comfortable => "comfortable",
+        };
+        let view = match self.conflict_view {
+            FileView::SideBySide => "side-by-side",
+            FileView::Inline => "inline",
+        };
+        let o = &self.options;
+
+        format!(
+            "# jellygit settings. Written by the Settings screen; safe to edit.\n\
+             theme = {theme}\n\
+             density = {density}\n\
+             history-limit = {}\n\
+             diff-context = {}\n\
+             conflict-context = {}\n\
+             conflict-view = {view}\n\
+             pull-asks = {}\n\
+             fetch-prunes = {}\n\
+             untracked-files-all = {}\n\
+             countable-bytes = {}\n\
+             countable-untracked = {}\n",
+            self.history_limit,
+            o.diff_context,
+            self.conflict_context,
+            self.pull_asks,
+            o.fetch_prunes,
+            o.untracked_all,
+            o.countable_bytes,
+            o.countable_untracked,
+        )
+    }
+}
+
+/// Take `value` where it parses, and leave the default where it does not.
+fn set<T: std::str::FromStr>(field: &mut T, value: &str) {
+    if let Ok(parsed) = value.parse() {
+        *field = parsed;
+    }
+}
+
+/// `<config>/jellygit/settings`, beside the recent list.
+fn file() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "jellygit")
+        .map(|dirs| dirs.config_dir().join("settings"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_is_what_is_read_back() {
+        let settings = Settings {
+            theme: Theme::Light,
+            density: Density::Comfortable,
+            history_limit: 250_000,
+            conflict_context: 8,
+            conflict_view: FileView::Inline,
+            pull_asks: false,
+            options: Options {
+                diff_context: 6,
+                untracked_all: false,
+                countable_bytes: 4096,
+                countable_untracked: 20,
+                fetch_prunes: true,
+            },
+        };
+
+        assert_eq!(Settings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn the_defaults_survive_the_round_trip_too() {
+        let settings = Settings::default();
+
+        assert_eq!(Settings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn nothing_at_all_is_the_defaults() {
+        assert_eq!(Settings::parse(""), Settings::default());
+    }
+
+    #[test]
+    fn a_key_this_build_does_not_know_is_ignored_rather_than_fatal() {
+        // Written by a newer build, or by a hand that guessed. The rest of the
+        // file still has to load.
+        let text = "theme = light\nwhat-is-this = 12\nhistory-limit = 500\n";
+
+        let settings = Settings::parse(text);
+
+        assert_eq!(settings.theme, Theme::Light);
+        assert_eq!(settings.history_limit, 500);
+    }
+
+    #[test]
+    fn a_value_that_makes_no_sense_leaves_the_default_alone() {
+        let settings = Settings::parse("history-limit = ninety\ndiff-context = -1\n");
+
+        assert_eq!(settings.history_limit, Settings::default().history_limit);
+        assert_eq!(
+            settings.options.diff_context,
+            Settings::default().options.diff_context
+        );
+    }
+
+    #[test]
+    fn comments_and_blank_lines_are_not_settings() {
+        let settings = Settings::parse("\n# theme = light\n\n   \ntheme = light\n");
+
+        assert_eq!(settings.theme, Theme::Light);
+    }
+
+    #[test]
+    fn a_density_is_the_row_height_the_design_system_names() {
+        assert_eq!(Density::Compact.row_height(), chrome::ROW_H);
+        assert_eq!(Density::Comfortable.row_height(), chrome::ROW_H_COMFORTABLE);
+    }
+}

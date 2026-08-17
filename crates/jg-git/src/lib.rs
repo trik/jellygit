@@ -147,11 +147,42 @@ pub struct FileDiff {
     pub binary: bool,
 }
 
-/// Unchanged lines kept either side of a change, as `git diff` does.
+/// The choices a repository is read with.
 ///
-/// A candidate for a user setting, along with the conflict view's own context;
-/// see `docs/memory/project-jellygit.md`.
-const CONTEXT: u32 = 3;
+/// Held on the [`Repo`] rather than passed to each call that needs one: a diff
+/// taken with three lines of context beside a status taken with a different
+/// idea of what counts as untracked would be two answers about the same
+/// repository, and which call got which would be the caller's problem to keep
+/// straight. The defaults are git's own where git has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Unchanged lines kept either side of a change, as `git diff` does.
+    pub diff_context: u32,
+    /// Whether an untracked directory is listed file by file, or reported
+    /// whole as `dir/`. Listing is what makes the files inside it stageable
+    /// one at a time; collapsing is faster on a repository with a huge
+    /// untracked tree.
+    pub untracked_all: bool,
+    /// How large a file may be before its `+/−` count is not worth reading it.
+    pub countable_bytes: u64,
+    /// How many untracked files are worth counting. A list longer than this is
+    /// not being read row by row.
+    pub countable_untracked: usize,
+    /// Whether a fetch also drops remote branches that have gone.
+    pub fetch_prunes: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            diff_context: 3,
+            untracked_all: true,
+            countable_bytes: 1 << 20,
+            countable_untracked: 200,
+            fetch_prunes: false,
+        }
+    }
+}
 
 /// A commit, flattened into just what the graph and the commit list need.
 ///
@@ -202,6 +233,7 @@ pub struct Head {
 
 pub struct Repo {
     inner: gix::Repository,
+    options: Options,
 }
 
 impl Repo {
@@ -212,7 +244,19 @@ impl Repo {
             other => Error::Open(Box::new(other)),
         })?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            options: Options::default(),
+        })
+    }
+
+    /// Read this repository with different choices from here on.
+    pub fn set_options(&mut self, options: Options) {
+        self.options = options;
+    }
+
+    pub fn options(&self) -> Options {
+        self.options
     }
 
     /// The working tree root, or `None` for a bare repository.
@@ -389,7 +433,7 @@ impl Repo {
                 (None, _) => None,
             };
             let after = self.blob_at(&new, &change.path)?;
-            change.lines = count(&diff_blobs(before, after));
+            change.lines = count(&diff_blobs(before, after, 0));
         }
 
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -406,7 +450,7 @@ impl Repo {
         let before = old.map(|t| self.blob_at(&t, path)).transpose()?.flatten();
         let after = self.blob_at(&new, path)?;
 
-        Ok(diff_blobs(before, after))
+        Ok(diff_blobs(before, after, self.options.diff_context))
     }
 
     /// A commit's tree and its first parent's tree. The parent is `None` for a
@@ -471,7 +515,7 @@ fn count(diff: &FileDiff) -> Option<Lines> {
     })
 }
 
-fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> FileDiff {
+fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>, context: u32) -> FileDiff {
     let (before, after) = match (before, after) {
         (None, None) => return FileDiff::default(),
         (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
@@ -490,14 +534,14 @@ fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> FileDiff {
     }
 
     FileDiff {
-        lines: unified(&before, &after),
+        lines: unified(&before, &after, context),
         binary: false,
     }
 }
 
-/// Render a unified diff, keeping [`CONTEXT`] lines either side of each change
+/// Render a unified diff, keeping `context` lines either side of each change
 /// and a `@@` header wherever content was skipped.
-fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
+fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
     use gix::diff::blob::{Algorithm, Diff, InternedInput, Token, sources::byte_lines};
 
     let input = InternedInput::new(byte_lines(before), byte_lines(after));
@@ -522,7 +566,7 @@ fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
     };
 
     for hunk in diff.hunks() {
-        let leading = hunk.before.start.saturating_sub(CONTEXT);
+        let leading = hunk.before.start.saturating_sub(context_lines);
         if leading > cursor || out.is_empty() && leading > 0 {
             out.push(DiffLine::Hunk(format!(
                 "@@ -{},{} +{},{} @@",
@@ -554,7 +598,7 @@ fn unified(before: &[u8], after: &[u8]) -> Vec<DiffLine> {
         drift += hunk.after.len() as i64 - hunk.before.len() as i64;
 
         // Trailing context, bounded by the start of whatever comes next.
-        let trailing = (hunk.before.end + CONTEXT).min(input.before.len() as u32);
+        let trailing = (hunk.before.end + context_lines).min(input.before.len() as u32);
         for line in hunk.before.end..trailing {
             out.push(context(line, drift, text(input.before[line as usize])));
         }

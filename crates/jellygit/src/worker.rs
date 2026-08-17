@@ -13,12 +13,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
-    Integrated, ObjectId, Patch, Progress, Pulled, RefEntry, Repo, Stash, Status, Take,
+    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Stash, Status, Take,
 };
 use jg_graph::Layout;
 
-/// How much history to read. Enough to cover any repository a person browses
-/// interactively, while bounding the work for a pathological one.
+/// How much history to read before the Settings screen has said otherwise.
+/// Enough to cover any repository a person browses interactively, while
+/// bounding the work for a pathological one.
 const HISTORY_LIMIT: usize = 100_000;
 
 /// A repository, read and laid out, ready to draw.
@@ -100,6 +101,10 @@ pub enum Request {
         into: PathBuf,
     },
     CancelClone,
+    /// Read the repository with these from now on. Held here rather than sent
+    /// with every request: the worker owns the [`Repo`] they belong to.
+    Options(Options),
+    HistoryLimit(usize),
     Write(Write),
 }
 
@@ -254,6 +259,11 @@ impl Worker {
                     // it is running on another thread and this one must stay free
                     // to serve the repository that is already open.
                     let mut cloning: Option<Arc<AtomicBool>> = None;
+                    // Held here because this thread owns the repository they are
+                    // read with, and because they have to outlive it: a repository
+                    // opened later must be read with the same choices.
+                    let mut options = Options::default();
+                    let mut limit = HISTORY_LIMIT;
 
                     for request in requests {
                         match request {
@@ -276,9 +286,20 @@ impl Worker {
                                 }
                                 continue;
                             }
+                            Request::Options(changed) => {
+                                options = changed;
+                                if let Some((repo, _)) = open.as_mut() {
+                                    repo.set_options(changed);
+                                }
+                                continue;
+                            }
+                            Request::HistoryLimit(changed) => {
+                                limit = changed;
+                                continue;
+                            }
                             request => {
                                 let mut out: Vec<Reply> = Vec::new();
-                                handle(request, &mut open, &mut out);
+                                handle(request, &mut open, options, limit, &mut out);
 
                                 // A send error means the UI is gone, so there is nothing
                                 // left to do.
@@ -316,9 +337,15 @@ impl Worker {
 /// A write produces more than one reply: the outcome, then the state that
 /// outcome invalidated. Refreshing here rather than making the UI ask keeps the
 /// screen from ever showing a working tree that is one action out of date.
-fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Reply>) {
+fn handle(
+    request: Request,
+    open: &mut Option<(Repo, PathBuf)>,
+    options: Options,
+    limit: usize,
+    out: &mut Vec<Reply>,
+) {
     if let Request::Open(path) = request {
-        match load(&path) {
+        match load(&path, options, limit) {
             Ok((repo, loaded)) => {
                 let mut refreshed = Vec::new();
                 refresh(&repo, &mut refreshed);
@@ -344,7 +371,10 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
         Request::Clone { .. } | Request::CancelClone => {
             unreachable!("served on the clone thread, not here")
         }
-        Request::Reload => match reload(repo, path.clone()) {
+        Request::Options(_) | Request::HistoryLimit(_) => {
+            unreachable!("held by the loop, not served here")
+        }
+        Request::Reload => match reload(repo, path.clone(), limit) {
             Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
             Err(e) => out.push(Reply::Failed(e)),
         },
@@ -386,7 +416,7 @@ fn handle(request: Request, open: &mut Option<(Repo, PathBuf)>, out: &mut Vec<Re
 
             refresh(repo, out);
             if moves_a_ref {
-                match reload(repo, path.clone()) {
+                match reload(repo, path.clone(), limit) {
                     Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
                     Err(e) => out.push(Reply::Failed(e)),
                 }
@@ -651,10 +681,11 @@ fn work_patch(repo: &Repo, path: &str, staged: bool) -> Result<(Patch, Option<Fi
     Ok((patch, Some(whole.map_err(|e| e.to_string())?)))
 }
 
-fn load(path: &Path) -> Result<(Repo, Loaded), String> {
+fn load(path: &Path, options: Options, limit: usize) -> Result<(Repo, Loaded), String> {
     let mut repo = Repo::open(path).map_err(|e| e.to_string())?;
+    repo.set_options(options);
     let at = repo.workdir().unwrap_or(path).to_path_buf();
-    let loaded = reload(&mut repo, at)?;
+    let loaded = reload(&mut repo, at, limit)?;
 
     Ok((repo, loaded))
 }
@@ -698,10 +729,10 @@ fn run_clone(
 /// remote added or dropped in a terminal is exactly the kind of thing someone
 /// presses Refresh about, and gitoxide caches config for the life of the
 /// handle. It costs a reopen, which the history walk below dwarfs.
-fn reload(repo: &mut Repo, path: PathBuf) -> Result<Loaded, String> {
+fn reload(repo: &mut Repo, path: PathBuf, limit: usize) -> Result<Loaded, String> {
     repo.reload().map_err(|e| e.to_string())?;
 
-    let commits = repo.history(HISTORY_LIMIT).map_err(|e| e.to_string())?;
+    let commits = repo.history(limit).map_err(|e| e.to_string())?;
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;

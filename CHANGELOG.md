@@ -9,6 +9,36 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The Settings screen**, the last one the design system specifies, and the
+  end of the hardcoded-choices inventory that has been accumulating since the
+  conflict view.
+  - **Only settings that do something.** The design system's own rows are
+    largely for things this port does not have — a GPU toggle chosen at
+    startup, fonts that are vendored, an external editor, a `git` binary path
+    — and a control wired to a preference nothing reads is a lie told in the
+    interface. What is there instead: how a pull reconciles a divergence,
+    whether a fetch prunes, context lines in a diff and around a conflict,
+    which conflict view opens first, theme, graph row height, the history
+    window, how untracked directories are listed, and the two thresholds that
+    decide when a `+/−` count is not worth reading a file for.
+  - **Stored as `key = value` lines** at `<config>/jellygit/settings`, which is
+    the shape git's own config has: readable, diffable, and editable by hand.
+    Unknown keys are ignored and missing ones take their default, so a file
+    written by any build loads — that is the whole compatibility story, and why
+    there is no version field.
+  - Changing the diff context clears the cached diffs and re-reads, so the
+    setting applies to what is already on screen rather than only to the next
+    file opened.
+
+### Changed
+
+- **The repository layer takes an `Options`** — diff context, untracked-file
+  listing, the counting thresholds, whether a fetch prunes — held on the `Repo`
+  rather than passed to each call. A diff taken with three lines of context
+  beside a status taken with a different idea of what counts as untracked would
+  be two answers about the same repository, and keeping which call got which
+  straight would be the caller's problem.
+
 - **The Clone screen**, built from the design system's `CloneScreen`: a remote
   URL, where it should land, and the clone itself with progress as git reports
   it.

@@ -112,15 +112,6 @@ pub struct Lines {
     pub removed: u32,
 }
 
-/// How large a file will be read to count its lines. Past this it is reported
-/// without a count rather than pulled into memory on every refresh.
-const COUNTABLE: u64 = 1 << 20;
-
-/// How many untracked files are worth counting. A list this long is not being
-/// read row by row, and a repository missing a `.gitignore` should not cost a
-/// pass over its whole build directory every time the status is taken.
-const COUNTABLE_UNTRACKED: usize = 200;
-
 /// One path in the working tree, with both halves of its state.
 ///
 /// A path can be in both halves at once — staged one way and edited again
@@ -187,14 +178,21 @@ impl Repo {
         // `--untracked-files=all` lists the files inside an untracked directory
         // rather than collapsing them into `dir/`. Collapsed entries cannot be
         // staged or diffed individually, which is most of what this screen is
-        // for. `--no-optional-locks` keeps a background refresh from fighting
-        // with a git command the user is running in a terminal.
+        // for — but on a repository with a huge untracked tree, listing every
+        // file in it is what the refresh spends its time on, so it can be
+        // turned off. `--no-optional-locks` keeps a background refresh from
+        // fighting with a git command the user is running in a terminal.
+        let untracked = if self.options().untracked_all {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=normal"
+        };
         let out = self.git_bytes(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",
-            "--untracked-files=all",
+            untracked,
             "--renames",
         ])?;
 
@@ -220,7 +218,7 @@ impl Repo {
             .iter()
             .filter(|e| e.worktree == FileStatus::Untracked)
             .count();
-        let count_untracked = untracked <= COUNTABLE_UNTRACKED;
+        let count_untracked = untracked <= self.options().countable_untracked;
 
         for entry in entries {
             entry.index_lines = staged.get(&entry.path).copied().flatten();
@@ -293,7 +291,7 @@ impl Repo {
     /// start means it is not text.
     fn count_new(&self, path: &str) -> Option<Lines> {
         let at = self.workdir()?.join(path);
-        if std::fs::metadata(&at).ok()?.len() > COUNTABLE {
+        if std::fs::metadata(&at).ok()?.len() > self.options().countable_bytes {
             return None;
         }
         let bytes = std::fs::read(&at).ok()?;
@@ -565,8 +563,17 @@ impl Repo {
         remote.name().map(|name| name.as_bstr().to_string())
     }
 
+    /// Bring down what the remote has. Also drops remote branches that have
+    /// gone, where [`Options::fetch_prunes`] says to — off by default, as git
+    /// is: a pruning fetch quietly deletes refs, and doing that to someone who
+    /// only asked to fetch is a surprise.
     pub fn fetch(&self, remote: &str) -> Result<(), Error> {
-        self.git(&["fetch", "--quiet", remote])?;
+        let mut args = vec!["fetch", "--quiet"];
+        if self.options().fetch_prunes {
+            args.push("--prune");
+        }
+        args.push(remote);
+        self.git(&args)?;
         Ok(())
     }
 
@@ -694,7 +701,11 @@ impl Repo {
             None => None,
         };
 
-        Ok(diff_blobs(before, self.index_blob(path)?))
+        Ok(diff_blobs(
+            before,
+            self.index_blob(path)?,
+            self.options().diff_context,
+        ))
     }
 
     /// What committing right now would leave behind for `path`: the index
@@ -711,7 +722,11 @@ impl Repo {
             Err(e) => return Err(e.into()),
         };
 
-        Ok(diff_blobs(self.index_blob(path)?, after))
+        Ok(diff_blobs(
+            self.index_blob(path)?,
+            after,
+            self.options().diff_context,
+        ))
     }
 
     /// Contents of `path` as it is staged, or `None` if it is not in the index.

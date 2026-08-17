@@ -39,11 +39,6 @@ const PANEL_W: f32 = 300.0;
 const ROW_H: f32 = 26.0;
 /// Room kept clear for the scrollbar the hunk list grows when it is long.
 const SCROLLBAR_W: f32 = 14.0;
-/// Untouched lines kept either side of a conflict, matching what a diff shows.
-///
-/// A candidate for a user setting once there is a settings screen to put it on;
-/// see `docs/memory/project-jellygit.md` for the rest of that inventory.
-const CONTEXT: usize = 3;
 /// Line-number column of the inline view, and the stripe marking a conflict.
 const GUTTER_W: f32 = 46.0;
 const STRIPE_W: f32 = 3.0;
@@ -92,6 +87,11 @@ pub struct Conflicts {
     /// One choice per hunk of the selected file.
     takes: Vec<Option<Take>>,
     layout: FileView,
+    /// The two settings this screen reads, copied in at the top of every
+    /// frame: `rebuild` and the file list both need them, and threading them
+    /// down through each would be a parameter carried for its own sake.
+    context: usize,
+    opens: FileView,
     /// Which conflict the inline view is parked on.
     current: usize,
     /// A row to bring into view, acted on once.
@@ -109,7 +109,7 @@ impl Conflicts {
 
         let inline = file.inline(&self.takes);
         self.rendered = Rendered {
-            blocks: file.blocks(CONTEXT),
+            blocks: file.blocks(self.context),
             starts: jg_git::conflict_starts(&inline),
             inline,
         };
@@ -156,6 +156,10 @@ impl Conflicts {
         self.takes.iter().filter(|t| t.is_some()).count()
     }
 
+    /// `context` is how many untouched lines to keep either side of a
+    /// conflict, and `opens` which of the two views a newly selected file is
+    /// shown in — both from the Settings screen.
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -163,7 +167,15 @@ impl Conflicts {
         status: Option<&Status>,
         state: Option<&InProgress>,
         busy: bool,
+        context: usize,
+        opens: FileView,
     ) -> Option<Action> {
+        if self.context != context {
+            self.context = context;
+            self.rebuild();
+        }
+        self.opens = opens;
+
         let Some(status) = status else {
             diff::spinner(ui, p, "reading the working tree…");
             return None;
@@ -386,6 +398,9 @@ impl Conflicts {
                         self.selected = Some(path.clone());
                         self.file = None;
                         self.takes.clear();
+                        // Each file starts in the view the settings name.
+                        // Switching is per file, not a mode to be left in.
+                        self.layout = self.opens;
                         action = Some(Action::Select(path.clone()));
                     }
                 }
