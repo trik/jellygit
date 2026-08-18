@@ -16,6 +16,7 @@ use crate::diff;
 use crate::graph::{self, Metrics, Node};
 use crate::prefs::Prefs;
 use crate::recent::Recent;
+use crate::search::Search;
 use crate::settings::Settings;
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
@@ -141,6 +142,12 @@ pub struct App {
 
     view: View,
     selected: Option<usize>,
+    /// Finding a commit in the history that is loaded. Marks rows rather than
+    /// filtering them — see [`crate::search`].
+    search: Search,
+    /// A row to bring into view on the next frame, set when a search steps to
+    /// a match that is somewhere else entirely.
+    scroll_to: Option<usize>,
     detail: Detail,
     metrics: Metrics,
     /// Diffs already fetched for the selected commit, so that clicking back and
@@ -217,6 +224,8 @@ impl App {
             committing: false,
             view: View::default(),
             selected: None,
+            search: Search::default(),
+            scroll_to: None,
             detail: Detail::default(),
             metrics: Metrics {
                 row_height: settings.density.row_height(),
@@ -324,6 +333,11 @@ impl App {
                     self.selected = None;
                     self.detail = Detail::default();
                     self.diff_cache.clear();
+                    // A row index means nothing across a read: the same query
+                    // has to be asked of the history that has just arrived.
+                    if let Some(repo) = &self.repo {
+                        self.search.run(&repo.commits);
+                    }
                 }
                 Reply::Changes(id, changes) => {
                     if self.detail.commit == Some(id) {
@@ -633,7 +647,7 @@ impl eframe::App for App {
                         .button("Open repository…")
                         .on_hover_text("Open a repository  ·  Ctrl+O")
                         .clicked()
-                        || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+                        || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
                     if asked && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         self.open(path);
                     }
@@ -692,6 +706,14 @@ impl eframe::App for App {
                         }
 
                         self.remote_buttons(ui);
+
+                        // Only on the History screen: it is the only one with
+                        // rows to find. The design system puts it at the right
+                        // of that screen's own toolbar; this port has one
+                        // toolbar, so it goes at the right of that.
+                        if self.view == View::History {
+                            self.search_box(ui);
+                        }
                     });
                 });
             });
@@ -1163,6 +1185,129 @@ impl App {
             .on_hover_text("Which remote to fetch, pull and push against");
     }
 
+    /// Find a commit in the history that is loaded.
+    ///
+    /// Stepping to a match *selects* it, which is what finding a commit is for
+    /// — the detail pane opens on it as if it had been clicked, so there is no
+    /// second kind of "current row" to tell apart from the selection.
+    fn search_box(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let Some(count) = self.repo.as_ref().map(|repo| repo.commits.len()) else {
+            return;
+        };
+
+        let mut jump = None;
+        let has_matches = self.search.hits() > 0;
+
+        // The enclosing layout runs right to left, so these are added in the
+        // reverse of how they are read: arrows, count, box.
+        //
+        // Mono, as the conflict screen's steppers are: the vendored Hanken
+        // Grotesk has no ↑ or ↓ and draws them as tofu, and JetBrains Mono has
+        // both.
+        let arrow =
+            |glyph: &str| egui::Button::new(RichText::new(glyph).font(style::mono(text::FS_12)));
+        if ui
+            .add_enabled(has_matches, arrow("↓"))
+            .on_hover_text("Next match  ·  Enter")
+            .clicked()
+        {
+            jump = self.search.step(true);
+        }
+        if ui
+            .add_enabled(has_matches, arrow("↑"))
+            .on_hover_text("Previous match  ·  Shift+Enter")
+            .clicked()
+        {
+            jump = self.search.step(false);
+        }
+
+        let label = self.search.label();
+        if !label.is_empty() {
+            ui.label(
+                RichText::new(label)
+                    .font(style::ui(text::FS_11))
+                    .color(if has_matches { p.fg_muted } else { p.warning }),
+            );
+        }
+
+        // The window that is loaded is the window that is searched, so the box
+        // says how many commits that actually is rather than implying the
+        // whole repository.
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.search.query)
+                // Named rather than left to the automatic id, which counts the
+                // widgets added before it: the count beside the box only
+                // exists once something matches, so the first keystroke would
+                // renumber the box, and egui would take it for a different
+                // widget and drop the focus. Typing a second character then
+                // goes nowhere.
+                .id_salt("history-search")
+                .hint_text(
+                    RichText::new(format!("Search {} commits", clone::thousands(count as u64)))
+                        .font(style::ui(text::FS_12)),
+                )
+                .desired_width(SEARCH_W)
+                .font(style::ui(text::FS_12)),
+        );
+
+        // `consume_key` matches the modifiers carried by the key event itself.
+        // Testing `i.modifiers` instead reads the state left at the end of the
+        // frame, by which time a briefly-held Ctrl has already come back up
+        // and the shortcut silently does nothing.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            field.request_focus();
+        }
+
+        let mut rerun = field.changed();
+        // Both keys make the box surrender focus, so they are read off the
+        // frame it was given up on rather than off one where it still has it.
+        if field.lost_focus() {
+            // Shift is read off the Enter event itself, not off `i.modifiers`.
+            // A frame carries every event that arrived since the last one, and
+            // the key press and the shift release usually arrive together — so
+            // the modifier state by the time the frame is looked at has shift
+            // already back up, and Shift+Enter walks forwards.
+            let (escaped, entered) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.events.iter().find_map(|event| match event {
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => Some(modifiers.shift),
+                        _ => None,
+                    }),
+                )
+            });
+            if escaped {
+                self.search.clear();
+                rerun = true;
+            } else if let Some(back) = entered {
+                jump = self.search.step(!back);
+                // Handed straight back, so a run of matches can be walked with
+                // Enter alone rather than clicking into the box between each.
+                field.request_focus();
+            }
+        }
+
+        if rerun {
+            if let Some(repo) = &self.repo {
+                self.search.run(&repo.commits);
+            }
+            // Typing lands on a match as it is typed, as a find-in-page does;
+            // Enter is then for the *next* one.
+            jump = self.search.current();
+        }
+
+        if let Some(row) = jump {
+            self.select(row);
+            self.scroll_to = Some(row);
+        }
+    }
+
     /// Where the current branch is and what is waiting, along the bottom.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
@@ -1568,162 +1713,176 @@ impl App {
         // Only the visible rows are laid out and painted. This is what keeps a
         // hundred-thousand-commit history scrolling at frame rate: the cost of
         // a frame is set by the height of the window, not the size of the repo.
-        egui::ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .show_rows(ui, m.row_height, rows, |ui, range| {
-                let full = ui.available_width();
-                let (response, painter) = ui.allocate_painter(
-                    vec2(full, m.row_height * range.len() as f32),
-                    Sense::click(),
-                );
-                let top = response.rect.min;
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false; 2]);
+        // A match stepped to is usually nowhere near the window; put it in the
+        // middle rather than at an edge, so what surrounds it is readable too.
+        if let Some(row) = self.scroll_to.take() {
+            area =
+                area.vertical_scroll_offset((m.row_y(row) - ui.available_height() / 2.0).max(0.0));
+        }
 
-                // Content space puts row 0 at the top of the whole list; the
-                // painter starts at the first visible row, so shift by it.
-                let origin = top.to_vec2() - vec2(0.0, m.row_y(range.start) - m.row_height / 2.0);
+        area.show_rows(ui, m.row_height, rows, |ui, range| {
+            let full = ui.available_width();
+            let (response, painter) = ui.allocate_painter(
+                vec2(full, m.row_height * range.len() as f32),
+                Sense::click(),
+            );
+            let top = response.rect.min;
 
-                let hover = response.hover_pos().map(|p| {
-                    let local = p.y - top.y;
-                    range.start + (local / m.row_height).floor().max(0.0) as usize
-                });
+            // Content space puts row 0 at the top of the whole list; the
+            // painter starts at the first visible row, so shift by it.
+            let origin = top.to_vec2() - vec2(0.0, m.row_y(range.start) - m.row_height / 2.0);
 
-                // A row's diagonals reach into the row above, so paint one row
-                // beyond the window at each end to avoid lines being clipped
-                // mid-curve at the edge of the view.
-                let from = range.start.saturating_sub(1);
-                let to = (range.end + 1).min(rows);
-
-                let mut segments = Vec::new();
-                for i in from..to {
-                    if let Some(row) = repo.layout.rows.get(i) {
-                        graph::segments(i, row, &m, &mut segments);
-                    }
-                }
-                // Hovering a row fades every branch line but the one it sits
-                // on, so a single history can be followed down the page.
-                let focus = hover
-                    .and_then(|i| repo.layout.rows.get(i))
-                    .map(|row| row.color);
-                graph::paint(&painter, &segments, origin, &p, focus, &m);
-
-                // Fixed column edges, so the eye can scan straight down them
-                // rather than following a ragged right edge.
-                // Right to left: age, author, hash, and the summary takes what
-                // is left. Each boundary is derived from the one to its right so
-                // the columns cannot drift into each other.
-                let right = top.x + full;
-                let age_right = right - space::SP_5;
-                let age_left = age_right - AGE_W;
-                let author_left = age_left - AUTHOR_W;
-                let hash_left = author_left - HASH_W;
-                let summary_end = hash_left - space::SP_5;
-
-                let now = now();
-
-                for i in range.clone() {
-                    let Some(row) = repo.layout.rows.get(i) else {
-                        continue;
-                    };
-                    let Some(commit) = repo.commits.get(i) else {
-                        continue;
-                    };
-                    let y = m.row_y(i) + origin.y;
-                    let selected = self.selected == Some(i);
-                    let rect = egui::Rect::from_min_size(
-                        pos2(top.x, y - m.row_height / 2.0),
-                        vec2(full, m.row_height),
-                    );
-
-                    // Selection is a jelly fill plus a rule inside the left
-                    // edge — never a border around the row, which would fight
-                    // the graph lines running through it.
-                    if selected {
-                        painter.rect_filled(rect, radius::XS, p.bg_selected);
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
-                            0,
-                            p.accent,
-                        );
-                    } else if hover == Some(i) {
-                        painter.rect_filled(rect, radius::XS, p.bg_hover);
-                    }
-
-                    let color = p.lanes.get(row.color);
-                    let is_head = repo.head.target == Some(commit.id);
-                    graph::paint_dot(
-                        &painter,
-                        pos2(m.lane_x(row.lane) + origin.x, y),
-                        color,
-                        background,
-                        Node::of(is_head, commit.parents.len()),
-                        &m,
-                    );
-
-                    let mut x = top.x + gutter;
-                    for entry in repo.refs_by_row.get(&i).into_iter().flatten() {
-                        let is_head_ref = entry.kind == RefKind::LocalBranch
-                            && repo.head.branch.as_deref() == Some(&entry.name);
-                        x = badge(
-                            &painter,
-                            pos2(x, y),
-                            &entry.name,
-                            ref_color(&p, entry.kind, is_head_ref),
-                            ui,
-                        );
-                    }
-
-                    painter
-                        .with_clip_rect(egui::Rect::from_min_max(
-                            pos2(x, rect.min.y),
-                            pos2(summary_end, rect.max.y),
-                        ))
-                        .text(
-                            pos2(x + space::SP_2, y),
-                            egui::Align2::LEFT_CENTER,
-                            &commit.summary,
-                            style::ui(text::FS_13),
-                            p.fg_primary,
-                        );
-
-                    painter.text(
-                        pos2(hash_left, y),
-                        egui::Align2::LEFT_CENTER,
-                        short_hash(&commit.id),
-                        style::mono(text::FS_11),
-                        p.fg_muted,
-                    );
-
-                    // Clipped to its own column: author names are long and a
-                    // spill would run straight into the age.
-                    painter
-                        .with_clip_rect(egui::Rect::from_min_max(
-                            pos2(author_left, rect.min.y),
-                            pos2(age_left - space::SP_4, rect.max.y),
-                        ))
-                        .text(
-                            pos2(author_left, y),
-                            egui::Align2::LEFT_CENTER,
-                            &commit.author_name,
-                            style::ui(text::FS_12),
-                            p.fg_secondary,
-                        );
-
-                    painter.text(
-                        pos2(age_right, y),
-                        egui::Align2::RIGHT_CENTER,
-                        format_age(commit.time, now),
-                        style::mono(text::FS_11),
-                        p.fg_muted,
-                    );
-                }
-
-                if response.clicked()
-                    && let Some(row) = hover
-                    && row < rows
-                {
-                    clicked = Some(row);
-                }
+            let hover = response.hover_pos().map(|p| {
+                let local = p.y - top.y;
+                range.start + (local / m.row_height).floor().max(0.0) as usize
             });
+
+            // A row's diagonals reach into the row above, so paint one row
+            // beyond the window at each end to avoid lines being clipped
+            // mid-curve at the edge of the view.
+            let from = range.start.saturating_sub(1);
+            let to = (range.end + 1).min(rows);
+
+            let mut segments = Vec::new();
+            for i in from..to {
+                if let Some(row) = repo.layout.rows.get(i) {
+                    graph::segments(i, row, &m, &mut segments);
+                }
+            }
+            // Hovering a row fades every branch line but the one it sits
+            // on, so a single history can be followed down the page.
+            let focus = hover
+                .and_then(|i| repo.layout.rows.get(i))
+                .map(|row| row.color);
+            graph::paint(&painter, &segments, origin, &p, focus, &m);
+
+            // Fixed column edges, so the eye can scan straight down them
+            // rather than following a ragged right edge.
+            // Right to left: age, author, hash, and the summary takes what
+            // is left. Each boundary is derived from the one to its right so
+            // the columns cannot drift into each other.
+            let right = top.x + full;
+            let age_right = right - space::SP_5;
+            let age_left = age_right - AGE_W;
+            let author_left = age_left - AUTHOR_W;
+            let hash_left = author_left - HASH_W;
+            let summary_end = hash_left - space::SP_5;
+
+            let now = now();
+
+            for i in range.clone() {
+                let Some(row) = repo.layout.rows.get(i) else {
+                    continue;
+                };
+                let Some(commit) = repo.commits.get(i) else {
+                    continue;
+                };
+                let y = m.row_y(i) + origin.y;
+                let selected = self.selected == Some(i);
+
+                // A row the search does not match fades; it does not go
+                // away. Filtering the list would mean laying the graph out
+                // again over a subset, where a commit whose parent had
+                // been filtered out comes back a root — and the picture is
+                // the whole point of this list.
+                let faded = self.search.is_active() && !self.search.is_hit(i);
+                let fade = |c: Color32| if faded { c.gamma_multiply(FADED) } else { c };
+                let rect = egui::Rect::from_min_size(
+                    pos2(top.x, y - m.row_height / 2.0),
+                    vec2(full, m.row_height),
+                );
+
+                // Selection is a jelly fill plus a rule inside the left
+                // edge — never a border around the row, which would fight
+                // the graph lines running through it.
+                if selected {
+                    painter.rect_filled(rect, radius::XS, p.bg_selected);
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                        0,
+                        p.accent,
+                    );
+                } else if hover == Some(i) {
+                    painter.rect_filled(rect, radius::XS, p.bg_hover);
+                }
+
+                let color = p.lanes.get(row.color);
+                let is_head = repo.head.target == Some(commit.id);
+                graph::paint_dot(
+                    &painter,
+                    pos2(m.lane_x(row.lane) + origin.x, y),
+                    color,
+                    background,
+                    Node::of(is_head, commit.parents.len()),
+                    &m,
+                );
+
+                let mut x = top.x + gutter;
+                for entry in repo.refs_by_row.get(&i).into_iter().flatten() {
+                    let is_head_ref = entry.kind == RefKind::LocalBranch
+                        && repo.head.branch.as_deref() == Some(&entry.name);
+                    x = badge(
+                        &painter,
+                        pos2(x, y),
+                        &entry.name,
+                        fade(ref_color(&p, entry.kind, is_head_ref)),
+                        ui,
+                    );
+                }
+
+                painter
+                    .with_clip_rect(egui::Rect::from_min_max(
+                        pos2(x, rect.min.y),
+                        pos2(summary_end, rect.max.y),
+                    ))
+                    .text(
+                        pos2(x + space::SP_2, y),
+                        egui::Align2::LEFT_CENTER,
+                        &commit.summary,
+                        style::ui(text::FS_13),
+                        fade(p.fg_primary),
+                    );
+
+                painter.text(
+                    pos2(hash_left, y),
+                    egui::Align2::LEFT_CENTER,
+                    short_hash(&commit.id),
+                    style::mono(text::FS_11),
+                    fade(p.fg_muted),
+                );
+
+                // Clipped to its own column: author names are long and a
+                // spill would run straight into the age.
+                painter
+                    .with_clip_rect(egui::Rect::from_min_max(
+                        pos2(author_left, rect.min.y),
+                        pos2(age_left - space::SP_4, rect.max.y),
+                    ))
+                    .text(
+                        pos2(author_left, y),
+                        egui::Align2::LEFT_CENTER,
+                        &commit.author_name,
+                        style::ui(text::FS_12),
+                        fade(p.fg_secondary),
+                    );
+
+                painter.text(
+                    pos2(age_right, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format_age(commit.time, now),
+                    style::mono(text::FS_11),
+                    fade(p.fg_muted),
+                );
+            }
+
+            if response.clicked()
+                && let Some(row) = hover
+                && row < rows
+            {
+                clicked = Some(row);
+            }
+        });
 
         if let Some(row) = clicked {
             self.select(row);
@@ -1909,6 +2068,15 @@ impl App {
 const HASH_W: f32 = 62.0;
 const AUTHOR_W: f32 = 150.0;
 const AGE_W: f32 = 44.0;
+
+/// The search box, at the width the design system's `HistoryScreen` gives it.
+const SEARCH_W: f32 = 230.0;
+
+/// How far a row that a search does not match is taken down. Enough that the
+/// matches stand out at a glance, not so far that the history around them
+/// stops being readable — the rows in between are the context a match is read
+/// in, which is the reason for leaving them there at all.
+const FADED: f32 = 0.35;
 
 /// Abbreviated object id, at git's default length.
 fn short_hash(id: &ObjectId) -> String {

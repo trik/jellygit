@@ -8,6 +8,7 @@ mod diff;
 mod graph;
 mod prefs;
 mod recent;
+mod search;
 mod settings;
 mod style;
 mod tokens;

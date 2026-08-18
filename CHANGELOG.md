@@ -9,6 +9,41 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Searching the history.** A box in the toolbar finds a commit by summary, by
+  author, or by the start of its hash, with <kbd>Ctrl</kbd><kbd>F</kbd> to reach
+  it, <kbd>↵</kbd> and <kbd>⇧</kbd><kbd>↵</kbd> to walk the matches in either
+  direction, and <kbd>Esc</kbd> to stop.
+  - **It marks rows rather than removing them.** The design system's
+    `HistoryScreen` filters its list, which works on mock commits because they
+    carry their lane as a property; real lanes come from parent links, so a
+    filtered list would have to be laid out again over the subset and a commit
+    whose parent had been filtered out would come back a *root*. The graph would
+    draw a history that never happened. Non-matching rows fade instead, far
+    enough to pick the matches out at a glance and not so far that the history
+    around them stops being readable — which is the reason for leaving them
+    there.
+  - **A match is a selection.** Stepping to one opens the commit as clicking it
+    would, and brings it to the middle of the window rather than an edge, so
+    there is no second kind of "current row" to tell apart from the selection.
+  - A hash matches only from its **start**. Anywhere-inside would have `abc`
+    hitting a thousand commits in a large repository and burying the two rows
+    that were meant.
+  - **The window that is loaded is the window that is searched**, and the box
+    says how many commits that is — `Search 184,203 commits` — rather than
+    implying the whole repository. What is loaded is set by the history limit
+    in the settings.
+
+### Fixed
+
+- **<kbd>Ctrl</kbd><kbd>O</kbd> could miss.** It tested the modifier state left
+  at the end of the frame rather than the modifiers on the key event, and a
+  frame carries every event since the last one — so a briefly-held Ctrl was
+  already back up by the time the shortcut was looked at, and opening a
+  repository silently did nothing. Found by driving the new search box, where
+  the same mistake sent <kbd>⇧</kbd><kbd>↵</kbd> forwards instead of back.
+
+### Added
+
 - **The Settings screen**, the last one the design system specifies, and the
   end of the hardcoded-choices inventory that has been accumulating since the
   conflict view.
