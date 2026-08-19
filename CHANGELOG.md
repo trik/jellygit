@@ -9,6 +9,33 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The design system's icons**, all 23 of them, and the beginnings of the
+  component layer that has been deferred since the first milestone. The
+  interface had drifted into being text and nothing else, which is not what the
+  design asks for anywhere.
+  - **Rendered from the design system's own path data**, copied out of its `I`
+    object into SVG assets and drawn through `resvg`. This is the one place the
+    port reaches for a library instead of a `Painter`: a line or a circle would
+    be a few lines of code, but the gear, the folder and the tag are bezier
+    paths that would be copied wrong sooner or later, and copied wrong is
+    invisible until somebody looks.
+  - **Stroked white, tinted at the call site.** egui tints by multiplying and
+    white is the identity for that, so one asset serves every colour and a
+    glyph inherits the palette rather than pinning a colour of its own.
+  - **`Button` has its four variants and two of its three sizes**, so a
+    destructive action, a primary one and a quiet one no longer look alike.
+    Fetch, Pull and Push carry the design's download and upload glyphs, Push is
+    the primary one, and Refresh is a bare `IconButton` as it is there.
+  - **`RefLabel` as specified**: a branch or tag glyph, a tinted border, and
+    `HEAD` after the name where that is what it is — rather than a plain
+    rounded rectangle that made a branch and a tag differ only in colour.
+  - **`Avatar`**: an author's initials in a lane colour, in front of their name
+    in the commit list. The colour comes from the design system's own hash of
+    the name, so the same person is the same colour in every list without
+    anything being stored.
+  - The sidebar's screens carry their glyphs and a count in a `Badge`, as
+    `AppShell.jsx` draws them.
+
 - **CI on Linux, macOS and Windows**, running formatting, clippy and the whole
   suite. Cross-platform had been a claim since the first commit — the reason
   this exists is that GitKraken ran on all three, and jellygit had only ever

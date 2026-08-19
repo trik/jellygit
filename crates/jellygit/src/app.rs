@@ -14,12 +14,14 @@ use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
+use crate::icons::{self, Icon};
 use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
 use crate::settings::Settings;
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
+use crate::widgets;
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
 
 /// Which screen the main area is showing.
@@ -214,6 +216,9 @@ impl App {
 
         cc.egui_ctx.set_fonts(style::fonts());
         style::apply(&cc.egui_ctx, &palette);
+        // The icon set is SVG, and nothing renders one until a loader is
+        // installed for it.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let ctx = cc.egui_ctx.clone();
         let worker = Worker::spawn(move || ctx.request_repaint());
@@ -853,41 +858,26 @@ impl App {
         let stopped = conflicted > 0 || self.in_progress.is_some();
 
         ui.add_space(space::SP_3);
-        for (view, label) in [
-            (View::History, "History"),
-            (View::Changes, "Changes"),
-            (View::Conflicts, "Conflicts"),
-            (View::Clone, "Clone"),
-            (View::Settings, "Settings"),
+        // Icon, label and a count in a pill, as `AppShell.jsx` draws them —
+        // and the same glyphs it names for each screen.
+        for (view, label, icon) in [
+            (View::History, "History", Icon::History),
+            (View::Changes, "Changes", Icon::Commit),
+            (View::Conflicts, "Conflicts", Icon::Merge),
+            (View::Clone, "Clone", Icon::Cloud),
+            (View::Settings, "Settings", Icon::Settings),
         ] {
             if view == View::Conflicts && !stopped {
                 continue;
             }
-            let label = match (view, pending, conflicted) {
-                (View::Changes, 0, _) => label.to_owned(),
-                (View::Changes, n, _) => format!("{label}  ·  {n}"),
-                (View::Conflicts, _, 0) => label.to_owned(),
-                (View::Conflicts, _, n) => format!("{label}  ·  {n}"),
-                _ => label.to_owned(),
+            let badge = match (view, pending, conflicted) {
+                (View::Changes, n, _) if n > 0 => {
+                    Some((n.to_string(), p.fg_secondary, p.bg_sunken))
+                }
+                (View::Conflicts, _, n) if n > 0 => Some((n.to_string(), p.danger, p.danger_bg)),
+                _ => None,
             };
-            let selected = self.view == view;
-            if ui
-                .selectable_label(
-                    selected,
-                    RichText::new(label)
-                        .font(if selected {
-                            style::semibold(text::FS_13)
-                        } else {
-                            style::ui(text::FS_13)
-                        })
-                        .color(if selected {
-                            p.fg_primary
-                        } else {
-                            p.fg_secondary
-                        }),
-                )
-                .clicked()
-            {
+            if widgets::sidebar_row(ui, &p, icon, label, badge, self.view == view).clicked() {
                 self.view = view;
                 // The working tree moves under the app while it is not looking,
                 // so refresh on the way in rather than trusting what is held.
@@ -1104,6 +1094,7 @@ impl App {
     /// repository has more than one; with a single remote the picker would be a
     /// control with nothing to pick, so the name goes on the tooltips instead.
     fn remote_buttons(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
         let Some(repo) = &self.repo else { return };
         let remotes = repo.remotes.clone();
         let branch = repo.head.branch.clone();
@@ -1114,15 +1105,11 @@ impl App {
         )
         .map(str::to_owned);
 
-        let button = |ui: &mut egui::Ui, enabled: bool, label: &str| {
-            ui.add_enabled(
-                enabled,
-                egui::Button::new(RichText::new(label).font(style::ui(text::FS_12))),
-            )
-        };
-
         ui.add_space(space::SP_3);
-        if button(ui, true, "Refresh")
+        // The design system's own toolbar: a bare `IconButton` for refresh, and
+        // labelled buttons carrying the download and upload glyphs for the
+        // three that move commits. Push is the primary one, as it is there.
+        if widgets::icon_button(ui, &p, Icon::Refresh, false)
             .on_hover_text("Read the history and the working tree again")
             .clicked()
         {
@@ -1139,21 +1126,45 @@ impl App {
             _ => format!("{verb} — nothing to {} against", verb.to_lowercase()),
         };
 
-        let pushed = button(ui, enabled, "Push")
-            .on_hover_text(at("Push"))
-            .clicked();
-        let pulled = button(ui, enabled, "Pull")
-            .on_hover_text(format!(
-                "{} — fast-forward, or ask how to reconcile a divergence",
-                at("Pull")
-            ))
-            .clicked();
-        let fetched = button(ui, enabled, "Fetch")
-            .on_hover_text(match &remote {
-                Some(remote) => format!("Fetch {remote}"),
-                None => "No remote is configured".to_owned(),
-            })
-            .clicked();
+        let pushed = widgets::button(
+            ui,
+            &p,
+            widgets::Variant::Primary,
+            widgets::Size::Medium,
+            Some(Icon::Up),
+            "Push",
+            enabled,
+        )
+        .on_hover_text(at("Push"))
+        .clicked();
+        let pulled = widgets::button(
+            ui,
+            &p,
+            widgets::Variant::Secondary,
+            widgets::Size::Medium,
+            Some(Icon::Down),
+            "Pull",
+            enabled,
+        )
+        .on_hover_text(format!(
+            "{} — fast-forward, or ask how to reconcile a divergence",
+            at("Pull")
+        ))
+        .clicked();
+        let fetched = widgets::button(
+            ui,
+            &p,
+            widgets::Variant::Secondary,
+            widgets::Size::Medium,
+            Some(Icon::Down),
+            "Fetch",
+            enabled,
+        )
+        .on_hover_text(match &remote {
+            Some(remote) => format!("Fetch {remote}"),
+            None => "No remote is configured".to_owned(),
+        })
+        .clicked();
 
         self.remote_picker(ui, &remotes, remote.as_deref());
 
@@ -1351,39 +1362,68 @@ impl App {
     /// commit, so the way out of a mistaken one is another click; reset and tag
     /// are the two that need a word first, and they are the two with a dialog.
     fn commit_actions(&mut self, ui: &mut egui::Ui, id: ObjectId) {
+        let p = self.palette;
         let ready = !self.busy;
         let mut write = None;
         let mut copied = false;
 
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(ready, egui::Button::new("Check out"))
-                .on_hover_text(
-                    "Check this commit out. HEAD detaches, so anything committed \
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Check out",
+                ready,
+            )
+            .on_hover_text(
+                "Check this commit out. HEAD detaches, so anything committed \
                      afterwards sits on no branch until one is made for it.",
-                )
-                .clicked()
+            )
+            .clicked()
             {
                 write = Some(Write::Checkout(id.to_string()));
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Revert"))
-                .on_hover_text("Undo this commit with a new one, leaving it in the history")
-                .clicked()
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Revert",
+                ready,
+            )
+            .on_hover_text("Undo this commit with a new one, leaving it in the history")
+            .clicked()
             {
                 write = Some(Write::Revert(id));
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Cherry-pick"))
-                .on_hover_text("Apply what this commit changed on top of the current branch")
-                .clicked()
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Cherry-pick",
+                ready,
+            )
+            .on_hover_text("Apply what this commit changed on top of the current branch")
+            .clicked()
             {
                 write = Some(Write::CherryPick(id));
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Tag…"))
-                .on_hover_text("Give this commit a name")
-                .clicked()
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                Some(Icon::Tag),
+                "Tag…",
+                ready,
+            )
+            .on_hover_text("Give this commit a name")
+            .clicked()
             {
                 self.tagging = Some(Tagging {
                     target: id,
@@ -1392,19 +1432,33 @@ impl App {
                     focused: false,
                 });
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Reset…"))
-                .on_hover_text("Move the current branch back to this commit")
-                .clicked()
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Reset…",
+                ready,
+            )
+            .on_hover_text("Move the current branch back to this commit")
+            .clicked()
             {
                 self.resetting = Some(id);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("Copy hash").frame(false))
-                    .on_hover_text(id.to_string())
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    &p,
+                    widgets::Variant::Ghost,
+                    widgets::Size::Small,
+                    None,
+                    "Copy hash",
+                    true,
+                )
+                .on_hover_text(id.to_string())
+                .clicked()
                 {
                     // The whole id, not the seven characters on screen: a hash
                     // is copied to paste somewhere that wants all of it.
@@ -1690,16 +1744,14 @@ impl App {
                 ),
             ] {
                 ui.horizontal(|ui| {
-                    let button = egui::Button::new(
-                        RichText::new(title).font(style::medium(text::FS_13)).color(
-                            if how == Reset::Hard {
-                                p.danger
-                            } else {
-                                p.fg_primary
-                            },
-                        ),
-                    );
-                    if ui.add_sized([120.0, 26.0], button).clicked() {
+                    let variant = if how == Reset::Hard {
+                        widgets::Variant::Danger
+                    } else {
+                        widgets::Variant::Secondary
+                    };
+                    if widgets::button(ui, &p, variant, widgets::Size::Medium, None, title, true)
+                        .clicked()
+                    {
                         chosen = Some(how);
                     }
                     ui.label(
@@ -2131,9 +2183,10 @@ impl App {
                     let is_head_ref = entry.kind == RefKind::LocalBranch
                         && repo.head.branch.as_deref() == Some(&entry.name);
                     x = badge(
-                        &painter,
                         pos2(x, y),
                         &entry.name,
+                        entry.kind,
+                        is_head_ref,
                         fade(ref_color(&p, entry.kind, is_head_ref)),
                         ui,
                     );
@@ -2160,15 +2213,27 @@ impl App {
                     fade(p.fg_muted),
                 );
 
+                // The design system puts an avatar in front of the name: the
+                // same author is the same colour in every list, which is what
+                // makes a run of commits by one person readable at a glance.
+                widgets::avatar(
+                    &painter,
+                    pos2(author_left + AVATAR / 2.0, y),
+                    AVATAR,
+                    &commit.author_name,
+                    fade(p.lanes.get(widgets::author_lane(&commit.author_name))),
+                );
+
                 // Clipped to its own column: author names are long and a
                 // spill would run straight into the age.
+                let name_left = author_left + AVATAR + space::SP_2;
                 painter
                     .with_clip_rect(egui::Rect::from_min_max(
-                        pos2(author_left, rect.min.y),
+                        pos2(name_left, rect.min.y),
                         pos2(age_left - space::SP_4, rect.max.y),
                     ))
                     .text(
-                        pos2(author_left, y),
+                        pos2(name_left, y),
                         egui::Align2::LEFT_CENTER,
                         &commit.author_name,
                         style::ui(text::FS_12),
@@ -2380,6 +2445,9 @@ const HASH_W: f32 = 62.0;
 const AUTHOR_W: f32 = 150.0;
 const AGE_W: f32 = 44.0;
 
+/// The avatar in front of an author's name, at the design system's size.
+const AVATAR: f32 = 16.0;
+
 /// The search box, at the width the design system's `HistoryScreen` gives it.
 const SEARCH_W: f32 = 230.0;
 
@@ -2412,19 +2480,70 @@ fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Color32 {
 
 /// Draw a ref badge and return the x coordinate the next one should start at.
 fn badge(
-    painter: &egui::Painter,
     at: egui::Pos2,
     text: &str,
+    kind: RefKind,
+    is_head: bool,
     color: Color32,
     ui: &egui::Ui,
 ) -> f32 {
-    let font = egui::TextStyle::Small.resolve(ui.style());
-    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
-    let size = galley.size() + vec2(10.0, 3.0);
-    let rect = egui::Rect::from_center_size(at + vec2(size.x / 2.0, 0.0), size);
+    const H: f32 = 18.0;
+    const GAP: f32 = 5.0;
 
-    painter.rect_filled(rect, 3.0, color.gamma_multiply(0.18));
-    painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_owned(), style::mono(text::FS_11), color);
+    // The design system's `RefLabel`: a glyph, the name, and `HEAD` after it
+    // where that is what this is. A branch and a tag are told apart by their
+    // icon as much as by their colour, which is the point of having one.
+    let suffix =
+        is_head.then(|| painter.layout_no_wrap("HEAD".to_owned(), style::mono_bold(9.0), color));
+    let suffix_w = suffix
+        .as_ref()
+        .map(|g| g.rect.width() + GAP)
+        .unwrap_or_default();
+
+    let w = 5.0 + icons::size::REF + GAP + galley.rect.width() + suffix_w + 7.0;
+    let rect = egui::Rect::from_center_size(at + vec2(w / 2.0, 0.0), vec2(w, H));
+
+    painter.rect(
+        rect,
+        radius::SM,
+        color.gamma_multiply(0.14),
+        egui::Stroke::new(1.0, color.gamma_multiply(0.34)),
+        egui::StrokeKind::Inside,
+    );
+
+    let glyph = if kind == RefKind::Tag {
+        Icon::Tag
+    } else {
+        Icon::Branch
+    };
+    let mut x = rect.min.x + 5.0;
+    icons::image(glyph, icons::size::REF, color).paint_at(
+        ui,
+        egui::Rect::from_center_size(
+            pos2(x + icons::size::REF / 2.0, rect.center().y),
+            vec2(icons::size::REF, icons::size::REF),
+        ),
+    );
+    x += icons::size::REF + GAP;
+
+    let painter = ui.painter();
+    painter.galley(
+        pos2(x, rect.center().y - galley.rect.height() / 2.0),
+        galley,
+        color,
+    );
+    if let Some(suffix) = suffix {
+        painter.galley(
+            pos2(
+                rect.max.x - 7.0 - suffix.rect.width(),
+                rect.center().y - suffix.rect.height() / 2.0,
+            ),
+            suffix,
+            color.gamma_multiply(0.8),
+        );
+    }
 
     rect.max.x + 4.0
 }

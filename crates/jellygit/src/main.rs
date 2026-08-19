@@ -6,12 +6,14 @@ mod commit;
 mod conflicts;
 mod diff;
 mod graph;
+mod icons;
 mod prefs;
 mod recent;
 mod search;
 mod settings;
 mod style;
 mod tokens;
+mod widgets;
 mod worker;
 
 use std::path::PathBuf;

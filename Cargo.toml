@@ -34,7 +34,11 @@ eframe = { version = "0.36", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui_extras = "0.36"
+# `svg` for the design system's icon set, which is 22 Lucide-shaped glyphs of
+# path data — far more faithful, and far less code, than hand-painting beziers
+# like the gear and the folder. `svg_text` is deliberately left off: none of the
+# glyphs contain text, and it drags in a whole font stack.
+egui_extras = { version = "0.36", features = ["svg"] }
 # `xdg-portal` keeps the picker native on Wayland and avoids linking GTK.
 rfd = { version = "0.17", default-features = false, features = [
     "xdg-portal",
