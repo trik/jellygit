@@ -22,7 +22,7 @@ pub use conflict::{
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use stash::{Applied, Stash};
-pub use work::{FileStatus, Integrate, Integrated, Lines, Pulled, Status, StatusEntry};
+pub use work::{FileStatus, Integrate, Integrated, Lines, Pulled, Reset, Status, StatusEntry};
 
 /// Anything that can go wrong reading or changing a repository.
 #[derive(Debug, thiserror::Error)]

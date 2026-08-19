@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{
-    ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Stash,
-    Status,
+    ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Reset,
+    Stash, Status,
 };
 
 use crate::clone::{self, CloneScreen};
@@ -115,6 +115,20 @@ impl Diverged {
     }
 }
 
+/// A tag being written, while the dialog is open.
+struct Tagging {
+    target: ObjectId,
+    name: String,
+    /// Empty makes it a lightweight tag — a plain pointer, with no object of
+    /// its own to carry an author and a date.
+    message: String,
+    /// Whether the name field has been handed focus yet. Asking for it on
+    /// every frame, as a one-field dialog can get away with, takes it straight
+    /// back from the message field the moment that one is clicked into — so
+    /// the message is typed into the name.
+    focused: bool,
+}
+
 /// What the detail pane is showing for the selected commit.
 #[derive(Default)]
 struct Detail {
@@ -167,6 +181,11 @@ pub struct App {
     prefs: Prefs,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
+    /// A tag being named, and the commit it will point at.
+    tagging: Option<Tagging>,
+    /// A commit the branch is being moved to, once how much to take with it
+    /// has been chosen.
+    resetting: Option<ObjectId>,
     /// A pull waiting on the user to say how to reconcile a divergence.
     diverged: Option<Diverged>,
     /// What is put away, newest first.
@@ -241,6 +260,8 @@ impl App {
             settings,
             prefs: Prefs::default(),
             naming_branch: None,
+            tagging: None,
+            resetting: None,
             diverged: None,
             stashes: Vec::new(),
             showing_stashes: false,
@@ -805,6 +826,8 @@ impl eframe::App for App {
         });
 
         self.new_branch_dialog(ui);
+        self.tag_dialog(ui);
+        self.reset_dialog(ui);
         self.diverged_dialog(ui);
         self.stash_dialogs(ui);
     }
@@ -979,8 +1002,20 @@ impl App {
 
                     let name = entry.name.clone();
                     response.context_menu(|ui| {
-                        if kind != RefKind::Tag && !is_head && ui.button("Check out").clicked() {
+                        if !is_head && ui.button("Check out").clicked() {
                             self.write(Write::Checkout(name.clone()));
+                            ui.close();
+                        }
+                        if kind == RefKind::Tag
+                            && ui
+                                .button("Delete tag")
+                                .on_hover_text(
+                                    "Removes the name here. A tag already pushed stays on the \
+                                     remote until it is deleted there too.",
+                                )
+                                .clicked()
+                        {
+                            self.write(Write::DeleteTag(name.clone()));
                             ui.close();
                         }
                         if kind == RefKind::LocalBranch && !is_head {
@@ -1308,6 +1343,85 @@ impl App {
         }
     }
 
+    /// What can be done to the selected commit, as the design system's
+    /// `HistoryScreen` lays them out: the three that write, then the two that
+    /// ask first, with **Copy hash** off on its own at the right.
+    ///
+    /// Revert and cherry-pick are not asked about. Both only ever *add* a
+    /// commit, so the way out of a mistaken one is another click; reset and tag
+    /// are the two that need a word first, and they are the two with a dialog.
+    fn commit_actions(&mut self, ui: &mut egui::Ui, id: ObjectId) {
+        let ready = !self.busy;
+        let mut write = None;
+        let mut copied = false;
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(ready, egui::Button::new("Check out"))
+                .on_hover_text(
+                    "Check this commit out. HEAD detaches, so anything committed \
+                     afterwards sits on no branch until one is made for it.",
+                )
+                .clicked()
+            {
+                write = Some(Write::Checkout(id.to_string()));
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Revert"))
+                .on_hover_text("Undo this commit with a new one, leaving it in the history")
+                .clicked()
+            {
+                write = Some(Write::Revert(id));
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Cherry-pick"))
+                .on_hover_text("Apply what this commit changed on top of the current branch")
+                .clicked()
+            {
+                write = Some(Write::CherryPick(id));
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Tag…"))
+                .on_hover_text("Give this commit a name")
+                .clicked()
+            {
+                self.tagging = Some(Tagging {
+                    target: id,
+                    name: String::new(),
+                    message: String::new(),
+                    focused: false,
+                });
+            }
+            if ui
+                .add_enabled(ready, egui::Button::new("Reset…"))
+                .on_hover_text("Move the current branch back to this commit")
+                .clicked()
+            {
+                self.resetting = Some(id);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("Copy hash").frame(false))
+                    .on_hover_text(id.to_string())
+                    .clicked()
+                {
+                    // The whole id, not the seven characters on screen: a hash
+                    // is copied to paste somewhere that wants all of it.
+                    ui.ctx().copy_text(id.to_string());
+                    copied = true;
+                }
+            });
+        });
+
+        if copied {
+            self.note = Some(format!("Copied {}", short_hash(&id)));
+        }
+        if let Some(write) = write {
+            self.write(write);
+        }
+    }
+
     /// Where the current branch is and what is waiting, along the bottom.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
@@ -1429,6 +1543,200 @@ impl App {
         } else {
             self.naming_branch = Some(name);
         }
+    }
+
+    /// Name a commit.
+    ///
+    /// A message is optional, and what it decides is the *kind* of tag: given
+    /// one, git writes a tag object with an author and a date; without one the
+    /// name is a bare pointer. The dialog says which is about to happen rather
+    /// than offering the choice as a switch, because the message is the choice.
+    fn tag_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(mut tagging) = self.tagging.take() else {
+            return;
+        };
+        let p = self.palette;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("new-tag")).show(ui.ctx(), |ui| {
+            ui.set_width(340.0);
+            ui.label(
+                RichText::new("New tag")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(format!("on {}", short_hash(&tagging.target)))
+                    .font(style::mono(text::FS_11))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_3);
+
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut tagging.name)
+                    .desired_width(f32::INFINITY)
+                    .font(style::mono(text::FS_13))
+                    .hint_text("v1.0.0"),
+            );
+            if !tagging.focused {
+                field.request_focus();
+                tagging.focused = true;
+            }
+            let confirmed = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            ui.add_space(space::SP_2);
+            ui.add(
+                egui::TextEdit::singleline(&mut tagging.message)
+                    .desired_width(f32::INFINITY)
+                    .font(style::ui(text::FS_12))
+                    .hint_text("message (optional)"),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new(if tagging.message.trim().is_empty() {
+                    "A lightweight tag: a name pointing straight at the commit."
+                } else {
+                    "An annotated tag, carrying this message, its author and a date."
+                })
+                .font(style::ui(text::FS_11))
+                .color(p.fg_muted),
+            );
+
+            ui.add_space(space::SP_5);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let create = ui
+                        .add_enabled(
+                            !tagging.name.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new("Create").font(style::medium(text::FS_13)),
+                            )
+                            .fill(p.accent),
+                        )
+                        .clicked();
+                    if create || confirmed {
+                        let message = tagging.message.trim();
+                        self.write(Write::CreateTag {
+                            name: tagging.name.trim().to_owned(),
+                            target: tagging.target,
+                            message: (!message.is_empty()).then(|| message.to_owned()),
+                        });
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if !close && !modal.should_close() {
+            self.tagging = Some(tagging);
+        }
+    }
+
+    /// Move the current branch to a commit, and say what happens to the work
+    /// between here and there.
+    ///
+    /// The three modes differ only in how much they take back with the branch,
+    /// and the difference is the whole question — so each is its own button with
+    /// its own sentence, rather than a mode picker and one "Reset". Hard is
+    /// drawn as the destructive one because it is the only one of the three
+    /// that loses work.
+    fn reset_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.resetting else { return };
+        let p = self.palette;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("reset")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new(format!(
+                    "Reset {} to {}",
+                    self.branch_name(),
+                    short_hash(&id)
+                ))
+                .font(style::semibold(text::FS_15))
+                .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(
+                    "Everything committed after this point stops being on the branch. \
+                     What happens to the changes themselves is the choice:",
+                )
+                .font(style::ui(text::FS_12))
+                .color(p.fg_secondary),
+            );
+            ui.add_space(space::SP_4);
+
+            let mut chosen = None;
+            for (how, title, what) in [
+                (
+                    Reset::Soft,
+                    "Keep staged",
+                    "The changes stay staged, ready to be committed again as one.",
+                ),
+                (
+                    Reset::Mixed,
+                    "Keep unstaged",
+                    "The changes stay in the working tree, out of the index.",
+                ),
+                (
+                    Reset::Hard,
+                    "Discard",
+                    "The changes go. There is no undo for this one.",
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    let button = egui::Button::new(
+                        RichText::new(title).font(style::medium(text::FS_13)).color(
+                            if how == Reset::Hard {
+                                p.danger
+                            } else {
+                                p.fg_primary
+                            },
+                        ),
+                    );
+                    if ui.add_sized([120.0, 26.0], button).clicked() {
+                        chosen = Some(how);
+                    }
+                    ui.label(
+                        RichText::new(what)
+                            .font(style::ui(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                });
+                ui.add_space(space::SP_2);
+            }
+
+            if let Some(how) = chosen {
+                self.write(Write::ResetTo { id, how });
+                close = true;
+            }
+
+            ui.add_space(space::SP_3);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if close || modal.should_close() {
+            self.resetting = None;
+        }
+    }
+
+    /// What the checked-out branch is called, for a sentence about it.
+    fn branch_name(&self) -> String {
+        self.repo
+            .as_ref()
+            .and_then(|repo| repo.head.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_owned())
     }
 
     /// Ask how to reconcile a branch a pull found had diverged.
@@ -1921,6 +2229,9 @@ impl App {
                     .color(p.fg_muted),
             );
         });
+        ui.add_space(space::SP_3);
+        self.commit_actions(ui, commit.id);
+
         if !commit.body.is_empty() {
             ui.add_space(space::SP_3);
             // Capped and scrolled: a long message would otherwise push the diff

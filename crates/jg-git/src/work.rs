@@ -49,12 +49,27 @@ pub enum Integrate {
     Merge,
 }
 
-/// Whether an integration ran to the end or stopped for the user.
+/// Whether something that applies commits ran to the end or stopped for the
+/// user: an integration, a revert or a cherry-pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Integrated {
     Done,
     /// It collided, and git is waiting on the conflicts being resolved.
     Stopped,
+}
+
+/// How much a reset takes back with the branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// The branch only. Everything it had stays staged, ready to be committed
+    /// again — which is how a run of commits is squashed into one.
+    Soft,
+    /// The branch and the index. The work stays in the working tree, unstaged.
+    /// git's own default.
+    Mixed,
+    /// The branch, the index and the working tree. The only one of the three
+    /// that destroys work, and the only one worth asking about.
+    Hard,
 }
 
 /// How one side of a path changed: `HEAD` against the index, or the index
@@ -511,6 +526,103 @@ impl Repo {
         Ok(())
     }
 
+    /// Undo `id` with a new commit, leaving `id` itself in the history.
+    pub fn revert(&self, id: ObjectId) -> Result<Integrated, Error> {
+        let mut args = vec!["revert".to_owned(), "--no-edit".to_owned()];
+        args.extend(self.mainline(id)?);
+        args.push(id.to_string());
+        self.stoppable(&args)
+    }
+
+    /// Apply what `id` changed on top of the current branch, as a new commit.
+    pub fn cherry_pick(&self, id: ObjectId) -> Result<Integrated, Error> {
+        let mut args = vec!["cherry-pick".to_owned()];
+        args.extend(self.mainline(id)?);
+        args.push(id.to_string());
+        self.stoppable(&args)
+    }
+
+    /// `-m 1`, for a commit that has more than one parent.
+    ///
+    /// git refuses to revert or cherry-pick a merge without being told which
+    /// side to treat as the line being followed, because in general there is no
+    /// answer. In a history view there is only one: the first parent is the
+    /// branch the commit already sat on, so undoing a merge means undoing what
+    /// it merged *in*. Anything else would need a question this screen has no
+    /// room to ask.
+    fn mainline(&self, id: ObjectId) -> Result<Vec<String>, Error> {
+        let commit = self
+            .inner
+            .find_commit(id)
+            .map_err(|e| Error::Walk(e.to_string()))?;
+        Ok(if commit.parent_ids().count() > 1 {
+            vec!["-m".to_owned(), "1".to_owned()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Run something git may stop partway through, reporting a stop as an
+    /// outcome rather than as an error.
+    ///
+    /// Whether it stopped *for the user* is judged against what was already
+    /// going on: git refusing to start because something else is in progress
+    /// must not read as having got halfway through this one.
+    fn stoppable(&self, args: &[String]) -> Result<Integrated, Error> {
+        let was_stopped = self.in_progress()?.is_some();
+        match self.git(args) {
+            Ok(_) => Ok(Integrated::Done),
+            Err(e) => {
+                // git has left the working tree half-applied for someone to
+                // finish, which is the state the Conflicts screen exists for.
+                if !was_stopped && self.in_progress()?.is_some() {
+                    Ok(Integrated::Stopped)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Move the current branch to `id`, taking `how` much back with it.
+    pub fn reset(&self, id: ObjectId, how: Reset) -> Result<(), Error> {
+        let flag = match how {
+            Reset::Soft => "--soft",
+            Reset::Mixed => "--mixed",
+            Reset::Hard => "--hard",
+        };
+        self.git(&["reset", flag, "--quiet", &id.to_string()])?;
+        Ok(())
+    }
+
+    /// Name `target`. A `message` makes it an annotated tag — an object of its
+    /// own, with an author and a date — and without one it is a plain pointer.
+    ///
+    /// Never `--force`: a tag is the one ref people fetch and expect to stay
+    /// put, and moving one that has already been pushed is not something to do
+    /// by accident. A name already taken comes back as git's own refusal.
+    pub fn create_tag(
+        &self,
+        name: &str,
+        target: ObjectId,
+        message: Option<&str>,
+    ) -> Result<(), Error> {
+        let target = target.to_string();
+        let mut args = vec!["tag"];
+        if let Some(message) = message {
+            args.extend(["-a", "-m", message]);
+        }
+        args.push(name);
+        args.push(&target);
+        self.git(&args)?;
+        Ok(())
+    }
+
+    pub fn delete_tag(&self, name: &str) -> Result<(), Error> {
+        self.git(&["tag", "-d", name])?;
+        Ok(())
+    }
+
     /// Read the repository's own configuration again.
     ///
     /// Refs, objects and the working tree are read on every call, but
@@ -652,11 +764,6 @@ impl Repo {
         how: Integrate,
         named: &str,
     ) -> Result<Integrated, Error> {
-        // Whether git stopped for the user is judged against what was already
-        // going on: refusing to start *because* something is in progress must
-        // not read as having stopped partway through this one.
-        let was_stopped = self.in_progress()?.is_some();
-
         let onto = onto.to_string();
         let message = match self.head()?.branch {
             Some(branch) => format!("Merge {named} into {branch}"),
@@ -671,19 +778,10 @@ impl Repo {
             Integrate::Merge => vec!["merge", "--no-ff", "--quiet", "-m", &message, &onto],
         };
 
-        match self.git(&args) {
-            Ok(_) => Ok(Integrated::Done),
-            Err(e) => {
-                // A collision is not a failure: git has left the working tree
-                // half-applied for someone to finish, which is a state the
-                // Conflicts screen exists to get out of.
-                if !was_stopped && self.in_progress()?.is_some() {
-                    Ok(Integrated::Stopped)
-                } else {
-                    Err(e)
-                }
-            }
-        }
+        // A collision is not a failure, and `stoppable` is what tells the two
+        // apart — the same judgement a revert and a cherry-pick need.
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        self.stoppable(&args)
     }
 
     /// What committing right now would record for `path`: `HEAD` against the

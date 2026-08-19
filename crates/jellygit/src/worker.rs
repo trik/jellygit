@@ -13,7 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
-    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Stash, Status, Take,
+    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset, Stash, Status,
+    Take,
 };
 use jg_graph::Layout;
 
@@ -178,6 +179,22 @@ pub enum Write {
         /// What `onto` is called, for the line the status bar shows.
         label: String,
     },
+    /// Undo a commit with a new one, leaving it in the history.
+    Revert(ObjectId),
+    /// Apply what a commit changed on top of the current branch.
+    CherryPick(ObjectId),
+    /// Move the current branch to a commit.
+    ResetTo {
+        id: ObjectId,
+        how: Reset,
+    },
+    CreateTag {
+        name: String,
+        target: ObjectId,
+        /// Given, it is an annotated tag; absent, a plain pointer.
+        message: Option<String>,
+    },
+    DeleteTag(String),
     /// Write `takes` into the already-parsed conflicted file at `path`.
     Resolve {
         path: String,
@@ -448,6 +465,19 @@ impl Write {
     }
 }
 
+/// What to call a checkout target in a sentence.
+///
+/// The same request carries a branch name and a raw commit id, and only one of
+/// the two is worth printing whole: forty characters of hex in the status bar
+/// is not something anybody reads.
+fn readable(target: &str) -> String {
+    if target.len() == 40 && target.bytes().all(|b| b.is_ascii_hexdigit()) {
+        target[..7].to_owned()
+    } else {
+        target.to_owned()
+    }
+}
+
 /// Read the working tree and whatever operation it is in the middle of.
 ///
 /// The two always travel together: a conflict list means nothing without
@@ -561,7 +591,7 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
         }
         Write::Checkout(target) => {
             repo.checkout(&target).map_err(|e| e.to_string())?;
-            format!("Checked out {target}")
+            format!("Checked out {}", readable(&target))
         }
         Write::CreateBranch { name, start } => {
             repo.create_branch(&name, start.as_deref())
@@ -622,6 +652,42 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
                 },
                 Integrated::Stopped => format!("{verb} stopped on conflicts"),
             }
+        }
+        Write::Revert(id) => {
+            let short = &id.to_string()[..7];
+            match repo.revert(id).map_err(|e| e.to_string())? {
+                Integrated::Done => format!("Reverted {short}"),
+                Integrated::Stopped => format!("Reverting {short} stopped on conflicts"),
+            }
+        }
+        Write::CherryPick(id) => {
+            let short = &id.to_string()[..7];
+            match repo.cherry_pick(id).map_err(|e| e.to_string())? {
+                Integrated::Done => format!("Cherry-picked {short}"),
+                Integrated::Stopped => format!("Cherry-picking {short} stopped on conflicts"),
+            }
+        }
+        Write::ResetTo { id, how } => {
+            repo.reset(id, how).map_err(|e| e.to_string())?;
+            let what = match how {
+                Reset::Soft => "keeping everything staged",
+                Reset::Mixed => "keeping the changes",
+                Reset::Hard => "discarding the changes",
+            };
+            format!("Reset to {}, {what}", &id.to_string()[..7])
+        }
+        Write::CreateTag {
+            name,
+            target,
+            message,
+        } => {
+            repo.create_tag(&name, target, message.as_deref())
+                .map_err(|e| e.to_string())?;
+            format!("Tagged {} as {name}", &target.to_string()[..7])
+        }
+        Write::DeleteTag(name) => {
+            repo.delete_tag(&name).map_err(|e| e.to_string())?;
+            format!("Deleted tag {name}")
         }
         Write::Resolve { path, file, takes } => {
             let done = repo
@@ -850,5 +916,28 @@ mod tests {
 
         assert!(loaded.layout.rows.is_empty());
         assert!(loaded.refs_by_row.is_empty());
+    }
+
+    #[test]
+    fn a_checked_out_commit_is_named_by_its_short_hash() {
+        assert_eq!(
+            readable("5fd3f6ed13e8ffaf9aaec54610c1d96d95dbf2df"),
+            "5fd3f6e"
+        );
+    }
+
+    #[test]
+    fn a_checked_out_branch_keeps_its_whole_name() {
+        assert_eq!(readable("main"), "main");
+        assert_eq!(readable("origin/release-1.2"), "origin/release-1.2");
+    }
+
+    #[test]
+    fn a_branch_named_like_a_hash_is_the_one_case_this_gets_wrong() {
+        // Forty hex characters is a legal branch name, and there is nothing in
+        // the string to tell the two apart. Shortening it is a cosmetic slip in
+        // a status line, which is the cheaper of the two mistakes.
+        let hexish = "a".repeat(40);
+        assert_eq!(readable(&hexish), "aaaaaaa");
     }
 }

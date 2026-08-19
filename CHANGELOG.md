@@ -9,6 +9,34 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **What can be done to a commit**, in the row of buttons the design system's
+  `HistoryScreen` draws at the foot of the detail pane — **Check out**,
+  **Revert**, **Cherry-pick**, **Tag…**, **Reset…** and **Copy hash**. Until now
+  the only thing a commit in the history could be was branched from.
+  - **Revert and cherry-pick are not asked about; reset and tag are.** Both of
+    the first two only ever *add* a commit, so the way out of a mistaken one is
+    another click. Reset moves a branch off work, and a tag is a name other
+    people may fetch — those two get a dialog.
+  - **A collision is not a failure**, as with a pull: git stops with the working
+    tree half-applied and the Conflicts screen opens on it, banner and all,
+    since it already knew what a stopped revert and cherry-pick were.
+  - **A merge is reverted against its first parent.** git refuses one without
+    being told which side to keep, because in general there is no answer; in a
+    history view there is only one, and it is the line the commit already sat
+    on.
+  - **Reset asks in sentences, not in modes.** Three buttons — keep staged,
+    keep unstaged, discard — each saying what happens to the work, rather than
+    a mode picker beside one "Reset". Only the third loses anything, and only
+    the third is drawn as destructive.
+  - **A tag's message decides its kind**, so there is no switch for it: given
+    one, git writes a tag object carrying an author and a date; without one the
+    name is a bare pointer. The dialog says which is about to happen.
+  - Never `--force` on a tag. A name already taken comes back as git's own
+    refusal rather than quietly moving a ref somebody may have already fetched.
+  - **Delete tag** on the sidebar's tag rows, which notes that a tag already
+    pushed stays on the remote until it is deleted there too. Tags can be
+    checked out from there as well now, as branches could.
+
 - **Searching the history.** A box in the toolbar finds a commit by summary, by
   author, or by the start of its hash, with <kbd>Ctrl</kbd><kbd>F</kbd> to reach
   it, <kbd>↵</kbd> and <kbd>⇧</kbd><kbd>↵</kbd> to walk the matches in either
@@ -34,6 +62,10 @@ The format follows [Keep a Changelog], and the project adheres to
     in the settings.
 
 ### Fixed
+
+- **Checking out a commit reported all forty characters of its hash.** The same
+  request carries a branch name and a raw id, and only one of the two is worth
+  printing whole.
 
 - **<kbd>Ctrl</kbd><kbd>O</kbd> could miss.** It tested the modifier state left
   at the end of the frame rather than the modifiers on the key event, and a
