@@ -9,6 +9,19 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **CI on Linux, macOS and Windows**, running formatting, clippy and the whole
+  suite. Cross-platform had been a claim since the first commit — the reason
+  this exists is that GitKraken ran on all three, and jellygit had only ever
+  been built on one. It now builds and passes on all three.
+  - The toolchain is not chosen in the workflow: `rust-toolchain.toml` pins it
+    and rustup honours that file, so CI builds with what a contributor builds
+    with and bumping it stays one edit in one place.
+  - Three things the first Windows runs found were assumptions in the *tests*,
+    not in the client: a fixture that pinned git's configuration for its own
+    calls but not for the layer under test, so `core.autocrlf` reached one and
+    not the other; and two files named with characters Windows reserves. The
+    cases they covered are kept, expressed in a way that can run everywhere.
+
 - **What can be done to a commit**, in the row of buttons the design system's
   `HistoryScreen` draws at the foot of the detail pane — **Check out**,
   **Revert**, **Cherry-pick**, **Tag…**, **Reset…** and **Copy hash**. Until now
