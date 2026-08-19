@@ -1,0 +1,73 @@
+# The point of running this on three operating systems is that "cross-platform"
+# has so far been a claim: jellygit has only ever been built on Linux, and the
+# reason it exists is that GitKraken ran on all three.
+#
+# The toolchain is not chosen here. `rust-toolchain.toml` pins it, and rustup
+# on the runners honours that file — so the version CI builds with is the
+# version a contributor builds with, and bumping it is one edit in one place.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A second push while the first is still building makes the first irrelevant.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Only what the workspace needs to *build*: eframe reaches Wayland, X11
+      # and the GPU through dlopen at runtime, and rfd is built against
+      # xdg-portal rather than GTK, so none of that needs headers here.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      # Every target, so the test files are linted too — they are most of the
+      # code that describes what this thing is meant to do.
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: test on ${{ matrix.os }}
+    strategy:
+      # One platform failing should not hide the state of the other two, which
+      # is the whole question this job is here to answer.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+
+      # The suite builds fixtures with the real `git` binary rather than
+      # mocking it, so the git on the runner is part of what is under test.
+      - name: git version
+        run: git --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Builds the binary as well as the libraries, which is what makes this a
+      # genuine answer to "does it compile on Windows and macOS".
+      - name: Test
+        run: cargo test --workspace

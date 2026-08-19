@@ -14,15 +14,25 @@ through [gitoxide] rather than libgit2, and the UI never blocks on git.
 
 ## Status
 
-The first milestone is done: a read-only vertical slice. Open a repository,
-render the graph, browse commits and their diffs.
+Usable for day-to-day work, and every screen its design system specifies is
+built.
 
-- [x] `jg-graph` — lane layout for the commit graph
-- [x] `jg-git` — history, refs and diffs over gitoxide
-- [x] `jellygit` — the egui application
+- **History** — the branch graph, virtualised over a hundred thousand commits,
+  with a commit's message, files and diffs beside it. Searchable by summary,
+  author or hash.
+- **Changes** — staged and unstaged halves of the working tree, staging by file,
+  by hunk or by single line, discard, commit and amend.
+- **Conflicts** — a stopped merge, rebase, cherry-pick or revert resolved hunk
+  by hunk, in a side-by-side view or inline over the whole file, with abort and
+  continue.
+- **Branches, remotes and stashes** — create, check out and delete; fetch, push,
+  and a pull that asks how to reconcile a divergence rather than refusing it;
+  stash with pop, apply and drop.
+- **Commits** — check out, revert, cherry-pick, reset and tag.
+- **Clone** — with live progress and cancel — and **Settings**.
 
-Not yet: staging, committing, branching, fetch/push. Those are the next
-milestone, and will shell out to `git` rather than reimplement it.
+Not yet: an `All / Local / Remote` filter over the history, and a command
+palette.
 
 ### Performance
 
@@ -61,10 +71,21 @@ cargo run --release
 The project is written test-first. `jg-graph` in particular is covered by
 structural invariants checked over generated histories — that every line drawn
 out of one row is received by the next, that no segment is painted twice, that a
-complete history leaves no lane open. Run them with:
+complete history leaves no lane open. The `jg-git` suite builds its fixtures
+with the real `git` binary, so the read layer is tested against genuine on-disk
+data rather than against something written for it. Run them with:
 
 ```sh
 cargo test
+```
+
+The toolchain is pinned in `rust-toolchain.toml`, so `cargo` fetches the right
+version on its own. CI runs formatting, clippy and the full suite on Linux,
+macOS and Windows:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Licence
