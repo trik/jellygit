@@ -40,6 +40,14 @@ impl Fixture {
         // at all. Signing is the one setting that would make these tests depend
         // on a key being present, so turn it off locally.
         f.git(&["config", "commit.gpgsign", "false"]);
+        // And line endings are the one that made them depend on the *platform*.
+        // A fixture's own git runs with global and system config nulled, but the
+        // layer under test does not — so on Windows, where `core.autocrlf=true`
+        // is set system-wide, a file this fixture committed as LF came back from
+        // a revert or a hard reset as CRLF, and every assertion about contents
+        // failed. Both halves read the repository's *local* config, so pinning
+        // it here is what makes them agree.
+        f.git(&["config", "core.autocrlf", "false"]);
         f
     }
 
