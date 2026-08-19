@@ -273,21 +273,40 @@ fn an_unchanged_file_has_no_hunks() {
 }
 
 /// A path git would otherwise read as a glob must still resolve to the file.
+///
+/// `[b]` is a character class to git's pathspec parser and an ordinary name to
+/// every filesystem this runs on, which is why it is the one used here.
 #[test]
-fn a_path_with_awkward_characters_still_patches() {
+fn a_path_that_reads_as_a_pathspec_still_patches() {
+    awkwardly_named("a[b].txt");
+}
+
+/// The same case with the character everyone thinks of first.
+///
+/// Windows forbids `*` in a filename outright, so there the file cannot be
+/// created and the case cannot arise — which is a fact about the filesystem
+/// rather than about this code. On Unix it is a perfectly ordinary name and a
+/// perfectly good glob, so it is still worth covering there.
+#[cfg(not(windows))]
+#[test]
+fn a_path_with_a_star_in_it_still_patches() {
+    awkwardly_named("a*b.txt");
+}
+
+fn awkwardly_named(path: &str) {
     let f = Fixture::empty();
-    f.write("a*b.txt", "one\ntwo\nthree\n");
+    f.write(path, "one\ntwo\nthree\n");
     f.git(&["add", "."]);
     f.git(&["commit", "--quiet", "-m", "odd name"]);
-    f.write("a*b.txt", "ONE\ntwo\nthree\n");
+    f.write(path, "ONE\ntwo\nthree\n");
 
     let repo = f.repo();
-    let patch = repo.patch("a*b.txt", false).expect("patch");
+    let patch = repo.patch(path, false).expect("patch");
     assert_eq!(patch.hunks.len(), 1);
 
     repo.stage_hunks(&patch, &[Chosen::Whole]).expect("stage");
 
-    assert!(staged(&f, "a*b.txt").starts_with("ONE"));
+    assert!(staged(&f, path).starts_with("ONE"));
 }
 
 /// Staging by hand and staging through the patch path must agree about what
