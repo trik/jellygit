@@ -157,13 +157,44 @@ fn paths_with_awkward_characters_survive() {
     let f = Fixture::empty();
     f.commit("one");
     f.write("a file with spaces.txt", "hello");
+    f.write("it's [odd] & awkward.txt", "hello");
+
+    let paths = listed(&f);
+
+    assert!(
+        paths.contains(&"a file with spaces.txt".to_owned()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"it's [odd] & awkward.txt".to_owned()),
+        "{paths:?}"
+    );
+}
+
+/// A quote is the character that breaks a naive unquoting of git's output, so
+/// it is worth its own case — but Windows forbids it in a filename, where the
+/// file therefore cannot exist to be misparsed.
+#[cfg(not(windows))]
+#[test]
+fn a_quote_in_a_path_survives() {
+    let f = Fixture::empty();
+    f.commit("one");
     f.write("quoted\"name.txt", "hello");
 
-    let status = f.repo().status().expect("status");
-    let paths: Vec<_> = status.entries.iter().map(|e| e.path.as_str()).collect();
+    let paths = listed(&f);
 
-    assert!(paths.contains(&"a file with spaces.txt"), "{paths:?}");
-    assert!(paths.contains(&"quoted\"name.txt"), "{paths:?}");
+    assert!(paths.contains(&"quoted\"name.txt".to_owned()), "{paths:?}");
+}
+
+/// Every path the status reports.
+fn listed(f: &Fixture) -> Vec<String> {
+    f.repo()
+        .status()
+        .expect("status")
+        .entries
+        .iter()
+        .map(|e| e.path.clone())
+        .collect()
 }
 
 #[test]
