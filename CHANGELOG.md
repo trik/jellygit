@@ -35,6 +35,12 @@ The format follows [Keep a Changelog], and the project adheres to
     anything being stored.
   - The sidebar's screens carry their glyphs and a count in a `Badge`, as
     `AppShell.jsx` draws them.
+  - **Every screen swept.** Commit, Discard, Stash, Abort, Continue, Clone,
+    Browse, and every dialog's confirm-and-cancel pair are the design system's
+    buttons now rather than egui's default — so the destructive ones are red,
+    the primary one on each screen is filled, and the quiet ones stopped
+    shouting. The search box has its magnifier and the sidebar's new-branch
+    control is a `+` glyph rather than a plus typed as text.
 
 - **CI on Linux, macOS and Windows**, running formatting, clippy and the whole
   suite. Cross-platform had been a claim since the first commit — the reason

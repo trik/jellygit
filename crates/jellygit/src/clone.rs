@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use egui::{Color32, RichText, vec2};
 use jg_git::Progress;
 
+use crate::icons::Icon;
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
+use crate::widgets;
 
 /// The width the design system gives the whole form, centred in the pane.
 const FORM_W: f32 = 520.0;
@@ -238,12 +240,16 @@ impl CloneScreen {
             // field takes whatever is left, rather than the field's infinite
             // width pushing the button off the edge.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::Button::new(RichText::new("Browse").font(style::ui(text::FS_12))),
-                    )
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Secondary,
+                    widgets::Size::Medium,
+                    Some(Icon::Folder),
+                    "Browse",
+                    !running,
+                )
+                .clicked()
                 {
                     action = Some(Action::Browse);
                 }
@@ -309,10 +315,17 @@ impl CloneScreen {
     fn idle_buttons(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Action> {
         ui.horizontal(|ui| {
             let ready = self.ready();
-            let clone = ui
-                .add_enabled(ready, primary_button(p, "Clone"))
-                .on_disabled_hover_text("A remote URL is needed first")
-                .clicked();
+            let clone = widgets::button(
+                ui,
+                p,
+                widgets::Variant::Primary,
+                widgets::Size::Medium,
+                Some(Icon::Cloud),
+                "Clone",
+                ready,
+            )
+            .on_disabled_hover_text("A remote URL is needed first")
+            .clicked();
             if clone && let Some(into) = self.destination() {
                 return Some(Action::Clone {
                     url: self.url.trim().to_owned(),
@@ -320,9 +333,16 @@ impl CloneScreen {
                 });
             }
 
-            let browsed = ui
-                .button(RichText::new("Open existing folder").font(style::ui(text::FS_12)))
-                .clicked();
+            let browsed = widgets::button(
+                ui,
+                p,
+                widgets::Variant::Secondary,
+                widgets::Size::Medium,
+                Some(Icon::Folder),
+                "Open existing folder",
+                true,
+            )
+            .clicked();
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -394,9 +414,16 @@ impl CloneScreen {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(RichText::new("Cancel").font(style::ui(text::FS_12)))
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Secondary,
+                    widgets::Size::Medium,
+                    Some(Icon::X),
+                    "Cancel",
+                    true,
+                )
+                .clicked()
                 {
                     return Some(Action::Cancel);
                 }
@@ -450,17 +477,16 @@ fn callout(ui: &mut egui::Ui, p: &Palette, tone: Color32, title: &str, body: &st
         });
 }
 
-fn primary_button(p: &Palette, label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .font(style::medium(text::FS_13))
-            .color(p.accent_fg),
-    )
-    .fill(p.accent)
-}
-
 fn primary(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
-    ui.add(primary_button(p, label))
+    widgets::button(
+        ui,
+        p,
+        widgets::Variant::Primary,
+        widgets::Size::Medium,
+        Some(Icon::Cloud),
+        label,
+        true,
+    )
 }
 
 /// `31900` as `31,900`. The design system shows the count grouped, and a clone

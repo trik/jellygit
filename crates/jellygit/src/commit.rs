@@ -11,8 +11,10 @@ use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{Chosen, FileDiff, FileStatus, Patch, Status, StatusEntry};
 
 use crate::diff;
+use crate::icons::Icon;
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
+use crate::widgets;
 
 /// Which half of the working tree a file was picked from. The same path can be
 /// in both, with different content in each, so a selection is not a path alone.
@@ -263,31 +265,30 @@ impl Changes {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(space::SP_3);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Refresh")
-                                        .font(style::ui(text::FS_11))
-                                        .color(p.fg_secondary),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
+                        if widgets::button(
+                            ui,
+                            p,
+                            widgets::Variant::Ghost,
+                            widgets::Size::Small,
+                            Some(Icon::Refresh),
+                            "Refresh",
+                            true,
+                        )
+                        .clicked()
                         {
                             action = Some(Action::Refresh);
                         }
-                        if ui
-                            .add_enabled(
-                                !status.is_clean() && !busy,
-                                egui::Button::new(
-                                    RichText::new("Stash")
-                                        .font(style::ui(text::FS_11))
-                                        .color(p.fg_secondary),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Put the working tree aside for now")
-                            .clicked()
+                        if widgets::button(
+                            ui,
+                            p,
+                            widgets::Variant::Ghost,
+                            widgets::Size::Small,
+                            Some(Icon::Stash),
+                            "Stash",
+                            !status.is_clean() && !busy,
+                        )
+                        .on_hover_text("Put the working tree aside for now")
+                        .clicked()
                         {
                             action = Some(Action::Stash);
                         }
@@ -358,17 +359,16 @@ impl Changes {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::SP_3);
-                if ui
-                    .add_enabled(
-                        !busy && !entries.is_empty(),
-                        egui::Button::new(
-                            RichText::new(bulk_label)
-                                .font(style::ui(text::FS_11))
-                                .color(p.fg_secondary),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Ghost,
+                    widgets::Size::Small,
+                    None,
+                    bulk_label,
+                    !busy && !entries.is_empty(),
+                )
+                .clicked()
                 {
                     action = Some(bulk);
                 }
@@ -595,10 +595,14 @@ impl Changes {
                     (false, 1) => "Commit 1 file".to_owned(),
                     (false, n) => format!("Commit {n} files"),
                 };
-                let button = ui.add_enabled(
+                let button = widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Primary,
+                    widgets::Size::Medium,
+                    Some(Icon::Commit),
+                    &label,
                     blocked.is_none() && !busy,
-                    egui::Button::new(RichText::new(label).font(style::medium(text::FS_13)))
-                        .fill(p.accent),
                 );
                 if button.clicked() {
                     action = Some(Action::Commit {
@@ -745,23 +749,30 @@ impl Changes {
 
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Discard")
-                                    .font(style::medium(text::FS_13))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(p.danger),
-                        )
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Danger,
+                        widgets::Size::Medium,
+                        None,
+                        "Discard",
+                        true,
+                    )
+                    .clicked()
                     {
                         action = Some(Action::Discard(paths.clone()));
                         self.pending_discard = None;
                     }
-                    if ui
-                        .button(RichText::new("Cancel").font(style::ui(text::FS_13)))
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
                     {
                         self.pending_discard = None;
                     }

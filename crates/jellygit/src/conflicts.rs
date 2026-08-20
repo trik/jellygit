@@ -11,8 +11,10 @@ use jg_git::{Block, ConflictFile, InProgress, InlineLine, Origin, Status, Take};
 
 use crate::commit::split_path;
 use crate::diff;
+use crate::icons::Icon;
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
+use crate::widgets;
 
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,30 +282,31 @@ impl Conflicts {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(space::SP_5);
                     let can_resume = conflicted == 0 && !busy;
-                    if ui
-                        .add_enabled(
-                            can_resume,
-                            egui::Button::new(
-                                RichText::new(format!("Continue {}", state.operation.label()))
-                                    .font(style::medium(text::FS_12)),
-                            )
-                            .fill(p.accent),
-                        )
-                        .on_disabled_hover_text("Resolve every conflict first")
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Small,
+                        Some(Icon::Check),
+                        &format!("Continue {}", state.operation.label()),
+                        can_resume,
+                    )
+                    .on_disabled_hover_text("Resolve every conflict first")
+                    .clicked()
                     {
                         action = Some(Action::Resume);
                     }
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(
-                                RichText::new(format!("Abort {}", state.operation.label()))
-                                    .font(style::ui(text::FS_12)),
-                            ),
-                        )
-                        .on_hover_text("Put the repository back as it was")
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Small,
+                        Some(Icon::X),
+                        &format!("Abort {}", state.operation.label()),
+                        !busy,
+                    )
+                    .on_hover_text("Put the repository back as it was")
+                    .clicked()
                     {
                         action = Some(Action::Abort);
                     }
@@ -332,16 +335,16 @@ impl Conflicts {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::SP_3);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Refresh")
-                                .font(style::ui(text::FS_11))
-                                .color(p.fg_secondary),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Ghost,
+                    widgets::Size::Small,
+                    Some(Icon::Refresh),
+                    "Refresh",
+                    true,
+                )
+                .clicked()
                 {
                     action = Some(Action::Refresh);
                 }
@@ -610,12 +613,16 @@ impl Conflicts {
                     ("Take theirs", Take::Theirs),
                     ("Take ours", Take::Ours),
                 ] {
-                    if ui
-                        .add_enabled(
-                            !busy && total > 0,
-                            egui::Button::new(RichText::new(label).font(style::ui(text::FS_11))),
-                        )
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Small,
+                        None,
+                        label,
+                        !busy && total > 0,
+                    )
+                    .clicked()
                     {
                         action = Some(self.take(path, self.current, take));
                     }
@@ -919,12 +926,16 @@ impl Conflicts {
             ui.add_space(space::SP_4);
             ui.horizontal(|ui| {
                 for (label, take) in [("Take ours", Take::Ours), ("Take theirs", Take::Theirs)] {
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(RichText::new(label).font(style::ui(text::FS_12))),
-                        )
-                        .clicked()
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Small,
+                        None,
+                        label,
+                        !busy,
+                    )
+                    .clicked()
                     {
                         action = Some(Action::TakeFile {
                             path: path.to_owned(),

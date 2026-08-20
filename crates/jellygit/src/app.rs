@@ -669,10 +669,17 @@ impl eframe::App for App {
                     // The shortcut the design system puts on the Clone screen,
                     // bound where it belongs — opening a repository is not
                     // something to have to be on a particular screen for.
-                    let asked = ui
-                        .button("Open repository…")
-                        .on_hover_text("Open a repository  ·  Ctrl+O")
-                        .clicked()
+                    let asked = widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        Some(Icon::Folder),
+                        "Open repository…",
+                        true,
+                    )
+                    .on_hover_text("Open a repository  ·  Ctrl+O")
+                    .clicked()
                         || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
                     if asked && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         self.open(path);
@@ -720,13 +727,17 @@ impl eframe::App for App {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(space::SP_5);
-                        if ui
-                            .button(
-                                RichText::new(self.theme.toggled().label())
-                                    .font(style::ui(text::FS_12)),
-                            )
-                            .on_hover_text("Switch theme")
-                            .clicked()
+                        if widgets::button(
+                            ui,
+                            &p,
+                            widgets::Variant::Ghost,
+                            widgets::Size::Medium,
+                            None,
+                            self.theme.toggled().label(),
+                            true,
+                        )
+                        .on_hover_text("Switch theme")
+                        .clicked()
                         {
                             self.set_theme(&ctx, self.theme.toggled());
                         }
@@ -948,13 +959,7 @@ impl App {
                     );
                     if kind == RefKind::LocalBranch {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("+").font(style::ui(text::FS_12)),
-                                    )
-                                    .frame(false),
-                                )
+                            if widgets::icon_button(ui, &p, Icon::Plus, false)
                                 .on_hover_text("New branch")
                                 .clicked()
                             {
@@ -1301,6 +1306,13 @@ impl App {
         // Testing `i.modifiers` instead reads the state left at the end of the
         // frame, by which time a briefly-held Ctrl has already come back up
         // and the shortcut silently does nothing.
+        // The design system's `Input` carries its icon inside the box; egui has
+        // no room in one, so it goes immediately before it, which is where it
+        // reads the same way.
+        let glyph =
+            ui.allocate_exact_size(egui::Vec2::splat(icons::size::ROW), egui::Sense::hover());
+        icons::image(Icon::Search, icons::size::ROW, p.fg_muted).paint_at(ui, glyph.0);
+
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             field.request_focus();
         }
@@ -1569,15 +1581,16 @@ impl App {
 
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let create = ui
-                        .add_enabled(
-                            !name.trim().is_empty(),
-                            egui::Button::new(
-                                RichText::new("Create").font(style::medium(text::FS_13)),
-                            )
-                            .fill(p.accent),
-                        )
-                        .clicked();
+                    let create = widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Medium,
+                        None,
+                        "Create",
+                        !name.trim().is_empty(),
+                    )
+                    .clicked();
                     if create || confirmed {
                         self.write(Write::CreateBranch {
                             name: name.trim().to_owned(),
@@ -1585,7 +1598,17 @@ impl App {
                         });
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -1660,15 +1683,16 @@ impl App {
             ui.add_space(space::SP_5);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let create = ui
-                        .add_enabled(
-                            !tagging.name.trim().is_empty(),
-                            egui::Button::new(
-                                RichText::new("Create").font(style::medium(text::FS_13)),
-                            )
-                            .fill(p.accent),
-                        )
-                        .clicked();
+                    let create = widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Medium,
+                        None,
+                        "Create",
+                        !tagging.name.trim().is_empty(),
+                    )
+                    .clicked();
                     if create || confirmed {
                         let message = tagging.message.trim();
                         self.write(Write::CreateTag {
@@ -1678,7 +1702,17 @@ impl App {
                         });
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -1771,7 +1805,17 @@ impl App {
             ui.add_space(space::SP_3);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -1832,24 +1876,32 @@ impl App {
 
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let rebase = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Rebase and fast-forward")
-                                    .font(style::medium(text::FS_13)),
-                            )
-                            .fill(p.accent),
-                        )
-                        .on_hover_text(format!(
-                            "Replay your commits on top of {upstream}, leaving the history linear"
-                        ))
-                        .clicked();
-                    let merge = ui
-                        .button(RichText::new("Merge").font(style::ui(text::FS_13)))
-                        .on_hover_text(
-                            "Join the two with a merge commit, leaving both sides as they are",
-                        )
-                        .clicked();
+                    let rebase = widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Medium,
+                        None,
+                        "Rebase and fast-forward",
+                        true,
+                    )
+                    .on_hover_text(format!(
+                        "Replay your commits on top of {upstream}, leaving the history linear"
+                    ))
+                    .clicked();
+                    let merge = widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        Some(Icon::Merge),
+                        "Merge",
+                        true,
+                    )
+                    .on_hover_text(
+                        "Join the two with a merge commit, leaving both sides as they are",
+                    )
+                    .clicked();
                     if ui
                         .button(RichText::new("Cancel").font(style::ui(text::FS_13)))
                         .on_hover_text("Leave the branch as it is; what was fetched stays fetched")
@@ -1918,14 +1970,16 @@ impl App {
 
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let go = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Stash").font(style::medium(text::FS_13)),
-                                )
-                                .fill(p.accent),
-                            )
-                            .clicked();
+                        let go = widgets::button(
+                            ui,
+                            &p,
+                            widgets::Variant::Primary,
+                            widgets::Size::Medium,
+                            Some(Icon::Stash),
+                            "Stash",
+                            true,
+                        )
+                        .clicked();
                         if go || confirmed {
                             self.write(Write::StashPush {
                                 message: message.trim().to_owned(),
@@ -1933,7 +1987,17 @@ impl App {
                             });
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if widgets::button(
+                            ui,
+                            &p,
+                            widgets::Variant::Secondary,
+                            widgets::Size::Medium,
+                            None,
+                            "Cancel",
+                            true,
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
                     });
@@ -2031,7 +2095,17 @@ impl App {
             ui.add_space(space::SP_3);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Close",
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
