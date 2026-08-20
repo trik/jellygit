@@ -35,6 +35,14 @@ The format follows [Keep a Changelog], and the project adheres to
     anything being stored.
   - The sidebar's screens carry their glyphs and a count in a `Badge`, as
     `AppShell.jsx` draws them.
+  - **`Panel`**, the piece the port was missing more than any single control:
+    a bordered, rounded surface with an uppercase title bar and its actions at
+    the right, with the 8px gutter the design leaves around one. Drawing these
+    regions flat — separated by rules and whitespace alone — was most of why
+    the interface read as bare beside its own mockups. A panel says *this
+    content is one thing*, which a separator only implies. The History screen
+    and the commit detail are wrapped in one each, and the detail's has the
+    close the design gives it.
   - **Every screen swept.** Commit, Discard, Stash, Abort, Continue, Clone,
     Browse, and every dialog's confirm-and-cancel pair are the design system's
     buttons now rather than egui's default — so the destructive ones are red,

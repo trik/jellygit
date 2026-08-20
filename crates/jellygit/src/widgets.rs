@@ -8,7 +8,7 @@
 //! nothing else — so the pieces the design system actually names live here, and
 //! screens call them rather than each inventing a rectangle.
 
-use egui::{Align2, Color32, Response, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Align, Align2, Color32, Layout, Response, RichText, Sense, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
 use crate::style;
@@ -263,6 +263,64 @@ pub fn sidebar_row(
     }
 
     response
+}
+
+/// The design system's `Panel`: a bordered, rounded surface with an uppercase
+/// title bar and its actions at the right.
+///
+/// This is what the port has been missing more than any single control. The
+/// design frames every region of every screen in one of these, and drawing them
+/// flat instead — separated by rules and whitespace alone — is most of why the
+/// interface read as bare next to its own mockups. A panel says *this content
+/// is one thing*, which a separator only implies.
+pub fn panel<R>(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    actions: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    const HEADER_H: f32 = 34.0;
+
+    egui::Frame::new()
+        .fill(p.bg_surface)
+        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .corner_radius(radius::LG)
+        .show(ui, |ui| {
+            // The header is a fixed band, so a long title or a tall action
+            // cannot push the content down and leave the panels beside each
+            // other misaligned.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            ui.allocate_ui(vec2(width, HEADER_H), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(space::SP_4);
+                    ui.label(
+                        RichText::new(title.to_uppercase())
+                            .font(style::semibold(text::FS_12))
+                            .color(p.fg_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(space::SP_2);
+                        actions(ui);
+                    });
+                });
+            });
+
+            // The rule under it, drawn edge to edge rather than inset, so the
+            // header reads as a band across the panel and not as a box inside
+            // one.
+            let y = ui.cursor().min.y;
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                y,
+                egui::Stroke::new(1.0, p.border_subtle),
+            );
+            ui.add_space(1.0);
+
+            body(ui)
+        })
+        .inner
 }
 
 #[cfg(test)]

@@ -783,63 +783,100 @@ impl eframe::App for App {
             });
 
         if self.view == View::History && self.selected.is_some() {
+            let mut close = false;
             egui::Panel::bottom("detail")
                 .resizable(true)
                 .default_size(280.0)
+                .frame(gutter(&p))
                 .show(ui, |ui| {
-                    self.detail_pane(ui);
+                    widgets::panel(
+                        ui,
+                        &p,
+                        "Commit",
+                        |ui| {
+                            // The design system's close on the detail panel:
+                            // the pane is one of two on the screen, and being
+                            // able to put it away is what makes the other one
+                            // worth having full width.
+                            if widgets::icon_button(ui, &p, Icon::X, false)
+                                .on_hover_text("Close the commit detail")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        },
+                        |ui| self.detail_pane(ui),
+                    );
                 });
+            if close {
+                self.selected = None;
+            }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::History => self.graph_view(ui),
-            View::Changes => {
-                let status = self.status.take();
-                let committed = self.repo.as_ref().is_some_and(|r| r.head.target.is_some());
-                let action = self
-                    .changes
-                    .ui(ui, &p, status.as_ref(), committed, self.busy);
-                self.status = status;
-                if let Some(action) = action {
-                    self.act(action);
+        egui::CentralPanel::default()
+            .frame(gutter(&p))
+            .show(ui, |ui| match self.view {
+                View::History => {
+                    let count = self
+                        .repo
+                        .as_ref()
+                        .map(|r| r.commits.len())
+                        .unwrap_or_default();
+                    widgets::panel(
+                        ui,
+                        &p,
+                        &format!("History · {}", clone::thousands(count as u64)),
+                        |_| {},
+                        |ui| self.graph_view(ui),
+                    );
                 }
-            }
-            View::Conflicts => {
-                let status = self.status.take();
-                let state = self.in_progress.take();
-                let action = self.conflicts.ui(
-                    ui,
-                    &p,
-                    status.as_ref(),
-                    state.as_ref(),
-                    self.busy,
-                    self.settings.conflict_context,
-                    self.settings.conflict_view,
-                );
-                self.status = status;
-                self.in_progress = state;
-                if let Some(action) = action {
-                    self.act_on_conflict(action);
+                View::Changes => {
+                    let status = self.status.take();
+                    let committed = self.repo.as_ref().is_some_and(|r| r.head.target.is_some());
+                    let action = self
+                        .changes
+                        .ui(ui, &p, status.as_ref(), committed, self.busy);
+                    self.status = status;
+                    if let Some(action) = action {
+                        self.act(action);
+                    }
                 }
-            }
-            View::Settings => {
-                let mut settings = self.settings;
-                if self.prefs.ui(ui, &p, &mut settings) {
-                    self.apply(&ctx, settings);
+                View::Conflicts => {
+                    let status = self.status.take();
+                    let state = self.in_progress.take();
+                    let action = self.conflicts.ui(
+                        ui,
+                        &p,
+                        status.as_ref(),
+                        state.as_ref(),
+                        self.busy,
+                        self.settings.conflict_context,
+                        self.settings.conflict_view,
+                    );
+                    self.status = status;
+                    self.in_progress = state;
+                    if let Some(action) = action {
+                        self.act_on_conflict(action);
+                    }
                 }
-            }
-            View::Clone => {
-                let recent = std::mem::take(&mut self.recent);
-                // Refreshed here rather than held: opening something moves
-                // where the next clone would sensibly land.
-                self.cloning.base = recent.parent();
-                let action = self.cloning.ui(ui, &p, recent.paths());
-                self.recent = recent;
-                if let Some(action) = action {
-                    self.act_on_clone(action);
+                View::Settings => {
+                    let mut settings = self.settings;
+                    if self.prefs.ui(ui, &p, &mut settings) {
+                        self.apply(&ctx, settings);
+                    }
                 }
-            }
-        });
+                View::Clone => {
+                    let recent = std::mem::take(&mut self.recent);
+                    // Refreshed here rather than held: opening something moves
+                    // where the next clone would sensibly land.
+                    self.cloning.base = recent.parent();
+                    let action = self.cloning.ui(ui, &p, recent.paths());
+                    self.recent = recent;
+                    if let Some(action) = action {
+                        self.act_on_clone(action);
+                    }
+                }
+            });
 
         self.new_branch_dialog(ui);
         self.tag_dialog(ui);
@@ -2530,6 +2567,14 @@ const SEARCH_W: f32 = 230.0;
 /// stops being readable — the rows in between are the context a match is read
 /// in, which is the reason for leaving them there at all.
 const FADED: f32 = 0.35;
+
+/// The space the design system leaves around its panels: 8px of it, so a panel
+/// reads as a card on the application background rather than as the window.
+fn gutter(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg_app)
+        .inner_margin(egui::Margin::same(space::SP_3 as i8))
+}
 
 /// Abbreviated object id, at git's default length.
 fn short_hash(id: &ObjectId) -> String {
