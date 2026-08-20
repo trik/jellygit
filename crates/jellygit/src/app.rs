@@ -18,7 +18,7 @@ use crate::icons::{self, Icon};
 use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
-use crate::settings::Settings;
+use crate::settings::{DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::widgets;
@@ -784,30 +784,51 @@ impl eframe::App for App {
 
         if self.view == View::History && self.selected.is_some() {
             let mut close = false;
-            egui::Panel::bottom("detail")
-                .resizable(true)
-                .default_size(280.0)
-                .frame(gutter(&p))
-                .show(ui, |ui| {
-                    widgets::panel(
-                        ui,
-                        &p,
-                        "Commit",
-                        |ui| {
-                            // The design system's close on the detail panel:
-                            // the pane is one of two on the screen, and being
-                            // able to put it away is what makes the other one
-                            // worth having full width.
-                            if widgets::icon_button(ui, &p, Icon::X, false)
-                                .on_hover_text("Close the commit detail")
-                                .clicked()
-                            {
-                                close = true;
-                            }
-                        },
-                        |ui| self.detail_pane(ui),
-                    );
-                });
+            // The same panel either way — only which edge it is docked to
+            // changes, so there is one detail pane and not two that have to be
+            // kept agreeing with each other.
+            let mut detail = |app: &mut Self, ui: &mut egui::Ui| {
+                widgets::panel(
+                    ui,
+                    &p,
+                    "Commit",
+                    |ui| {
+                        // The design system's close on the detail panel: the
+                        // pane is one of two on the screen, and being able to
+                        // put it away is what makes the other one worth having
+                        // full width.
+                        if widgets::icon_button(ui, &p, Icon::X, false)
+                            .on_hover_text("Close the commit detail")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    },
+                    |ui| app.detail_pane(ui),
+                );
+            };
+
+            match self.settings.detail_side {
+                // The design system's own placement, at the width it gives it.
+                DetailSide::Right => {
+                    // Each side keeps its own id. egui stores a panel's size
+                    // against its id, and a width restored as a height makes
+                    // the pane swallow the screen the first time the setting is
+                    // changed.
+                    egui::Panel::right("detail-right")
+                        .resizable(true)
+                        .default_size(DETAIL_W)
+                        .frame(gutter(&p))
+                        .show(ui, |ui| detail(self, ui));
+                }
+                DetailSide::Bottom => {
+                    egui::Panel::bottom("detail-bottom")
+                        .resizable(true)
+                        .default_size(280.0)
+                        .frame(gutter(&p))
+                        .show(ui, |ui| detail(self, ui));
+                }
+            }
             if close {
                 self.selected = None;
             }
@@ -1416,7 +1437,10 @@ impl App {
         let mut write = None;
         let mut copied = false;
 
-        ui.horizontal(|ui| {
+        // Wrapped, not a single row: the design's version of this has four
+        // buttons and a 380px pane to put them in, and this port has six. At
+        // that width the last two drew on top of each other.
+        ui.horizontal_wrapped(|ui| {
             if widgets::button(
                 ui,
                 &p,
@@ -1496,25 +1520,23 @@ impl App {
                 self.resetting = Some(id);
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button(
-                    ui,
-                    &p,
-                    widgets::Variant::Ghost,
-                    widgets::Size::Small,
-                    None,
-                    "Copy hash",
-                    true,
-                )
-                .on_hover_text(id.to_string())
-                .clicked()
-                {
-                    // The whole id, not the seven characters on screen: a hash
-                    // is copied to paste somewhere that wants all of it.
-                    ui.ctx().copy_text(id.to_string());
-                    copied = true;
-                }
-            });
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Ghost,
+                widgets::Size::Small,
+                None,
+                "Copy hash",
+                true,
+            )
+            .on_hover_text(id.to_string())
+            .clicked()
+            {
+                // The whole id, not the seven characters on screen: a hash is
+                // copied to paste somewhere that wants all of it.
+                ui.ctx().copy_text(id.to_string());
+                copied = true;
+            }
         });
 
         if copied {
@@ -2555,6 +2577,9 @@ impl App {
 const HASH_W: f32 = 62.0;
 const AUTHOR_W: f32 = 150.0;
 const AGE_W: f32 = 44.0;
+
+/// The commit detail, at the width `HistoryScreen.jsx` gives it.
+const DETAIL_W: f32 = 380.0;
 
 /// The avatar in front of an author's name, at the design system's size.
 const AVATAR: f32 = 16.0;

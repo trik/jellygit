@@ -35,6 +35,14 @@ The format follows [Keep a Changelog], and the project adheres to
     anything being stored.
   - The sidebar's screens carry their glyphs and a count in a `Badge`, as
     `AppShell.jsx` draws them.
+- **The commit detail opens at the right**, where the design system puts it and
+  at the width it gives it — with **Below** kept as a setting rather than
+  dropped. The bottom placement was never a decision, only what the port grew;
+  which reads better depends on the window, so it is offered rather than
+  imposed. Right is the default.
+
+### Added
+
   - **`Panel`**, the piece the port was missing more than any single control:
     a bordered, rounded surface with an uppercase title bar and its actions at
     the right, with the 8px gutter the design leaves around one. Drawing these

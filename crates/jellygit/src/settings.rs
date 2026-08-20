@@ -44,6 +44,28 @@ impl Density {
     }
 }
 
+/// Where the commit detail sits beside the history.
+///
+/// The design system puts it at the **right**, 380px wide; this port grew it as
+/// a bottom panel and never wrote down why, so right is the default and the
+/// other is offered rather than imposed. Which one reads better depends on the
+/// window: a wide screen has room beside the graph, a tall one does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailSide {
+    #[default]
+    Right,
+    Bottom,
+}
+
+impl DetailSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailSide::Right => "Right",
+            DetailSide::Bottom => "Below",
+        }
+    }
+}
+
 /// Everything the Settings screen can change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -58,6 +80,8 @@ pub struct Settings {
     pub conflict_context: usize,
     /// Which of the two conflict views opens first.
     pub conflict_view: FileView,
+    /// Which side of the history the commit detail opens on.
+    pub detail_side: DetailSide,
     /// Whether `pull` asks how to reconcile a divergence, or always rebases.
     /// Asking is the default — which history to write is the user's to choose,
     /// not something a client should decide on their behalf.
@@ -74,6 +98,7 @@ impl Default for Settings {
             history_limit: 100_000,
             conflict_context: 3,
             conflict_view: FileView::default(),
+            detail_side: DetailSide::default(),
             pull_asks: true,
             options: Options::default(),
         }
@@ -140,6 +165,13 @@ impl Settings {
                         FileView::SideBySide
                     }
                 }
+                "detail-side" => {
+                    out.detail_side = if value == "bottom" {
+                        DetailSide::Bottom
+                    } else {
+                        DetailSide::Right
+                    }
+                }
                 "pull-asks" => set(&mut out.pull_asks, value),
                 "fetch-prunes" => set(&mut out.options.fetch_prunes, value),
                 "untracked-files-all" => set(&mut out.options.untracked_all, value),
@@ -165,6 +197,10 @@ impl Settings {
             FileView::SideBySide => "side-by-side",
             FileView::Inline => "inline",
         };
+        let side = match self.detail_side {
+            DetailSide::Right => "right",
+            DetailSide::Bottom => "bottom",
+        };
         let o = &self.options;
 
         format!(
@@ -175,6 +211,7 @@ impl Settings {
              diff-context = {}\n\
              conflict-context = {}\n\
              conflict-view = {view}\n\
+             detail-side = {side}\n\
              pull-asks = {}\n\
              fetch-prunes = {}\n\
              untracked-files-all = {}\n\
@@ -217,6 +254,7 @@ mod tests {
             history_limit: 250_000,
             conflict_context: 8,
             conflict_view: FileView::Inline,
+            detail_side: DetailSide::Bottom,
             pull_asks: false,
             options: Options {
                 diff_context: 6,
@@ -228,6 +266,19 @@ mod tests {
         };
 
         assert_eq!(Settings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn the_detail_opens_on_the_right_until_it_is_told_otherwise() {
+        // The design system's placement, and the one the port has to be asked
+        // to leave.
+        assert_eq!(Settings::default().detail_side, DetailSide::Right);
+    }
+
+    #[test]
+    fn an_unreadable_side_falls_back_to_the_design_rather_than_to_nothing() {
+        let settings = Settings::parse("detail-side = sideways\n");
+        assert_eq!(settings.detail_side, DetailSide::Right);
     }
 
     #[test]

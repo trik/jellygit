@@ -11,7 +11,7 @@
 use egui::{Align, Layout, RichText};
 
 use crate::conflicts::FileView;
-use crate::settings::{Density, Settings};
+use crate::settings::{Density, DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, radius, space, text};
 
@@ -240,6 +240,25 @@ impl Prefs {
                     &[
                         (Density::Compact, Density::Compact.label()),
                         (Density::Comfortable, Density::Comfortable.label()),
+                    ],
+                )
+            },
+        );
+
+        changed |= row(
+            ui,
+            p,
+            "Commit detail",
+            "Where the selected commit opens beside the history. Right is what \
+             the design asks for and suits a wide window; below suits a tall one.",
+            |ui| {
+                segmented(
+                    ui,
+                    p,
+                    &mut s.detail_side,
+                    &[
+                        (DetailSide::Right, DetailSide::Right.label()),
+                        (DetailSide::Bottom, DetailSide::Bottom.label()),
                     ],
                 )
             },
