@@ -50,6 +50,15 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# What the release workflow builds. Its own profile rather than `strip = true`
+# on `release`, because `release` is also what the walk benchmark in the README
+# is run under, and a stripped binary is one a profiler cannot name anything in.
+# Worth 4 MB of 23 to somebody downloading an archive; worth nothing to them to
+# keep it.
+[profile.dist]
+inherits = "release"
+strip = true
+
 # A debug build that is still usable on a 100k-commit repo. Without this the
 # gix object-decode path is unbearably slow under -O0.
 [profile.dev.package."*"]

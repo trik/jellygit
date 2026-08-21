@@ -1,0 +1,142 @@
+# Builds the binaries for a tag and publishes them as a GitHub Release.
+#
+# Each platform builds and uploads its own archive as a workflow artefact; one
+# final job collects them and makes the release. Creating the release from
+# inside the matrix would mean three jobs racing to create the same thing.
+#
+# The toolchain is not chosen here either — `rust-toolchain.toml` pins it, so a
+# release is built with the version CI tested with.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # So the build can be exercised without cutting a tag first. A manual run
+  # produces the artefacts and stops short of publishing anything.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Intel Macs are still in use and the arm64 runner cross-compiles to
+          # them without a second machine.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+
+      - name: Add target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --profile dist --locked --target ${{ matrix.target }} --bin jellygit
+
+      # Named for the tag where there is one, so an archive downloaded months
+      # apart is identifiable from its filename alone.
+      - name: Name the archive
+        id: name
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME}"
+          case "$version" in v*) ;; *) version="dev-${GITHUB_SHA::7}" ;; esac
+          echo "stem=jellygit-${version}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+
+      - name: Archive (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          staging="${{ steps.name.outputs.stem }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/dist/jellygit" "$staging/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$staging/" 2>/dev/null || true
+          tar czf "$staging.tar.gz" "$staging"
+
+      - name: Archive (windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          staging="${{ steps.name.outputs.stem }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/dist/jellygit.exe" "$staging/"
+          cp README.md CHANGELOG.md "$staging/" 2>/dev/null || true
+          7z a "$staging.zip" "$staging"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.stem }}
+          path: |
+            ${{ steps.name.outputs.stem }}.tar.gz
+            ${{ steps.name.outputs.stem }}.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish the release
+    needs: build
+    # Only a tag publishes. A manual run stops with the artefacts built, which
+    # is the point of being able to trigger it by hand.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # The release notes are the changelog's own section for this version, so
+      # there is one description of a release and not two to keep agreeing.
+      - name: Take the notes out of the changelog
+        run: |
+          # Stops at the next release heading, or at the link definitions at
+          # the foot of the file — which is what the newest section runs into,
+          # there being no heading after it.
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            $0 ~ "^## \\[" version "\\]" { found = 1; next }
+            found && /^## / { exit }
+            found && /^\[[^]]+\]: / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no changelog section for ${GITHUB_REF_NAME}"; exit 1; }
+          cat >> notes.md <<'EOF'
+
+          ---
+
+          **These binaries are not signed.** macOS will refuse to open the
+          download until it is allowed through explicitly, and Windows
+          SmartScreen will warn about it. Building from source avoids both.
+          EOF
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            artifacts/*

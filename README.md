@@ -31,8 +31,8 @@ built.
 - **Commits** — check out, revert, cherry-pick, reset and tag.
 - **Clone** — with live progress and cancel — and **Settings**.
 
-Not yet: an `All / Local / Remote` filter over the history, and a command
-palette.
+Not yet: an `All / Local / Remote` filter over the history, a command palette,
+and a self-updater — a build has to be replaced by hand.
 
 ### Performance
 
@@ -59,6 +59,15 @@ window is tall, not what the repository is big.
 | `jg-graph` | Assigns commits to lanes and emits the segments to paint. Pure; knows nothing about git. |
 | `jg-git`   | Repository access. Reads go through gitoxide; writes shell out to the `git` binary so credential helpers, hooks and config all behave exactly as they do on the command line. |
 | `jellygit` | The [egui] application: repository browsing, the graph canvas, diffs. |
+
+## Installing
+
+Built binaries for Linux, macOS (Apple silicon and Intel) and Windows are
+attached to each [release]. Unpack the archive and run `jellygit`.
+
+**They are not signed.** macOS will refuse to open the download until it is
+allowed through explicitly, and Windows SmartScreen will warn about it.
+Building from source avoids both, and takes one command:
 
 ## Building
 
@@ -94,3 +103,4 @@ MIT OR Apache-2.0, at your option.
 
 [gitoxide]: https://github.com/GitoxideLabs/gitoxide
 [egui]: https://github.com/emilk/egui
+[release]: https://github.com/trik/jellygit/releases
