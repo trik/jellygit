@@ -207,10 +207,13 @@ impl Conflicts {
                 }
             });
 
-            ui.separator();
-            if let Some(a) = self.hunks(ui, p, busy) {
-                action = Some(a);
-            }
+            ui.add_space(space::SP_4);
+            let rest = vec2(ui.available_width(), height);
+            ui.allocate_ui(rest, |ui| {
+                if let Some(a) = self.hunks(ui, p, busy) {
+                    action = Some(a);
+                }
+            });
         });
 
         action
@@ -325,101 +328,108 @@ impl Conflicts {
         conflicted: &[String],
     ) -> Option<Action> {
         let mut action = None;
+        let mut from_header = None;
 
-        ui.horizontal(|ui| {
-            ui.add_space(space::SP_3);
-            ui.label(
-                RichText::new(format!("CONFLICTED · {}", conflicted.len()))
-                    .font(style::semibold(text::FS_11))
-                    .color(p.fg_muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(space::SP_3);
-                if widgets::button(
-                    ui,
-                    p,
-                    widgets::Variant::Ghost,
-                    widgets::Size::Small,
-                    Some(Icon::Refresh),
-                    "Refresh",
-                    true,
-                )
-                .clicked()
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Label(&format!("Conflicted files · {}", conflicted.len())),
+            |ui| {
+                if widgets::icon_button(ui, p, Icon::Refresh, false)
+                    .on_hover_text("Read the working tree again")
+                    .clicked()
                 {
-                    action = Some(Action::Refresh);
+                    from_header = Some(Action::Refresh);
                 }
-            });
-        });
+            },
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("conflicted-files")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for path in conflicted {
+                            let width = ui.available_width();
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+                            let painter = ui.painter_at(rect);
 
-        egui::ScrollArea::vertical()
-            .id_salt("conflicted-files")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for path in conflicted {
-                    let width = ui.available_width();
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
-                    let painter = ui.painter_at(rect);
+                            let selected = self.selected.as_deref() == Some(path.as_str());
+                            if selected {
+                                painter.rect_filled(rect, radius::XS, p.bg_selected);
+                            } else if response.hovered() {
+                                painter.rect_filled(rect, radius::XS, p.bg_hover);
+                            }
 
-                    let selected = self.selected.as_deref() == Some(path.as_str());
-                    if selected {
-                        painter.rect_filled(rect, radius::XS, p.bg_selected);
-                    } else if response.hovered() {
-                        painter.rect_filled(rect, radius::XS, p.bg_hover);
-                    }
+                            let mut x = rect.min.x + space::SP_4;
+                            painter.text(
+                                egui::pos2(x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                'U',
+                                style::mono_bold(text::FS_12),
+                                p.danger,
+                            );
+                            x += 12.0 + space::SP_3;
 
-                    let mut x = rect.min.x + space::SP_4;
-                    painter.text(
-                        egui::pos2(x, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        'U',
-                        style::mono_bold(text::FS_12),
-                        p.danger,
-                    );
-                    x += 12.0 + space::SP_3;
+                            let (dir, name) = split_path(path);
+                            let font = style::mono(text::FS_12);
+                            let dir_galley =
+                                painter.layout_no_wrap(dir.to_owned(), font.clone(), p.fg_muted);
+                            let clip = painter.with_clip_rect(egui::Rect::from_min_max(
+                                egui::pos2(x, rect.min.y),
+                                egui::pos2(rect.max.x - space::SP_3, rect.max.y),
+                            ));
+                            let y = rect.center().y - dir_galley.size().y / 2.0;
+                            let width = dir_galley.size().x;
+                            clip.galley(egui::pos2(x, y), dir_galley, p.fg_muted);
+                            clip.text(
+                                egui::pos2(x + width, y),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                font,
+                                p.fg_primary,
+                            );
 
-                    let (dir, name) = split_path(path);
-                    let font = style::mono(text::FS_12);
-                    let dir_galley =
-                        painter.layout_no_wrap(dir.to_owned(), font.clone(), p.fg_muted);
-                    let clip = painter.with_clip_rect(egui::Rect::from_min_max(
-                        egui::pos2(x, rect.min.y),
-                        egui::pos2(rect.max.x - space::SP_3, rect.max.y),
-                    ));
-                    let y = rect.center().y - dir_galley.size().y / 2.0;
-                    let width = dir_galley.size().x;
-                    clip.galley(egui::pos2(x, y), dir_galley, p.fg_muted);
-                    clip.text(
-                        egui::pos2(x + width, y),
-                        egui::Align2::LEFT_TOP,
-                        name,
-                        font,
-                        p.fg_primary,
-                    );
+                            if response.on_hover_text(path).clicked() && !selected {
+                                self.selected = Some(path.clone());
+                                self.file = None;
+                                self.takes.clear();
+                                // Each file starts in the view the settings name.
+                                // Switching is per file, not a mode to be left in.
+                                self.layout = self.opens;
+                                action = Some(Action::Select(path.clone()));
+                            }
+                        }
+                    });
+            },
+        );
 
-                    if response.on_hover_text(path).clicked() && !selected {
-                        self.selected = Some(path.clone());
-                        self.file = None;
-                        self.takes.clear();
-                        // Each file starts in the view the settings name.
-                        // Switching is per file, not a mode to be left in.
-                        self.layout = self.opens;
-                        action = Some(Action::Select(path.clone()));
-                    }
-                }
-            });
-
-        action
+        from_header.or(action)
     }
 
     fn hunks(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool) -> Option<Action> {
         let Some(path) = self.selected.clone() else {
-            diff::note(ui, p, "Pick a file to resolve it.");
-            return None;
+            return widgets::panel(
+                ui,
+                p,
+                widgets::Title::Label("Conflict"),
+                |_| {},
+                |ui| {
+                    diff::note(ui, p, "Pick a file to resolve it.");
+                    None
+                },
+            );
         };
         let Some(loaded) = &self.file else {
-            diff::spinner(ui, p, "reading the conflict…");
-            return None;
+            return widgets::panel(
+                ui,
+                p,
+                widgets::Title::Path(&path),
+                |_| {},
+                |ui| {
+                    diff::spinner(ui, p, "reading the conflict…");
+                    None
+                },
+            );
         };
         let Some(file) = loaded else {
             return self.whole_file(ui, p, &path, busy);
@@ -430,13 +440,54 @@ impl Conflicts {
         let total = hunks.len();
         let answered = self.answered();
 
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&path)
-                        .font(style::mono(text::FS_12))
-                        .color(p.fg_primary),
-                );
+        // Chosen in the header and acted on after it: the header closure and
+        // the body closure are held at the same time, so only one of them may
+        // reach for `self`.
+        let mut take_all = None;
+        let mut switch_to = None;
+        let showing = self.layout;
+
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Path(&path),
+            |ui| {
+                for (label, take) in [
+                    ("Take all theirs", Take::Theirs),
+                    ("Take all ours", Take::Ours),
+                ] {
+                    if widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Small,
+                        None,
+                        label,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        take_all = Some(take);
+                    }
+                }
+
+                ui.add_space(space::SP_4);
+                for (label, layout) in [
+                    ("Inline", FileView::Inline),
+                    ("Side by side", FileView::SideBySide),
+                ] {
+                    if ui
+                        .selectable_label(
+                            showing == layout,
+                            RichText::new(label).font(style::ui(text::FS_11)),
+                        )
+                        .clicked()
+                    {
+                        switch_to = Some(layout);
+                    }
+                }
+
+                ui.add_space(space::SP_4);
                 ui.label(
                     RichText::new(format!("{answered} / {total} hunks"))
                         .font(style::mono(text::FS_11))
@@ -446,70 +497,42 @@ impl Conflicts {
                             p.fg_muted
                         }),
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (label, take) in [
-                        ("Take all theirs", Take::Theirs),
-                        ("Take all ours", Take::Ours),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(
-                                    RichText::new(label).font(style::ui(text::FS_11)),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.takes = vec![Some(take); total];
-                            self.rebuild();
-                            action = Some(Action::Resolve {
-                                path: path.clone(),
-                                takes: self.takes.clone(),
-                            });
-                        }
-                    }
-
-                    ui.add_space(space::SP_4);
-                    for (label, layout) in [
-                        ("Inline", FileView::Inline),
-                        ("Side by side", FileView::SideBySide),
-                    ] {
-                        if ui
-                            .selectable_label(
-                                self.layout == layout,
-                                RichText::new(label).font(style::ui(text::FS_11)),
-                            )
-                            .clicked()
-                        {
-                            self.layout = layout;
-                            // Arriving in the inline view should land on a
-                            // conflict, not at the top of a file that may have
-                            // hundreds of lines before the first one.
-                            if layout == FileView::Inline {
-                                self.scroll_to = self.rendered.starts.get(self.current).copied();
-                            }
-                        }
-                    }
-                });
-            });
-
-            if self.layout == FileView::Inline
-                && let Some(a) = self.navigator(ui, p, &path, busy)
-            {
-                action = Some(a);
-            }
-            ui.separator();
-
-            match self.layout {
-                FileView::SideBySide => {
-                    if let Some(a) = self.side_by_side(ui, p, &path, &hunks, busy) {
-                        action = Some(a);
-                    }
+            },
+            |ui| {
+                if self.layout == FileView::Inline
+                    && let Some(a) = self.navigator(ui, p, &path, busy)
+                {
+                    action = Some(a);
                 }
-                FileView::Inline => self.inline(ui, p),
+
+                match self.layout {
+                    FileView::SideBySide => {
+                        if let Some(a) = self.side_by_side(ui, p, &path, &hunks, busy) {
+                            action = Some(a);
+                        }
+                    }
+                    FileView::Inline => self.inline(ui, p),
+                }
+            },
+        );
+
+        if let Some(layout) = switch_to {
+            self.layout = layout;
+            // Arriving in the inline view should land on a conflict, not at
+            // the top of a file that may have hundreds of lines before the
+            // first one.
+            if layout == FileView::Inline {
+                self.scroll_to = self.rendered.starts.get(self.current).copied();
             }
-        });
+        }
+        if let Some(take) = take_all {
+            self.takes = vec![Some(take); total];
+            self.rebuild();
+            action = Some(Action::Resolve {
+                path: path.clone(),
+                takes: self.takes.clone(),
+            });
+        }
 
         action
     }
@@ -908,43 +931,47 @@ impl Conflicts {
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.label(
-                RichText::new(path)
-                    .font(style::mono(text::FS_12))
-                    .color(p.fg_primary),
-            );
-            ui.add_space(space::SP_3);
-            ui.label(
-                RichText::new(
-                    "No conflict markers to choose between — this is a binary file, or one \
-                     side removed it. Take a whole side.",
-                )
-                .font(style::ui(text::FS_12))
-                .color(p.fg_muted),
-            );
-            ui.add_space(space::SP_4);
-            ui.horizontal(|ui| {
-                for (label, take) in [("Take ours", Take::Ours), ("Take theirs", Take::Theirs)] {
-                    if widgets::button(
-                        ui,
-                        p,
-                        widgets::Variant::Secondary,
-                        widgets::Size::Small,
-                        None,
-                        label,
-                        !busy,
-                    )
-                    .clicked()
-                    {
-                        action = Some(Action::TakeFile {
-                            path: path.to_owned(),
-                            take,
-                        });
-                    }
-                }
-            });
-        });
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Path(path),
+            |_| {},
+            |ui| {
+                widgets::padded(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "No conflict markers to choose between — this is a binary file, or \
+                             one side removed it. Take a whole side.",
+                        )
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                    );
+                    ui.add_space(space::SP_4);
+                    ui.horizontal(|ui| {
+                        for (label, take) in
+                            [("Take ours", Take::Ours), ("Take theirs", Take::Theirs)]
+                        {
+                            if widgets::button(
+                                ui,
+                                p,
+                                widgets::Variant::Secondary,
+                                widgets::Size::Small,
+                                None,
+                                label,
+                                !busy,
+                            )
+                            .clicked()
+                            {
+                                action = Some(Action::TakeFile {
+                                    path: path.to_owned(),
+                                    take,
+                                });
+                            }
+                        }
+                    });
+                });
+            },
+        );
         action
     }
 }

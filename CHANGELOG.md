@@ -48,9 +48,31 @@ The format follows [Keep a Changelog], and the project adheres to
     the right, with the 8px gutter the design leaves around one. Drawing these
     regions flat — separated by rules and whitespace alone — was most of why
     the interface read as bare beside its own mockups. A panel says *this
-    content is one thing*, which a separator only implies. The History screen
-    and the commit detail are wrapped in one each, and the detail's has the
-    close the design gives it.
+    content is one thing*, which a separator only implies. **Every screen the
+    design system frames is framed** — History, the commit detail, the Changes
+    screen's three, the Conflicts screen's two and the Settings screen's two —
+    and the detail's has the close the design gives it.
+  - **Clone stays unframed, because the design system draws it that way**: a
+    centred 520px form on the bare background, with no panel anywhere on the
+    screen. Its recent rows did lack the folder and chevron glyphs the design
+    gives them, and now carry both.
+  - **A panel's title says whether it is a name or a path.** The design system
+    capitalises its title unconditionally and then hands a file path to it on
+    three of its own screens — fine in a mockup of short names, wrong the
+    moment a real one arrives, because `SRC/RENDER/LANE.RS` names no file and a
+    path is the one label here a reader may need to retype. Paths keep their
+    case and are set in the mono face; everything else takes the caps.
+  - **The header lays its actions out first and gives the title what is left.**
+    The other way round is what it did while every title was short, and it lets
+    a long path push the actions past the right edge — where they do not
+    disappear, they draw over one another.
+  - **A panel is a column whatever the caller's layout was.** Placed in a
+    horizontal row it inherited that direction and laid its body out *beside*
+    its header rather than under it — off the panel, off the screen, with the
+    frame and the title still drawing normally. It is now explicit.
+  - **A panel takes the room it was given, not the room its content wanted**,
+    which is `flex:1, minHeight:0` on every one of the design's own screens. An
+    empty one was a stub of a box adrift in the middle of the pane.
   - **Every screen swept.** Commit, Discard, Stash, Abort, Continue, Clone,
     Browse, and every dialog's confirm-and-cancel pair are the design system's
     buttons now rather than egui's default — so the destructive ones are red,

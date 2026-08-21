@@ -201,10 +201,15 @@ pub fn avatar(painter: &egui::Painter, center: egui::Pos2, size: f32, name: &str
 
 /// A row in one of the sidebar's lists: 26px tall, an icon, a label, and a rule
 /// inside the left edge when it is the one selected.
+///
+/// The icon is optional because the design system's settings tabs are this row
+/// without one — same height, same selected treatment, same accent rule — and
+/// writing that out a second time would be two copies of the thing to keep
+/// agreeing.
 pub fn sidebar_row(
     ui: &mut Ui,
     p: &Palette,
-    icon: Icon,
+    icon: Option<Icon>,
     label: &str,
     badge: Option<(String, Color32, Color32)>,
     active: bool,
@@ -225,14 +230,18 @@ pub fn sidebar_row(
 
     let fg = if active { p.fg_primary } else { p.fg_secondary };
     let x = rect.min.x + space::SP_3;
-    let at = egui::Rect::from_center_size(
-        pos2(x + icons::size::SCREEN / 2.0, rect.center().y),
-        Vec2::splat(icons::size::SCREEN),
-    );
-    icons::image(icon, icons::size::SCREEN, fg).paint_at(ui, at);
+    let mut text_x = x + space::SP_3;
+    if let Some(icon) = icon {
+        let at = egui::Rect::from_center_size(
+            pos2(x + icons::size::SCREEN / 2.0, rect.center().y),
+            Vec2::splat(icons::size::SCREEN),
+        );
+        icons::image(icon, icons::size::SCREEN, fg).paint_at(ui, at);
+        text_x = x + icons::size::SCREEN + 7.0;
+    }
 
     ui.painter().text(
-        pos2(x + icons::size::SCREEN + 7.0, rect.center().y),
+        pos2(text_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         if active {
@@ -265,8 +274,55 @@ pub fn sidebar_row(
     response
 }
 
-/// The design system's `Panel`: a bordered, rounded surface with an uppercase
-/// title bar and its actions at the right.
+/// The design system's `padded` panel body, for content that is a form rather
+/// than a list. A list runs to the panel's edges; anything else is inset.
+pub fn padded<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(space::SP_5 as i8))
+        .show(ui, body)
+        .inner
+}
+
+/// What a panel calls itself.
+///
+/// The design system's `Panel` sets `text-transform: uppercase` on its title
+/// and then passes a file path to it on three of its own screens. That is fine
+/// in a mockup full of short names and wrong the moment a real path arrives:
+/// `SRC/RENDER/LANE.RS` names no file on a case-sensitive filesystem, and a
+/// path is the one label here the reader may need to retype. So a title says
+/// which kind it is, and paths are left as they were written — and set in the
+/// mono face, as every other path in this app is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Title<'a> {
+    /// A name for a region: capsed, as the design system draws it.
+    Label(&'a str),
+    /// A file path, shown as it is.
+    Path(&'a str),
+}
+
+impl Title<'_> {
+    /// The text as it appears.
+    fn shown(&self) -> String {
+        match self {
+            Title::Label(text) => text.to_uppercase(),
+            Title::Path(path) => (*path).to_owned(),
+        }
+    }
+
+    fn font(&self) -> egui::FontId {
+        match self {
+            Title::Label(_) => style::semibold(text::FS_12),
+            Title::Path(_) => style::mono(text::FS_12),
+        }
+    }
+}
+
+/// The height of a panel's header band. Public because a screen that stacks two
+/// panels has to budget for their chrome before it can divide the room.
+pub const HEADER_H: f32 = 34.0;
+
+/// The design system's `Panel`: a bordered, rounded surface with a title bar
+/// and its actions at the right.
 ///
 /// This is what the port has been missing more than any single control. The
 /// design frames every region of every screen in one of these, and drawing them
@@ -276,49 +332,82 @@ pub fn sidebar_row(
 pub fn panel<R>(
     ui: &mut Ui,
     p: &Palette,
-    title: &str,
+    title: Title<'_>,
     actions: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    const HEADER_H: f32 = 34.0;
-
     egui::Frame::new()
         .fill(p.bg_surface)
         .stroke(egui::Stroke::new(1.0, p.border_subtle))
         .corner_radius(radius::LG)
         .show(ui, |ui| {
-            // The header is a fixed band, so a long title or a tall action
-            // cannot push the content down and leave the panels beside each
-            // other misaligned.
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let width = ui.available_width();
-            ui.allocate_ui(vec2(width, HEADER_H), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(space::SP_4);
-                    ui.label(
-                        RichText::new(title.to_uppercase())
-                            .font(style::semibold(text::FS_12))
-                            .color(p.fg_muted),
-                    );
+            // A panel is a column — header, rule, body — whatever the caller's
+            // layout was. Without saying so it inherits it, and a panel placed
+            // in a horizontal row lays its body out *beside* its header rather
+            // than under it: off the panel, off the screen, and silent. The
+            // frame still draws, the title still draws, and the content is
+            // simply not where anybody is looking.
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                // The header is a fixed band, so a long title or a tall action
+                // cannot push the content down and leave the panels beside each
+                // other misaligned.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let width = ui.available_width();
+                ui.allocate_ui(vec2(width, HEADER_H), |ui| {
+                    // The actions are laid out first, from the right, and the title
+                    // takes what they leave. The other way round — which is how
+                    // this read while every title was a short label — lets a long
+                    // one push the actions past the right edge, where they do not
+                    // disappear but draw over each other.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(space::SP_2);
+                        ui.add_space(space::SP_4);
                         actions(ui);
+                        ui.add_space(space::SP_4);
+
+                        let rest = ui.available_width().max(0.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(rest, HEADER_H),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(space::SP_5);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title.shown())
+                                            .font(title.font())
+                                            .color(p.fg_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
                     });
                 });
-            });
 
-            // The rule under it, drawn edge to edge rather than inset, so the
-            // header reads as a band across the panel and not as a box inside
-            // one.
-            let y = ui.cursor().min.y;
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                y,
-                egui::Stroke::new(1.0, p.border_subtle),
-            );
-            ui.add_space(1.0);
+                // The rule under it, drawn edge to edge rather than inset, so the
+                // header reads as a band across the panel and not as a box inside
+                // one.
+                let y = ui.cursor().min.y;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    y,
+                    egui::Stroke::new(1.0, p.border_subtle),
+                );
+                ui.add_space(1.0);
 
-            body(ui)
+                let out = body(ui);
+
+                // A panel frames the region it was given, not the content that
+                // happens to be in it — `flex:1, minHeight:0` in every one of the
+                // design system's own screens. Without this an empty or short body
+                // leaves a stub of a box adrift in the middle of the pane.
+                let left = ui.available_height();
+                if left > 0.0 {
+                    ui.allocate_space(vec2(ui.available_width(), left));
+                }
+
+                out
+            })
+            .inner
         })
         .inner
 }
@@ -352,6 +441,22 @@ mod tests {
     #[test]
     fn a_name_that_is_not_ascii_still_gives_an_initial() {
         assert_eq!(initials("Ólafur Þórðarson"), "ÓÞ");
+    }
+
+    #[test]
+    fn a_label_takes_the_design_systems_caps_treatment() {
+        assert_eq!(Title::Label("Working tree").shown(), "WORKING TREE");
+    }
+
+    #[test]
+    fn a_path_keeps_its_case_because_a_path_is_case_sensitive() {
+        // The design system's `Panel` capitalises its title unconditionally,
+        // and three of its own screens pass a file path to it. `SRC/LANE.RS`
+        // names nothing: this is where a style stops being a style.
+        assert_eq!(
+            Title::Path("src/render/Lane.rs").shown(),
+            "src/render/Lane.rs"
+        );
     }
 
     #[test]

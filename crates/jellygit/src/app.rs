@@ -791,7 +791,7 @@ impl eframe::App for App {
                 widgets::panel(
                     ui,
                     &p,
-                    "Commit",
+                    widgets::Title::Label("Commit"),
                     |ui| {
                         // The design system's close on the detail panel: the
                         // pane is one of two on the screen, and being able to
@@ -846,7 +846,10 @@ impl eframe::App for App {
                     widgets::panel(
                         ui,
                         &p,
-                        &format!("History · {}", clone::thousands(count as u64)),
+                        widgets::Title::Label(&format!(
+                            "History · {}",
+                            clone::thousands(count as u64)
+                        )),
                         |_| {},
                         |ui| self.graph_view(ui),
                     );
@@ -946,7 +949,7 @@ impl App {
                 (View::Conflicts, _, n) if n > 0 => Some((n.to_string(), p.danger, p.danger_bg)),
                 _ => None,
             };
-            if widgets::sidebar_row(ui, &p, icon, label, badge, self.view == view).clicked() {
+            if widgets::sidebar_row(ui, &p, Some(icon), label, badge, self.view == view).clicked() {
                 self.view = view;
                 // The working tree moves under the app while it is not looking,
                 // so refresh on the way in rather than trusting what is held.

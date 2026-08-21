@@ -174,6 +174,25 @@ const STATUS_W: f32 = 12.0;
 const PANEL_W: f32 = 340.0;
 /// Room for the message box below the file lists.
 const COMMIT_H: f32 = 196.0;
+/// What a panel costs before any content: its header band, the rule under it,
+/// and the border top and bottom.
+const PANEL_CHROME: f32 = widgets::HEADER_H + 3.0;
+/// The gap the design system leaves between two panels.
+const GAP: f32 = space::SP_4;
+
+/// Divide the working-tree column between the file lists and the commit box.
+///
+/// The commit box has a fixed appetite — two text boxes, a counter and a button
+/// row — but on a short window granting it would leave the file lists a strip.
+/// So it takes what it asks for or half the column, whichever is less, and the
+/// lists take what is left. The one thing that must always hold is that the two
+/// of them fit: a panel sized past its room is not clipped, it is drawn over
+/// whatever is beneath it.
+fn column_split(height: f32) -> (f32, f32) {
+    let commit = (COMMIT_H + PANEL_CHROME).min(height / 2.0);
+    let lists = (height - commit - GAP).max(0.0);
+    (lists, commit)
+}
 
 #[derive(Default)]
 pub struct Changes {
@@ -251,75 +270,102 @@ impl Changes {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(PANEL_W, height), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(PANEL_W);
-                let list_h = (height - COMMIT_H).max(120.0);
+                let (list_h, commit_h) = column_split(height);
 
-                // The working tree changes under the app — an editor saves,
-                // a build writes — and nothing tells it so. A way to ask
-                // again is not a convenience here, it is the fallback.
-                ui.horizontal(|ui| {
-                    ui.add_space(space::SP_3);
-                    ui.label(
-                        RichText::new("WORKING TREE")
-                            .font(style::semibold(text::FS_11))
-                            .color(p.fg_muted),
+                ui.allocate_ui(vec2(PANEL_W, list_h), |ui| {
+                    // The header's own actions land here rather than in
+                    // `action`: a panel holds both closures at once, and both
+                    // writing to the same place is two mutable borrows.
+                    let mut from_header = None;
+                    widgets::panel(
+                        ui,
+                        p,
+                        widgets::Title::Label("Working tree"),
+                        |ui| {
+                            // The working tree changes under the app — an
+                            // editor saves, a build writes — and nothing tells
+                            // it so. A way to ask again is not a convenience
+                            // here, it is the fallback.
+                            if widgets::icon_button(ui, p, Icon::Refresh, false)
+                                .on_hover_text("Read the working tree again")
+                                .clicked()
+                            {
+                                from_header = Some(Action::Refresh);
+                            }
+                            // The design system's own header carries only the
+                            // refresh, as an icon. Stash keeps its word:
+                            // refresh is a glyph everybody reads, and "put all
+                            // my work aside" is not something to leave to one.
+                            if widgets::button(
+                                ui,
+                                p,
+                                widgets::Variant::Ghost,
+                                widgets::Size::Small,
+                                Some(Icon::Stash),
+                                "Stash",
+                                !status.is_clean() && !busy,
+                            )
+                            .on_hover_text("Put the working tree aside for now")
+                            .clicked()
+                            {
+                                from_header = Some(Action::Stash);
+                            }
+                        },
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("worktree")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let staged: Vec<&StatusEntry> = status.staged().collect();
+                                    let unstaged: Vec<&StatusEntry> = status.unstaged().collect();
+
+                                    if let Some(a) =
+                                        self.section(ui, p, Side::Staged, &staged, busy)
+                                    {
+                                        action = Some(a);
+                                    }
+                                    if let Some(a) =
+                                        self.section(ui, p, Side::Unstaged, &unstaged, busy)
+                                    {
+                                        action = Some(a);
+                                    }
+                                });
+                        },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(space::SP_3);
-                        if widgets::button(
-                            ui,
-                            p,
-                            widgets::Variant::Ghost,
-                            widgets::Size::Small,
-                            Some(Icon::Refresh),
-                            "Refresh",
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = Some(Action::Refresh);
-                        }
-                        if widgets::button(
-                            ui,
-                            p,
-                            widgets::Variant::Ghost,
-                            widgets::Size::Small,
-                            Some(Icon::Stash),
-                            "Stash",
-                            !status.is_clean() && !busy,
-                        )
-                        .on_hover_text("Put the working tree aside for now")
-                        .clicked()
-                        {
-                            action = Some(Action::Stash);
-                        }
-                    });
+                    // A click in the header beats one in the list below it:
+                    // the list is where the pointer rests, the header is where
+                    // it went on purpose.
+                    action = from_header.or(action.take());
                 });
 
-                egui::ScrollArea::vertical()
-                    .id_salt("worktree")
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let staged: Vec<&StatusEntry> = status.staged().collect();
-                        let unstaged: Vec<&StatusEntry> = status.unstaged().collect();
+                ui.add_space(GAP);
+                ui.allocate_ui(vec2(PANEL_W, commit_h), |ui| {
+                    widgets::panel(
+                        ui,
+                        p,
+                        widgets::Title::Label("Commit"),
+                        |_| {},
+                        |ui| {
+                            widgets::padded(ui, |ui| {
+                                if let Some(a) = self.message_box(ui, p, status, committed, busy) {
+                                    action = Some(a);
+                                }
+                            });
+                        },
+                    );
+                });
+            });
 
-                        if let Some(a) = self.section(ui, p, Side::Staged, &staged, busy) {
-                            action = Some(a);
-                        }
-                        if let Some(a) = self.section(ui, p, Side::Unstaged, &unstaged, busy) {
-                            action = Some(a);
-                        }
-                    });
-
-                if let Some(a) = self.message_box(ui, p, status, committed, busy) {
+            ui.add_space(GAP);
+            // Given the column's full height rather than left to size itself:
+            // a panel is a frame around its content, and an empty one would
+            // otherwise be a short box floating in the middle of the screen.
+            let rest = vec2(ui.available_width(), height);
+            ui.allocate_ui(rest, |ui| {
+                if let Some(a) = self.diff_pane(ui, p, busy) {
                     action = Some(a);
                 }
             });
-
-            ui.separator();
-            if let Some(a) = self.diff_pane(ui, p, busy) {
-                action = Some(a);
-            }
         });
 
         if let Some(a) = self.confirm_discard(ui, p) {
@@ -540,9 +586,6 @@ impl Changes {
     ) -> Option<Action> {
         let mut action = None;
 
-        ui.separator();
-        ui.add_space(space::SP_3);
-
         ui.add(
             egui::TextEdit::singleline(&mut self.summary)
                 .desired_width(f32::INFINITY)
@@ -642,78 +685,95 @@ impl Changes {
 
     fn diff_pane(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool) -> Option<Action> {
         let Some(selection) = self.selection.clone() else {
-            diff::note(ui, p, "Pick a file to see what changed.");
-            return None;
+            // Still a panel, so the screen keeps its shape while nothing is
+            // picked. The design system titles this one `Diff` until a file
+            // gives it a better name.
+            return widgets::panel(
+                ui,
+                p,
+                widgets::Title::Label("Diff"),
+                |_| {},
+                |ui| {
+                    diff::note(ui, p, "Pick a file to see what changed.");
+                    None
+                },
+            );
         };
         let staged = selection.side == Side::Staged;
         let mut action = None;
 
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&selection.path)
-                        .font(style::mono(text::FS_12))
-                        .color(p.fg_primary),
-                );
+        // Read before the panel, not inside its header closure: the body
+        // closure borrows `self` mutably, and the two are held together.
+        let hunks = self
+            .patch
+            .as_ref()
+            .filter(|patch| !patch.hunks.is_empty())
+            .map(|patch| plural(patch.hunks.len(), "hunk", "hunks"));
+
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Path(&selection.path),
+            |ui| {
+                // What the header row used to say, now where the design system
+                // puts a panel's own facts about itself.
+                if let Some(hunks) = hunks {
+                    ui.label(
+                        RichText::new(hunks)
+                            .font(style::mono(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                }
                 ui.label(
                     RichText::new(if staged { "staged" } else { "not staged" })
                         .font(style::ui(text::FS_11))
                         .color(p.fg_muted),
                 );
-                if let Some(patch) = &self.patch
-                    && !patch.hunks.is_empty()
-                {
-                    ui.label(
-                        RichText::new(plural(patch.hunks.len(), "hunk", "hunks"))
-                            .font(style::mono(text::FS_11))
-                            .color(p.fg_muted),
-                    );
-                }
-            });
-            ui.separator();
-
-            match (&self.patch, &self.diff) {
-                (Some(patch), _) if !patch.hunks.is_empty() => {
-                    let verb = if staged { "Unstage" } else { "Stage" };
-                    let hunks = patch.hunks.len();
-                    let chosen = match diff::patch_view(
-                        ui,
-                        p,
-                        "worktree-patch",
-                        patch,
-                        verb,
-                        &self.picked,
-                        busy,
-                    ) {
-                        // Every other hunk left alone: the point of the button
-                        // is that it acts on the one it sits on.
-                        Some(diff::Clicked::Hunk(n)) => {
-                            let mut chosen = vec![Chosen::Nothing; hunks];
-                            chosen[n] = Chosen::Whole;
-                            Some(chosen)
+            },
+            |ui| {
+                match (&self.patch, &self.diff) {
+                    (Some(patch), _) if !patch.hunks.is_empty() => {
+                        let verb = if staged { "Unstage" } else { "Stage" };
+                        let hunks = patch.hunks.len();
+                        let chosen = match diff::patch_view(
+                            ui,
+                            p,
+                            "worktree-patch",
+                            patch,
+                            verb,
+                            &self.picked,
+                            busy,
+                        ) {
+                            // Every other hunk left alone: the point of the button
+                            // is that it acts on the one it sits on.
+                            Some(diff::Clicked::Hunk(n)) => {
+                                let mut chosen = vec![Chosen::Nothing; hunks];
+                                chosen[n] = Chosen::Whole;
+                                Some(chosen)
+                            }
+                            Some(diff::Clicked::Selection) => Some(self.picked.chosen(hunks)),
+                            Some(diff::Clicked::Line { hunk, line }) => {
+                                self.picked.toggle(hunk, line);
+                                None
+                            }
+                            None => None,
+                        };
+                        if let Some(chosen) = chosen {
+                            action = Some(Action::Hunks {
+                                path: selection.path.clone(),
+                                chosen,
+                                staged,
+                            });
                         }
-                        Some(diff::Clicked::Selection) => Some(self.picked.chosen(hunks)),
-                        Some(diff::Clicked::Line { hunk, line }) => {
-                            self.picked.toggle(hunk, line);
-                            None
-                        }
-                        None => None,
-                    };
-                    if let Some(chosen) = chosen {
-                        action = Some(Action::Hunks {
-                            path: selection.path.clone(),
-                            chosen,
-                            staged,
-                        });
                     }
+                    // No hunks to choose between: an untracked file, which is not
+                    // in the index to be patched against, or a binary one.
+                    (_, Some(d)) => diff::view(ui, p, "worktree-diff", d),
+                    (Some(patch), None) if patch.binary => diff::note(ui, p, "Binary file."),
+                    _ => diff::spinner(ui, p, "reading diff…"),
                 }
-                // No hunks to choose between: an untracked file, which is not
-                // in the index to be patched against, or a binary one.
-                (_, Some(d)) => diff::view(ui, p, "worktree-diff", d),
-                (Some(patch), None) if patch.binary => diff::note(ui, p, "Binary file."),
-                _ => diff::spinner(ui, p, "reading diff…"),
-            }
-        });
+            },
+        );
 
         action
     }
@@ -806,6 +866,42 @@ mod tests {
 
     fn status(entries: Vec<StatusEntry>) -> Status {
         Status { entries }
+    }
+
+    /// The bug this guards against is the one that has bitten twice already:
+    /// content sized past the room it was given, drawn on top of its
+    /// neighbour, with nothing failing.
+    #[test]
+    fn the_two_panels_never_ask_for_more_room_than_the_column_has() {
+        for height in [0.0, 40.0, 120.0, 300.0, 700.0, 1600.0] {
+            let (lists, commit) = column_split(height);
+
+            assert!(lists >= 0.0 && commit >= 0.0, "negative at {height}");
+            assert!(
+                lists + commit <= height,
+                "{lists} + {commit} overflows a column of {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tall_column_gives_the_commit_box_all_it_asks_for() {
+        let (_, commit) = column_split(900.0);
+
+        assert_eq!(commit, COMMIT_H + PANEL_CHROME);
+    }
+
+    /// A window short enough that the commit box would fill it is still a
+    /// window someone is staging files in.
+    #[test]
+    fn a_short_column_keeps_showing_files() {
+        let (lists, commit) = column_split(240.0);
+
+        assert!(lists > 0.0, "the file lists were squeezed out");
+        assert!(
+            commit < COMMIT_H + PANEL_CHROME,
+            "the commit box took it all"
+        );
     }
 
     #[test]

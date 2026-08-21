@@ -14,6 +14,7 @@ use crate::conflicts::FileView;
 use crate::settings::{Density, DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, radius, space, text};
+use crate::widgets;
 
 /// The width the design system gives the tab list, and the width it caps the
 /// settings column at so a hint never runs the width of a wide window.
@@ -86,58 +87,65 @@ impl Prefs {
         }
 
         let mut changed = false;
+        let height = ui.available_height();
+
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(egui::vec2(TABS_W, ui.available_height()), |ui| {
+            ui.allocate_ui(egui::vec2(TABS_W, height), |ui| {
                 self.tabs(ui, p);
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(space::SP_6);
-                    ui.allocate_ui(egui::vec2(CONTENT_W, ui.available_height()), |ui| {
-                        ui.vertical(|ui| {
-                            changed = match self.tab {
-                                Tab::General => self.general(ui, p, settings),
-                                Tab::Appearance => self.appearance(ui, p, settings),
-                                Tab::Performance => self.performance(ui, p, settings),
-                            };
+            ui.add_space(space::SP_4);
+
+            // The tab's own name titles the panel, which is where the design
+            // system says which group of settings this is — so the screen has
+            // one heading rather than a tab that is selected and a column that
+            // does not say what it holds.
+            let tab = self.tab;
+            widgets::panel(
+                ui,
+                p,
+                widgets::Title::Label(tab.label()),
+                |_| {},
+                |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(space::SP_6);
+                        ui.allocate_ui(egui::vec2(CONTENT_W, ui.available_height()), |ui| {
+                            ui.vertical(|ui| {
+                                ui.add_space(space::SP_8);
+                                changed = match tab {
+                                    Tab::General => self.general(ui, p, settings),
+                                    Tab::Appearance => self.appearance(ui, p, settings),
+                                    Tab::Performance => self.performance(ui, p, settings),
+                                };
+                            });
                         });
                     });
-                });
-            });
+                },
+            );
         });
 
         changed
     }
 
     fn tabs(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // Stacked, as the design system's tab panel is. The enclosing layout
-        // runs horizontally, and without this the three sit in a row.
-        ui.vertical(|ui| {
-            ui.add_space(space::SP_4);
-            for tab in Tab::ALL {
-                let selected = self.tab == tab;
-                if ui
-                    .selectable_label(
-                        selected,
-                        RichText::new(tab.label())
-                            .font(if selected {
-                                style::semibold(text::FS_13)
-                            } else {
-                                style::ui(text::FS_13)
-                            })
-                            .color(if selected {
-                                p.fg_primary
-                            } else {
-                                p.fg_secondary
-                            }),
-                    )
-                    .clicked()
-                {
-                    self.tab = tab;
+        // The design system's own settings screen frames its tab list as a
+        // panel titled `Settings`, and draws each tab as a sidebar row without
+        // a glyph — same height, same selected treatment, same accent rule.
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Label("Settings"),
+            |_| {},
+            |ui| {
+                ui.add_space(space::SP_2);
+                for tab in Tab::ALL {
+                    if widgets::sidebar_row(ui, p, None, tab.label(), None, self.tab == tab)
+                        .clicked()
+                    {
+                        self.tab = tab;
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     /// How the repository is read and written.

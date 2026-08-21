@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use egui::{Color32, RichText, vec2};
 use jg_git::Progress;
 
-use crate::icons::Icon;
+use crate::icons::{self, Icon};
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
 use crate::widgets;
@@ -152,9 +152,24 @@ impl CloneScreen {
                     .rect_filled(rect, radius::SM as f32, p.bg_hover);
             }
 
-            let painter = ui.painter();
+            // A folder at the head and a chevron at the tail, as the design
+            // system draws this row: the first says what kind of thing it is,
+            // the second that clicking goes somewhere.
             let middle = rect.center().y;
-            let name_at = egui::pos2(rect.left() + space::SP_4, middle);
+            let glyph = icons::size::BUTTON;
+            let folder = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + space::SP_4 + glyph / 2.0, middle),
+                vec2(glyph, glyph),
+            );
+            icons::image(Icon::Folder, glyph, p.fg_muted).paint_at(ui, folder);
+            let chevron = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - space::SP_4 - glyph / 2.0, middle),
+                vec2(glyph, glyph),
+            );
+            icons::image(Icon::Chevron, glyph, p.fg_muted).paint_at(ui, chevron);
+
+            let painter = ui.painter();
+            let name_at = egui::pos2(folder.right() + space::SP_3, middle);
             let name_end = painter
                 .text(
                     name_at,
@@ -164,13 +179,20 @@ impl CloneScreen {
                     p.fg_primary,
                 )
                 .right();
-            painter.text(
-                egui::pos2(name_end + space::SP_5, middle),
-                egui::Align2::LEFT_CENTER,
-                path.display().to_string(),
-                style::mono(text::FS_11),
-                p.fg_muted,
-            );
+            // Clipped short of the chevron rather than laid out freely: a deep
+            // path is long, and the two would otherwise overlap.
+            painter
+                .with_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(name_end, rect.top()),
+                    egui::pos2(chevron.left() - space::SP_3, rect.bottom()),
+                ))
+                .text(
+                    egui::pos2(name_end + space::SP_5, middle),
+                    egui::Align2::LEFT_CENTER,
+                    path.display().to_string(),
+                    style::mono(text::FS_11),
+                    p.fg_muted,
+                );
 
             if hit.on_hover_text("Open this repository").clicked() {
                 opened = Some(Action::Open(path.clone()));
