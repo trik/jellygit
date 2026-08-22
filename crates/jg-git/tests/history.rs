@@ -1,6 +1,6 @@
 mod support;
 
-use jg_git::{RefKind, Repo};
+use jg_git::{RefKind, Repo, Scope};
 use support::Fixture;
 
 #[test]
@@ -22,7 +22,7 @@ fn opens_a_repository_from_a_subdirectory() {
     std::fs::create_dir_all(&nested).unwrap();
 
     let repo = Repo::open(&nested).expect("discover the enclosing repository");
-    assert_eq!(repo.history(usize::MAX).unwrap().len(), 1);
+    assert_eq!(repo.history(usize::MAX, Scope::All).unwrap().len(), 1);
 }
 
 #[test]
@@ -36,7 +36,11 @@ fn an_empty_repository_has_no_history() {
     let f = Fixture::empty();
     let repo = Repo::open(f.path()).expect("open");
 
-    assert!(repo.history(usize::MAX).expect("walk").is_empty());
+    assert!(
+        repo.history(usize::MAX, Scope::All)
+            .expect("walk")
+            .is_empty()
+    );
     assert!(repo.refs().expect("refs").is_empty());
 }
 
@@ -48,7 +52,7 @@ fn history_is_newest_first() {
     f.commit("three");
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(usize::MAX).unwrap();
+    let log = repo.history(usize::MAX, Scope::All).unwrap();
 
     let summaries: Vec<&str> = log.iter().map(|c| c.summary.as_str()).collect();
     assert_eq!(summaries, ["three", "two", "one"]);
@@ -61,7 +65,7 @@ fn history_records_the_parent_chain() {
     f.commit("two");
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(usize::MAX).unwrap();
+    let log = repo.history(usize::MAX, Scope::All).unwrap();
 
     assert_eq!(log[0].parents, vec![log[1].id]);
     assert!(log[1].parents.is_empty(), "the root commit has no parents");
@@ -75,7 +79,7 @@ fn history_honours_the_limit() {
     }
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(4).unwrap();
+    let log = repo.history(4, Scope::All).unwrap();
 
     assert_eq!(log.len(), 4);
     assert_eq!(log[0].summary, "c9", "the limit keeps the newest commits");
@@ -87,7 +91,7 @@ fn commits_carry_their_author_and_summary() {
     f.commit("only");
 
     let repo = Repo::open(f.path()).unwrap();
-    let c = &repo.history(usize::MAX).unwrap()[0];
+    let c = &repo.history(usize::MAX, Scope::All).unwrap()[0];
 
     assert_eq!(c.summary, "only");
     assert_eq!(c.author_name, "Test");
@@ -111,7 +115,7 @@ fn a_multi_line_message_is_summarised_by_its_first_line() {
     ]);
 
     let repo = Repo::open(f.path()).unwrap();
-    let c = &repo.history(usize::MAX).unwrap()[0];
+    let c = &repo.history(usize::MAX, Scope::All).unwrap()[0];
 
     assert_eq!(c.summary, "the subject");
     assert!(c.body.contains("the body goes here"));
@@ -127,7 +131,7 @@ fn history_includes_branches_that_are_not_checked_out() {
     f.commit("on main");
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(usize::MAX).unwrap();
+    let log = repo.history(usize::MAX, Scope::All).unwrap();
 
     let summaries: Vec<&str> = log.iter().map(|c| c.summary.as_str()).collect();
     assert!(
@@ -148,7 +152,7 @@ fn history_reports_a_merge_with_both_parents() {
     f.git(&["merge", "--quiet", "--no-ff", "-m", "merge side", "side"]);
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(usize::MAX).unwrap();
+    let log = repo.history(usize::MAX, Scope::All).unwrap();
     let merge = log
         .iter()
         .find(|c| c.summary == "merge side")
@@ -175,7 +179,7 @@ fn a_parent_always_appears_after_its_child() {
     f.git(&["merge", "--quiet", "--no-ff", "-m", "merge side", "side"]);
 
     let repo = Repo::open(f.path()).unwrap();
-    let log = repo.history(usize::MAX).unwrap();
+    let log = repo.history(usize::MAX, Scope::All).unwrap();
 
     for (i, commit) in log.iter().enumerate() {
         for parent in &commit.parents {
@@ -268,4 +272,100 @@ fn head_of_an_unborn_branch_has_no_target() {
 
     assert_eq!(head.branch.as_deref(), Some("main"));
     assert_eq!(head.target, None, "nothing is committed yet");
+}
+
+/// A repository where `main` and `origin/main` have genuinely diverged: one
+/// commit only this checkout has, one only the remote has, and a shared base.
+fn diverged_from_a_remote() -> (Fixture, tempfile::TempDir) {
+    let f = Fixture::empty();
+    let base = f.commit("shared base");
+    let remote = f.add_remote("origin");
+    f.git(&["push", "-q", "origin", "main"]);
+
+    // The remote moves on without us: commit, push, then wind the checkout
+    // back to the base so that commit is only reachable from `origin/main`.
+    f.commit("only on the remote");
+    f.git(&["push", "-q", "origin", "main"]);
+    f.git(&["reset", "-q", "--hard", base.trim()]);
+
+    // And then we move on without it.
+    f.commit("only in the checkout");
+
+    (f, remote)
+}
+
+#[test]
+fn local_walks_the_checkouts_own_commits_and_not_the_remotes() {
+    let (f, _remote) = diverged_from_a_remote();
+    let repo = Repo::open(f.path()).unwrap();
+
+    let summaries: Vec<String> = repo
+        .history(usize::MAX, Scope::Local)
+        .expect("walk")
+        .into_iter()
+        .map(|c| c.summary)
+        .collect();
+
+    assert!(summaries.contains(&"only in the checkout".to_owned()));
+    assert!(!summaries.contains(&"only on the remote".to_owned()));
+    // The base is reachable from the local branch, so narrowing the roots must
+    // not lose it — that is the difference between a smaller graph and a
+    // punctured one.
+    assert!(summaries.contains(&"shared base".to_owned()));
+}
+
+#[test]
+fn remote_walks_the_remotes_commits_and_not_the_checkouts() {
+    let (f, _remote) = diverged_from_a_remote();
+    let repo = Repo::open(f.path()).unwrap();
+
+    let summaries: Vec<String> = repo
+        .history(usize::MAX, Scope::Remote)
+        .expect("walk")
+        .into_iter()
+        .map(|c| c.summary)
+        .collect();
+
+    assert!(summaries.contains(&"only on the remote".to_owned()));
+    assert!(!summaries.contains(&"only in the checkout".to_owned()));
+    assert!(summaries.contains(&"shared base".to_owned()));
+}
+
+#[test]
+fn all_walks_both_sides_of_a_divergence() {
+    let (f, _remote) = diverged_from_a_remote();
+    let repo = Repo::open(f.path()).unwrap();
+
+    let summaries: Vec<String> = repo
+        .history(usize::MAX, Scope::All)
+        .expect("walk")
+        .into_iter()
+        .map(|c| c.summary)
+        .collect();
+
+    assert!(summaries.contains(&"only in the checkout".to_owned()));
+    assert!(summaries.contains(&"only on the remote".to_owned()));
+}
+
+/// Narrowing the roots must never produce a commit whose parent is missing:
+/// that is what would make the graph draw a false root.
+#[test]
+fn a_narrowed_walk_is_still_a_complete_history() {
+    let (f, _remote) = diverged_from_a_remote();
+    let repo = Repo::open(f.path()).unwrap();
+
+    for scope in [Scope::All, Scope::Local, Scope::Remote] {
+        let log = repo.history(usize::MAX, scope).expect("walk");
+        let ids: std::collections::HashSet<_> = log.iter().map(|c| c.id).collect();
+
+        for commit in &log {
+            for parent in &commit.parents {
+                assert!(
+                    ids.contains(parent),
+                    "{scope:?} lost the parent of {}",
+                    commit.summary
+                );
+            }
+        }
+    }
 }

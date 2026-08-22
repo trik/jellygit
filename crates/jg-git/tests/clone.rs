@@ -8,7 +8,7 @@ mod support;
 
 use std::sync::atomic::AtomicBool;
 
-use jg_git::{Error, Progress, Repo, clone, destination};
+use jg_git::{Error, Progress, Repo, Scope, clone, destination};
 use support::Fixture;
 
 // -------------------------------------------------------------- progress ----
@@ -145,7 +145,7 @@ fn a_clone_brings_down_the_history_and_reports_as_it_goes() {
     .expect("clone");
 
     let cloned = Repo::open(&into).expect("open the clone");
-    assert_eq!(cloned.history(10).expect("history").len(), 2);
+    assert_eq!(cloned.history(10, Scope::All).expect("history").len(), 2);
     assert!(
         seen.iter().any(|p| p.phase == "Receiving objects"),
         "nothing was reported: {:?}",

@@ -274,6 +274,99 @@ pub fn sidebar_row(
     response
 }
 
+/// The design system's `SegmentedControl`: a sunken track with the chosen
+/// option raised out of it. Returns `true` when the choice changed.
+///
+/// Always the `sm` scale, because that is the only one the app kit ever asks
+/// for — `HistoryScreen` and `SettingsScreen` both pass `size="sm"`, and the
+/// `md` variant's 28px segment would not fit a 34px panel header anyway.
+///
+/// It lays itself out left to right explicitly rather than inheriting the
+/// caller's direction. Two of the three call sites sit in a right-to-left
+/// layout, where inheriting would render `Remote | Local | All` — readable
+/// enough to survive review and wrong for anybody trying to use it.
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    const TRACK_PAD: f32 = 2.0;
+    const GAP: f32 = 2.0;
+    const SEG_PAD: f32 = 10.0;
+    const SEG_H: f32 = 24.0;
+
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), style::ui(text::FS_12), Color32::WHITE)
+                .rect
+                .width()
+                + SEG_PAD * 2.0
+        })
+        .collect();
+
+    let track_w =
+        widths.iter().sum::<f32>() + GAP * options.len().saturating_sub(1) as f32 + TRACK_PAD * 2.0;
+    let (track, response) = ui.allocate_exact_size(
+        vec2(track_w, SEG_H + TRACK_PAD * 2.0),
+        Sense::click_and_drag(),
+    );
+
+    ui.painter().rect(
+        track,
+        radius::MD,
+        p.bg_sunken,
+        egui::Stroke::new(1.0, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    let mut x = track.min.x + TRACK_PAD;
+    for ((option, label), width) in options.iter().zip(&widths) {
+        let seg = egui::Rect::from_min_size(pos2(x, track.min.y + TRACK_PAD), vec2(*width, SEG_H));
+        let on = *value == *option;
+        let hovered = response
+            .hover_pos()
+            .is_some_and(|at| seg.x_range().contains(at.x));
+
+        if on {
+            ui.painter().rect_filled(seg, radius::SM, p.bg_surface);
+        } else if hovered {
+            ui.painter().rect_filled(seg, radius::SM, p.bg_hover);
+        }
+        ui.painter().text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            label,
+            if on {
+                style::medium(text::FS_12)
+            } else {
+                style::ui(text::FS_12)
+            },
+            if on { p.fg_primary } else { p.fg_secondary },
+        );
+
+        // Hit-tested against the one response rather than a widget each: the
+        // segments share a track, and giving each its own id would mean
+        // inventing ids that stay stable as the labels change.
+        if response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|at| seg.x_range().contains(at.x))
+            && !on
+        {
+            *value = *option;
+            changed = true;
+        }
+
+        x += width + GAP;
+    }
+
+    changed
+}
+
 /// The design system's `padded` panel body, for content that is a form rather
 /// than a list. A list runs to the panel's edges; anything else is inset.
 pub fn padded<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {

@@ -1,11 +1,11 @@
 mod support;
 
-use jg_git::{ChangeKind, DiffLine, Repo};
+use jg_git::{ChangeKind, DiffLine, Repo, Scope};
 use support::Fixture;
 
 /// The commit a test just made.
 fn head_of(repo: &Repo) -> jg_git::ObjectId {
-    repo.history(1).unwrap()[0].id
+    repo.history(1, Scope::All).unwrap()[0].id
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn changes_are_reported_against_the_first_parent_of_a_merge() {
 
     let repo = Repo::open(f.path()).unwrap();
     let merge = repo
-        .history(usize::MAX)
+        .history(usize::MAX, Scope::All)
         .unwrap()
         .into_iter()
         .find(|c| c.summary == "merge side")

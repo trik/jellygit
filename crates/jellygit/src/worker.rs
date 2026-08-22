@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
-    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset, Stash, Status,
-    Take,
+    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset, Scope, Stash,
+    Status, Take,
 };
 use jg_graph::Layout;
 
@@ -106,6 +106,10 @@ pub enum Request {
     /// with every request: the worker owns the [`Repo`] they belong to.
     Options(Options),
     HistoryLimit(usize),
+    /// Which refs the history is walked from. Unlike the two above, this is a
+    /// view the user just clicked, so it re-reads at once rather than waiting
+    /// for the next refresh.
+    Scope(Scope),
     Write(Write),
 }
 
@@ -281,9 +285,14 @@ impl Worker {
                     // opened later must be read with the same choices.
                     let mut options = Options::default();
                     let mut limit = HISTORY_LIMIT;
+                    let mut scope = Scope::default();
 
                     for request in requests {
-                        match request {
+                        // The requests that change what the worker reads *with*
+                        // rather than asking it for something are settled here,
+                        // where the state they change lives. What comes out is
+                        // the request still to serve.
+                        let request = match request {
                             Request::Clone { url, into } => {
                                 let cancel = Arc::new(AtomicBool::new(false));
                                 cloning = Some(Arc::clone(&cancel));
@@ -314,20 +323,23 @@ impl Worker {
                                 limit = changed;
                                 continue;
                             }
-                            request => {
-                                let mut out: Vec<Reply> = Vec::new();
-                                handle(request, &mut open, options, limit, &mut out);
-
-                                // A send error means the UI is gone, so there is nothing
-                                // left to do.
-                                let gone =
-                                    out.into_iter().any(|reply| replies.send(reply).is_err());
-                                if gone {
-                                    break;
-                                }
-                                wake();
+                            Request::Scope(changed) => {
+                                scope = changed;
+                                Request::Reload
                             }
+                            request => request,
+                        };
+
+                        let mut out: Vec<Reply> = Vec::new();
+                        handle(request, &mut open, options, limit, scope, &mut out);
+
+                        // A send error means the UI is gone, so there is nothing
+                        // left to do.
+                        let gone = out.into_iter().any(|reply| replies.send(reply).is_err());
+                        if gone {
+                            break;
                         }
+                        wake();
                     }
                 }
             })
@@ -359,10 +371,11 @@ fn handle(
     open: &mut Option<(Repo, PathBuf)>,
     options: Options,
     limit: usize,
+    scope: Scope,
     out: &mut Vec<Reply>,
 ) {
     if let Request::Open(path) = request {
-        match load(&path, options, limit) {
+        match load(&path, options, limit, scope) {
             Ok((repo, loaded)) => {
                 let mut refreshed = Vec::new();
                 refresh(&repo, &mut refreshed);
@@ -388,10 +401,10 @@ fn handle(
         Request::Clone { .. } | Request::CancelClone => {
             unreachable!("served on the clone thread, not here")
         }
-        Request::Options(_) | Request::HistoryLimit(_) => {
+        Request::Options(_) | Request::HistoryLimit(_) | Request::Scope(_) => {
             unreachable!("held by the loop, not served here")
         }
-        Request::Reload => match reload(repo, path.clone(), limit) {
+        Request::Reload => match reload(repo, path.clone(), limit, scope) {
             Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
             Err(e) => out.push(Reply::Failed(e)),
         },
@@ -433,7 +446,7 @@ fn handle(
 
             refresh(repo, out);
             if moves_a_ref {
-                match reload(repo, path.clone(), limit) {
+                match reload(repo, path.clone(), limit, scope) {
                     Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
                     Err(e) => out.push(Reply::Failed(e)),
                 }
@@ -747,11 +760,16 @@ fn work_patch(repo: &Repo, path: &str, staged: bool) -> Result<(Patch, Option<Fi
     Ok((patch, Some(whole.map_err(|e| e.to_string())?)))
 }
 
-fn load(path: &Path, options: Options, limit: usize) -> Result<(Repo, Loaded), String> {
+fn load(
+    path: &Path,
+    options: Options,
+    limit: usize,
+    scope: Scope,
+) -> Result<(Repo, Loaded), String> {
     let mut repo = Repo::open(path).map_err(|e| e.to_string())?;
     repo.set_options(options);
     let at = repo.workdir().unwrap_or(path).to_path_buf();
-    let loaded = reload(&mut repo, at, limit)?;
+    let loaded = reload(&mut repo, at, limit, scope)?;
 
     Ok((repo, loaded))
 }
@@ -795,10 +813,10 @@ fn run_clone(
 /// remote added or dropped in a terminal is exactly the kind of thing someone
 /// presses Refresh about, and gitoxide caches config for the life of the
 /// handle. It costs a reopen, which the history walk below dwarfs.
-fn reload(repo: &mut Repo, path: PathBuf, limit: usize) -> Result<Loaded, String> {
+fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<Loaded, String> {
     repo.reload().map_err(|e| e.to_string())?;
 
-    let commits = repo.history(limit).map_err(|e| e.to_string())?;
+    let commits = repo.history(limit, scope).map_err(|e| e.to_string())?;
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{
     ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Reset,
-    Stash, Status,
+    Scope, Stash, Status,
 };
 
 use crate::clone::{self, CloneScreen};
@@ -164,6 +164,10 @@ pub struct App {
     /// A row to bring into view on the next frame, set when a search steps to
     /// a match that is somewhere else entirely.
     scroll_to: Option<usize>,
+    /// Which refs the history is walked from. Not saved: like the remote
+    /// picker, this lasts as long as the window. A view narrowed three days ago
+    /// and forgotten is a repository that looks like it has lost commits.
+    scope: Scope,
     detail: Detail,
     metrics: Metrics,
     /// Diffs already fetched for the selected commit, so that clicking back and
@@ -250,6 +254,7 @@ impl App {
             selected: None,
             search: Search::default(),
             scroll_to: None,
+            scope: Scope::default(),
             detail: Detail::default(),
             metrics: Metrics {
                 row_height: settings.density.row_height(),
@@ -286,6 +291,20 @@ impl App {
         self.busy = true;
         self.error = None;
         self.worker.send(Request::Write(write));
+    }
+
+    /// Narrow the history to a set of refs, or widen it back.
+    ///
+    /// The selection is dropped rather than carried over: it is an index into
+    /// the list that is about to be replaced, and row 40 of the local history
+    /// is a different commit from row 40 of all of it. The search goes with it
+    /// for the same reason — its matches are row numbers too.
+    fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.selected = None;
+        self.search.clear();
+        self.scroll_to = None;
+        self.worker.send(Request::Scope(scope));
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
@@ -843,16 +862,36 @@ impl eframe::App for App {
                         .as_ref()
                         .map(|r| r.commits.len())
                         .unwrap_or_default();
+                    // Decided in the header, acted on after it: the body
+                    // closure takes `self`, and a panel holds both at once.
+                    let mut scope = self.scope;
                     widgets::panel(
                         ui,
                         &p,
+                        // "shown" rather than a bare count, as the design has
+                        // it — with a scope narrowing the walk it is now a
+                        // meaningful word rather than a decorative one.
                         widgets::Title::Label(&format!(
-                            "History · {}",
+                            "History · {} shown",
                             clone::thousands(count as u64)
                         )),
-                        |_| {},
+                        |ui| {
+                            widgets::segmented(
+                                ui,
+                                &p,
+                                &mut scope,
+                                &[
+                                    (Scope::All, "All"),
+                                    (Scope::Local, "Local"),
+                                    (Scope::Remote, "Remote"),
+                                ],
+                            );
+                        },
                         |ui| self.graph_view(ui),
                     );
+                    if scope != self.scope {
+                        self.set_scope(scope);
+                    }
                 }
                 View::Changes => {
                     let status = self.status.take();

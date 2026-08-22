@@ -472,19 +472,17 @@ impl Conflicts {
                 }
 
                 ui.add_space(space::SP_4);
-                for (label, layout) in [
-                    ("Inline", FileView::Inline),
-                    ("Side by side", FileView::SideBySide),
-                ] {
-                    if ui
-                        .selectable_label(
-                            showing == layout,
-                            RichText::new(label).font(style::ui(text::FS_11)),
-                        )
-                        .clicked()
-                    {
-                        switch_to = Some(layout);
-                    }
+                let mut layout = showing;
+                if widgets::segmented(
+                    ui,
+                    p,
+                    &mut layout,
+                    &[
+                        (FileView::SideBySide, "Side by side"),
+                        (FileView::Inline, "Inline"),
+                    ],
+                ) {
+                    switch_to = Some(layout);
                 }
 
                 ui.add_space(space::SP_4);

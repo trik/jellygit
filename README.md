@@ -31,8 +31,12 @@ built.
 - **Commits** — check out, revert, cherry-pick, reset and tag.
 - **Clone** — with live progress and cancel — and **Settings**.
 
-Not yet: an `All / Local / Remote` filter over the history, a command palette,
-and a self-updater — a build has to be replaced by hand.
+The history can be narrowed to `All`, `Local` or `Remote` — which changes the
+refs it is walked from, so what you get is a smaller true graph rather than a
+filtered one.
+
+Not yet: a command palette, and a self-updater — a build has to be replaced by
+hand.
 
 ### Performance
 

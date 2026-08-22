@@ -211,6 +211,70 @@ pub enum RefKind {
     Tag,
 }
 
+/// Which lines of development the history is walked from.
+///
+/// This filters the walk's **roots**, not the commits it produces, and the
+/// distinction is the whole reason it is allowed to exist. A search cannot
+/// filter this list — lanes come from parent links, so removing a commit whose
+/// child is still shown makes that child a false root and the graph draws a
+/// history that never happened. Walking from a *subset of refs* has no such
+/// problem: what comes out is a complete history of those refs, parents and
+/// all. It is a smaller true graph rather than a punctured one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Every ref there is, and HEAD.
+    #[default]
+    All,
+    /// Local branches, and HEAD. What this checkout has.
+    Local,
+    /// Remote-tracking branches. What the server has.
+    Remote,
+}
+
+impl Scope {
+    /// Whether a ref of this kind is a root under this scope.
+    ///
+    /// A tag is a marker *on* a line of development rather than one in its own
+    /// right, so it is a root only under `All` — where an unreachable tag is
+    /// exactly the thing `All` is there to keep visible.
+    fn takes(self, kind: RefKind) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Local => kind == RefKind::LocalBranch,
+            Scope::Remote => kind == RefKind::RemoteBranch,
+        }
+    }
+
+    /// Whether HEAD is a root. Not under `Remote`: the point of that view is
+    /// what is on the server, and this checkout is not.
+    fn takes_head(self) -> bool {
+        !matches!(self, Scope::Remote)
+    }
+}
+
+/// The commits a walk starts from, given the refs and where HEAD is.
+///
+/// Sorted and deduplicated, because two refs on one commit are one root and
+/// gitoxide would otherwise be asked to start there twice.
+pub fn tips(refs: &[RefEntry], head: Option<ObjectId>, scope: Scope) -> Vec<ObjectId> {
+    let mut out: Vec<ObjectId> = refs
+        .iter()
+        .filter(|r| scope.takes(r.kind))
+        .map(|r| r.target)
+        .collect();
+
+    // HEAD is added on its own rather than left to the branch it is on: when it
+    // is detached there is no such branch, and that is the one line of
+    // development a local view must not lose.
+    if let Some(head) = head.filter(|_| scope.takes_head()) {
+        out.push(head);
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// A named pointer into the graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefEntry {
@@ -319,19 +383,14 @@ impl Repo {
         Ok(out)
     }
 
-    /// Walk history from every ref, newest first, stopping after `limit`
-    /// commits.
+    /// Walk history from the refs `scope` names, newest first, stopping after
+    /// `limit` commits.
     ///
-    /// The walk starts from all refs rather than just HEAD because a graph view
-    /// is there to show branches that are *not* checked out — starting at HEAD
+    /// The walk starts from refs rather than just HEAD because a graph view is
+    /// there to show branches that are *not* checked out — starting at HEAD
     /// would hide exactly the thing the user opened the app to look at.
-    pub fn history(&self, limit: usize) -> Result<Vec<Commit>, Error> {
-        let mut tips: Vec<ObjectId> = self.refs()?.into_iter().map(|r| r.target).collect();
-        if let Some(head) = self.head()?.target {
-            tips.push(head);
-        }
-        tips.sort_unstable();
-        tips.dedup();
+    pub fn history(&self, limit: usize, scope: Scope) -> Result<Vec<Commit>, Error> {
+        let tips = tips(&self.refs()?, self.head()?.target, scope);
 
         if tips.is_empty() {
             return Ok(Vec::new());
@@ -606,4 +665,99 @@ fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A distinguishable object id, without needing a repository to make one.
+    fn oid(n: u8) -> ObjectId {
+        ObjectId::from_hex(format!("{:02x}", n).repeat(20).as_bytes()).expect("40 hex digits")
+    }
+
+    fn entry(name: &str, kind: RefKind, at: ObjectId) -> RefEntry {
+        RefEntry {
+            name: name.into(),
+            kind,
+            target: at,
+        }
+    }
+
+    fn repo() -> Vec<RefEntry> {
+        vec![
+            entry("main", RefKind::LocalBranch, oid(1)),
+            entry("feature", RefKind::LocalBranch, oid(2)),
+            entry("origin/main", RefKind::RemoteBranch, oid(3)),
+            entry("v1.0.0", RefKind::Tag, oid(4)),
+        ]
+    }
+
+    #[test]
+    fn all_walks_from_every_ref() {
+        let tips = tips(&repo(), Some(oid(1)), Scope::All);
+
+        for n in 1..=4 {
+            assert!(tips.contains(&oid(n)), "{n} was left out of All");
+        }
+    }
+
+    #[test]
+    fn local_leaves_out_the_remote_branches() {
+        let tips = tips(&repo(), Some(oid(1)), Scope::Local);
+
+        assert!(tips.contains(&oid(1)));
+        assert!(tips.contains(&oid(2)));
+        assert!(
+            !tips.contains(&oid(3)),
+            "a remote branch was walked as local"
+        );
+    }
+
+    /// The whole point of Remote is "what is on the server", so the local
+    /// checkout is not part of the answer.
+    #[test]
+    fn remote_leaves_out_the_local_branches_and_head() {
+        let tips = tips(&repo(), Some(oid(9)), Scope::Remote);
+
+        assert_eq!(tips, vec![oid(3)]);
+    }
+
+    /// A tag is a marker on a line of development, not a line of development.
+    /// It is walked under All, which is what All is for.
+    #[test]
+    fn a_tag_is_only_a_tip_under_all() {
+        assert!(tips(&repo(), None, Scope::All).contains(&oid(4)));
+        assert!(!tips(&repo(), None, Scope::Local).contains(&oid(4)));
+        assert!(!tips(&repo(), None, Scope::Remote).contains(&oid(4)));
+    }
+
+    /// A detached HEAD is the one line of development with no branch on it.
+    /// Dropping it would leave Local showing everything except where the user
+    /// actually is.
+    #[test]
+    fn a_detached_head_is_local() {
+        let tips = tips(&[], Some(oid(7)), Scope::Local);
+
+        assert_eq!(tips, vec![oid(7)]);
+    }
+
+    #[test]
+    fn two_refs_on_one_commit_are_one_tip() {
+        let refs = vec![
+            entry("main", RefKind::LocalBranch, oid(1)),
+            entry("release", RefKind::LocalBranch, oid(1)),
+        ];
+
+        assert_eq!(tips(&refs, Some(oid(1)), Scope::Local), vec![oid(1)]);
+    }
+
+    /// Not an error, and not everything either: a repository with no remote
+    /// has nothing to show under Remote, and saying so is the honest answer.
+    #[test]
+    fn a_repository_with_no_remote_has_no_remote_tips() {
+        let refs = vec![entry("main", RefKind::LocalBranch, oid(1))];
+
+        assert!(tips(&refs, Some(oid(1)), Scope::Remote).is_empty());
+    }
 }

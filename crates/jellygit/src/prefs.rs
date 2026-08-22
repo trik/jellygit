@@ -202,7 +202,7 @@ impl Prefs {
             "Conflict view",
             "Which of the two opens first. Side by side shows each conflict on its own; inline shows the whole file with the conflicts tinted in place.",
             |ui| {
-                segmented(
+                widgets::segmented(
                     ui,
                     p,
                     &mut s.conflict_view,
@@ -226,7 +226,7 @@ impl Prefs {
             "Theme",
             "Also on the toolbar, where it is one click away from anywhere.",
             |ui| {
-                segmented(
+                widgets::segmented(
                     ui,
                     p,
                     &mut s.theme,
@@ -241,7 +241,7 @@ impl Prefs {
             "Graph row height",
             "28 px is the design system's density. 34 px is easier to hit with a trackpad.",
             |ui| {
-                segmented(
+                widgets::segmented(
                     ui,
                     p,
                     &mut s.density,
@@ -260,7 +260,7 @@ impl Prefs {
             "Where the selected commit opens beside the history. Right is what \
              the design asks for and suits a wide window; below suits a tall one.",
             |ui| {
-                segmented(
+                widgets::segmented(
                     ui,
                     p,
                     &mut s.detail_side,
@@ -411,39 +411,6 @@ fn toggle(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
     painter.circle_filled(centre, knob, if *on { p.accent_fg } else { p.fg_muted });
 
     hit.clicked()
-}
-
-/// The design system's `SegmentedControl`, as a run of selectable labels.
-fn segmented<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    value: &mut T,
-    options: &[(T, &str)],
-) -> bool {
-    let mut changed = false;
-    // Reversed: the surrounding layout runs right to left, and a segmented
-    // control reading Dark | Light would be a puzzle.
-    for (option, label) in options.iter().rev() {
-        let selected = *value == *option;
-        if ui
-            .selectable_label(
-                selected,
-                RichText::new(*label)
-                    .font(style::ui(text::FS_12))
-                    .color(if selected {
-                        p.fg_primary
-                    } else {
-                        p.fg_secondary
-                    }),
-            )
-            .clicked()
-            && !selected
-        {
-            *value = *option;
-            changed = true;
-        }
-    }
-    changed
 }
 
 /// A number box that can be emptied while it is being typed into.

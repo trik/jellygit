@@ -7,6 +7,43 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **`All / Local / Remote` over the history**, the segmented control the design
+  system puts in the History panel's header. The title says how much is showing
+  — `History · 1,204 shown` — which is now a fact rather than decoration.
+  - **It narrows the walk's roots, not the commits that come out of it**, and
+    that distinction is the whole reason it is allowed to exist where the
+    search is not. Lanes come from parent links, so dropping a commit whose
+    child is still listed makes that child a false root and the graph draws a
+    history that never happened. Walking from a *subset of refs* has no such
+    problem: what comes back is a complete history of those refs, parents and
+    all — a smaller true graph rather than a punctured one. There is a test
+    that every commit's parents survive every scope.
+  - **Local is local branches and HEAD; Remote is remote-tracking branches.**
+    HEAD is added on its own rather than left to the branch it sits on, because
+    a detached HEAD has no branch and is exactly the line of development a
+    local view must not lose. Remote leaves HEAD out: the point of that view is
+    what the server has, and this checkout is not it.
+  - **A tag is a root only under All.** It marks a line of development rather
+    than being one — and a tag pointing at something no branch reaches is
+    precisely what All is there to keep visible.
+  - Changing the scope drops the selection and the search, because both are row
+    numbers into a list that is about to be replaced.
+  - Not saved between runs, like the remote picker. A view narrowed three days
+    ago and forgotten is a repository that looks like it has lost commits.
+
+### Changed
+
+- **`SegmentedControl` moved into the shared widget layer** now that a third
+  screen wanted one, and it is the design system's own: a sunken track with the
+  chosen option raised out of it, rather than a run of `selectable_label`s.
+  - **It lays itself out left to right explicitly.** Two of its three call
+    sites sit in right-to-left layouts, where inheriting the caller's direction
+    renders `Remote | Local | All`. The Settings screen had been working around
+    exactly this by reversing its options before drawing them; that workaround
+    is gone.
+
 ## [0.1.0] - 2026-08-21
 
 The first release. jellygit reads a repository, writes to it, and draws the

@@ -28,7 +28,9 @@ fn main() {
     let refs_took = mark.elapsed();
 
     let mark = Instant::now();
-    let commits = repo.history(limit).expect("walk history");
+    let commits = repo
+        .history(limit, jg_git::Scope::All)
+        .expect("walk history");
     let walked = mark.elapsed();
 
     let mark = Instant::now();
