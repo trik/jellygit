@@ -56,6 +56,22 @@ jobs:
       - name: Build
         run: cargo build --profile dist --locked --target ${{ matrix.target }} --bin jellygit
 
+      # An arm64 macOS binary must carry a signature to run at all — unsigned,
+      # the kernel refuses it. The linker adds an ad-hoc one, and then `strip`
+      # runs afterwards and invalidates it, which shows up on a user's machine
+      # as `killed: 9` and no explanation. Re-signing ad-hoc costs nothing and
+      # needs no Apple account; `--verify` is here so CI answers the question
+      # rather than this comment claiming to.
+      #
+      # This is *not* notarization and does not quiet Gatekeeper. That needs a
+      # Developer ID certificate, which needs the paid programme.
+      - name: Ad-hoc sign and verify
+        if: runner.os == 'macOS'
+        run: |
+          binary="target/${{ matrix.target }}/dist/jellygit"
+          codesign --force --sign - --timestamp=none "$binary"
+          codesign --verify --strict --verbose=2 "$binary"
+
       # Named for the tag where there is one, so an archive downloaded months
       # apart is identifiable from its filename alone.
       - name: Name the archive
@@ -127,9 +143,21 @@ jobs:
 
           ---
 
-          **These binaries are not signed.** macOS will refuse to open the
-          download until it is allowed through explicitly, and Windows
-          SmartScreen will warn about it. Building from source avoids both.
+          **These binaries are not notarised.** The macOS ones are ad-hoc
+          signed, which is what lets an Apple-silicon build run at all, but
+          that is not the same thing as being notarised and Gatekeeper knows
+          the difference.
+
+          It only bites if you download through a browser — that is what
+          attaches the quarantine attribute. `curl` and
+          `gh release download` do not. If you did use a browser:
+
+          ```sh
+          xattr -d com.apple.quarantine jellygit
+          ```
+
+          On Windows, SmartScreen will warn about an unrecognised publisher.
+          Building from source avoids all of it.
           EOF
 
       - name: Publish

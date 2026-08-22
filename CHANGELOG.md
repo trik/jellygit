@@ -289,6 +289,13 @@ them, and a changelog is for what changed between the versions people have.
 
 - There is no self-updater. A built release has to be replaced by hand.
 
+- **Nothing is notarised**, which needs a paid Apple Developer account. The
+  macOS binaries are ad-hoc signed — that is what lets an Apple-silicon build
+  run at all, and it is not the same thing. Gatekeeper only acts on a download
+  that carries the quarantine attribute, which a browser attaches and `curl`
+  does not; `xattr -d com.apple.quarantine jellygit` removes it. Windows
+  SmartScreen warns about an unrecognised publisher.
+
 ### Performance
 
 Cold, on the odoo repository (343,716 commits, 27,206 merges, 98 refs):

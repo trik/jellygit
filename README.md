@@ -65,9 +65,25 @@ window is tall, not what the repository is big.
 Built binaries for Linux, macOS (Apple silicon and Intel) and Windows are
 attached to each [release]. Unpack the archive and run `jellygit`.
 
-**They are not signed.** macOS will refuse to open the download until it is
-allowed through explicitly, and Windows SmartScreen will warn about it.
-Building from source avoids both, and takes one command:
+**They are not notarised**, which needs a paid Apple Developer account. On
+macOS this only bites when the archive is downloaded through a *browser*:
+that is what attaches the `com.apple.quarantine` attribute Gatekeeper acts on.
+Downloading it with `curl` or `gh` does not attach it, and the binary just
+runs:
+
+```sh
+gh release download --repo trik/jellygit --pattern '*aarch64-apple-darwin*'
+```
+
+If you did use a browser, take the attribute off:
+
+```sh
+xattr -d com.apple.quarantine jellygit
+```
+
+On Windows, SmartScreen will warn about an unrecognised publisher.
+
+Building from source avoids all of it, and takes one command:
 
 ## Building
 
