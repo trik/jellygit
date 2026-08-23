@@ -68,6 +68,16 @@ pub mod ramp {
     pub const SLATE_900: Color32 = hex(0x191921);
     pub const SLATE_950: Color32 = hex(0x121218);
 
+    /// Lane 6's hue, which is deliberately *not* one of the greens below.
+    ///
+    /// It used to be `GREEN_500`/`GREEN_400` — the same bytes as the success
+    /// colour and the diff's own add stripe — so a branch was drawn in the
+    /// colour that means "this line was added". A lime rather than an emerald
+    /// keeps a green-family hue in the ramp while standing 157 (light) and 135
+    /// (dark) clear of the nearest green.
+    pub const LIME_500: Color32 = hex(0x93B901);
+    pub const LIME_400: Color32 = hex(0xBBE139);
+
     // Semantic hues — git states.
     pub const GREEN_300: Color32 = hex(0x6EE7A8);
     pub const GREEN_400: Color32 = hex(0x34D07E);
@@ -283,7 +293,7 @@ impl Palette {
                 hex(0x0FA3BF),
                 hex(0xE0568F),
                 hex(0x4C8DFF),
-                hex(0x17A85F),
+                ramp::LIME_500,
                 hex(0xB07CE8),
                 hex(0xD9931B),
             ]),
@@ -336,7 +346,7 @@ impl Palette {
                 hex(0x35C6E0),
                 hex(0xF27CAB),
                 hex(0x79A9FF),
-                hex(0x34D07E),
+                ramp::LIME_400,
                 hex(0xC79BF5),
                 hex(0xF5B23C),
             ]),
@@ -347,6 +357,7 @@ impl Palette {
 
 #[cfg(test)]
 mod tests {
+    use super::ramp::{GREEN_300, GREEN_400, GREEN_500, GREEN_700, RED_400};
     use super::*;
 
     fn luma(c: Color32) -> f32 {
@@ -425,14 +436,88 @@ mod tests {
         }
     }
 
-    // NOTE: there is deliberately no test asserting that lane colours stay
-    // clear of the semantic add/delete colours, even though `graph.css` says
-    // the lane ramp was "chosen for ... distance from the add/delete green +
-    // red used in diffs". That property does not hold as written: lane 6 *is*
-    // the success green exactly (`#34D07E` dark, `#17A85F` light), and on dark
-    // lane 2 sits 24 units from `--diff-del-fg`. Asserting it would mean either
-    // failing on the design system as given, or picking a threshold loose
-    // enough to be meaningless. Left to the design system to resolve.
+    /// Every colour in the palette that means *added* or *removed*, *good* or
+    /// *bad*. A lane colour is arbitrary — it identifies a line of development
+    /// and nothing more — so being one of these is a lie about the lane.
+    fn semantic(p: &Palette) -> [Color32; 6] {
+        [
+            p.success,
+            p.danger,
+            p.diff_add_fg,
+            p.diff_del_fg,
+            GREEN_400,
+            RED_400,
+        ]
+    }
+
+    /// The one thing that is indefensible rather than merely close: a lane
+    /// drawn in exactly the colour the diff uses for *added*.
+    ///
+    /// It was, until 2026-08-23 — lane 6 was `#34D07E` on dark, which is
+    /// `GREEN_400`, which is the success green and the diff's own stripe. Not
+    /// similar to it; the same bytes.
+    #[test]
+    fn no_lane_is_a_semantic_colour() {
+        for palette in both() {
+            for (n, lane) in palette.lanes.all().iter().enumerate() {
+                for meaning in semantic(&palette) {
+                    assert_ne!(
+                        *lane,
+                        meaning,
+                        "{:?}: lane {} is a semantic colour, so a branch reads as a verdict",
+                        palette.theme,
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+
+    /// Green is the strongest colour signal in the interface — it means a line
+    /// was added — and the commit detail pane puts an avatar and its ref badges
+    /// directly above a file list of green `+N`. No lane may be near it.
+    ///
+    /// The floor is 80 because lane 3 is a teal and genuinely sits 86 from the
+    /// nearest green; anything stricter would be asserting that the ramp has no
+    /// cool colours in it. The red side is deliberately *not* asserted — see
+    /// the note below.
+    #[test]
+    fn no_lane_is_confusable_with_the_diff_green() {
+        let greens = [GREEN_300, GREEN_400, GREEN_500, GREEN_700];
+
+        for palette in both() {
+            for (n, lane) in palette.lanes.all().iter().enumerate() {
+                for green in greens {
+                    assert!(
+                        distance(*lane, green) > 80.0,
+                        "{:?}: lane {} sits {:.0} from a diff green",
+                        palette.theme,
+                        n + 1,
+                        distance(*lane, green)
+                    );
+                }
+            }
+        }
+    }
+
+    // NOTE: the red side is deliberately not asserted, and `graph.css`'s claim
+    // that the ramp was "chosen for ... distance from the add/delete green +
+    // red used in diffs" is only half true even now. Lane 2 (coral) sits
+    // CIEDE2000 8.7 from the diff's `−` text on dark and lane 4 (pink) 13.9.
+    //
+    // That is not an oversight left to fix later: it was measured, and the
+    // rule as stated is not satisfiable. Lanes have to be light enough to read
+    // on their own background, which pins them to a narrow band; the diffs
+    // claim the green and the red; eight hues over what is left then collide
+    // with each other. Holding every lane 25 away from every diff colour fails
+    // on both themes, and the best ramp that holds 22 is muddy
+    // (`#6E5629`, `#84915C`). A search that keeps each lane near its original
+    // hue does worse still — it makes lane 6 orange on light and pink on dark,
+    // so a lane would change colour between themes, which destroys the one
+    // thing a lane colour is for.
+    //
+    // So: a warm lane near a red is accepted and readable. A lane that *is*
+    // the green is not, and that is what the two tests above hold.
 
     /// Text has to be readable on the surface it is drawn on. Primary text is
     /// held to a stricter separation than muted text, which is muted by design.

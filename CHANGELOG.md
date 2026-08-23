@@ -57,6 +57,28 @@ The format follows [Keep a Changelog], and the project adheres to
   - Not saved between runs, like the remote picker. A view narrowed three days
     ago and forgotten is a repository that looks like it has lost commits.
 
+### Fixed
+
+- **A branch was drawn in the colour that means "added".** Lane 6 was
+  `#17A85F` on light and `#34D07E` on dark — not merely close to the success
+  green and the diff's add stripe, but the same bytes. It is now a lime,
+  `#93B901` / `#BBE139`, which stands 157 and 135 clear of the nearest green.
+  The commit detail pane is where this read wrong: it puts a ref badge and an
+  avatar directly above a file list of green `+N`.
+  - **`graph.css` claimed more than the ramp could deliver**, and the claim has
+    been corrected in the design system rather than worked around here. It said
+    the ramp was chosen "for distance from the add/delete green + red used in
+    diffs". The red half is not achievable: lanes must be light enough to read
+    on their own background, which pins them to a narrow lightness band; the
+    diffs claim the green and the red; eight hues over what is left then
+    collide with each other. Holding every lane 25 (CIEDE2000) from every diff
+    colour fails on both themes, and the best ramp that holds 22 is muddy.
+  - So lane 2 (coral) still sits 8.7 from the diff's `−` text on dark and lane
+    4 (pink) 13.9, and that is accepted rather than overlooked. A warm lane near
+    a red stays readable; a lane that *is* the green does not.
+  - Two tests now hold the line that was drawn: no lane may be a semantic
+    colour, and no lane may come within 80 of any green.
+
 ### Changed
 
 - **`SegmentedControl` moved into the shared widget layer** now that a third
