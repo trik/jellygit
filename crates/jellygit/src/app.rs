@@ -142,7 +142,18 @@ struct Detail {
     diff: Option<FileDiff>,
 }
 
-pub struct App {
+/// One open repository, and everything the window knows about it.
+///
+/// A tab owns its own [`Worker`], and therefore its own thread and its own
+/// [`jg_git::Repo`]. That is not extravagance: it means a reply can only ever
+/// arrive on the channel of the tab that asked for it, so a slow history walk
+/// finishing in a background repository cannot land in the foreground one.
+/// A shared worker would have to route replies by id and would get that wrong
+/// exactly once, silently, in a way no test would catch.
+///
+/// There is always at least one. A tab with no repository is the empty state
+/// the app has always had, rather than a separate case to write twice.
+struct Tab {
     worker: Worker,
     repo: Option<Loaded>,
     error: Option<String>,
@@ -157,7 +168,6 @@ pub struct App {
     /// only once one is actually written.
     committing: bool,
 
-    view: View,
     selected: Option<usize>,
     /// Finding a commit in the history that is loaded. Marks rows rather than
     /// filtering them — see [`crate::search`].
@@ -169,13 +179,7 @@ pub struct App {
     /// picker, this lasts as long as the window. A view narrowed three days ago
     /// and forgotten is a repository that looks like it has lost commits.
     scope: Scope,
-    /// The command palette, on Ctrl+K.
-    commands: Commands,
-    /// Set when something other than the search box itself asked it to take
-    /// focus. Read and cleared by the toolbar on the next frame.
-    focus_search: bool,
     detail: Detail,
-    metrics: Metrics,
     /// Diffs already fetched for the selected commit, so that clicking back and
     /// forth between files does not go to disk again.
     diff_cache: HashMap<String, FileDiff>,
@@ -186,11 +190,6 @@ pub struct App {
     in_progress: Option<InProgress>,
     changes: Changes,
     conflicts: Conflicts,
-    cloning: CloneScreen,
-    /// Repositories opened before, for the Clone screen to offer back.
-    recent: Recent,
-    settings: Settings,
-    prefs: Prefs,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
     /// A tag being named, and the commit it will point at.
@@ -213,9 +212,79 @@ pub struct App {
     /// The remote the user picked, if they have. Resolved against what is
     /// actually configured every time it is used — see [`acting_on`].
     chosen_remote: Option<String>,
+}
+
+impl Tab {
+    fn new(ctx: &egui::Context, options: jg_git::Options, limit: usize) -> Self {
+        let worker = Worker::spawn({
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        });
+        worker.send(Request::Options(options));
+        worker.send(Request::HistoryLimit(limit));
+
+        Self {
+            worker,
+            repo: None,
+            error: None,
+            opening: false,
+            busy: false,
+            note: None,
+            committing: false,
+            selected: None,
+            search: Search::default(),
+            scroll_to: None,
+            scope: Scope::default(),
+            detail: Detail::default(),
+            diff_cache: HashMap::new(),
+            status: None,
+            in_progress: None,
+            changes: Changes::default(),
+            conflicts: Conflicts::default(),
+            naming_branch: None,
+            tagging: None,
+            resetting: None,
+            diverged: None,
+            stashes: Vec::new(),
+            showing_stashes: false,
+            stashing: None,
+            was_conflicted: false,
+            chosen_remote: None,
+        }
+    }
+}
+
+pub struct App {
+    /// Never empty: closing the last one leaves an empty tab, which is the
+    /// no-repository state rather than a fourth thing to handle.
+    tabs: Vec<Tab>,
+    current: usize,
+
+    view: View,
+    /// The command palette, on Ctrl+K.
+    commands: Commands,
+    /// Set when something other than the search box itself asked it to take
+    /// focus. Read and cleared by the toolbar on the next frame.
+    focus_search: bool,
+    metrics: Metrics,
+    cloning: CloneScreen,
+    /// Repositories opened before, for the Clone screen to offer back.
+    recent: Recent,
+    settings: Settings,
+    prefs: Prefs,
 
     theme: Theme,
     palette: Palette,
+}
+
+impl App {
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.current]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.current]
+    }
 }
 
 impl App {
@@ -230,62 +299,32 @@ impl App {
         // installed for it.
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        let ctx = cc.egui_ctx.clone();
-        let worker = Worker::spawn(move || ctx.request_repaint());
-
-        let opening = open.is_some();
         // The one opened from the command line counts as recent too — it is
         // the most recent there is — and this is the only way in that does not
         // go through `App::open`.
         let mut recent = Recent::load();
-        // Before the open: the worker reads a repository with whatever it was
-        // last told, and the first thing it is told must not arrive second.
-        worker.send(Request::Options(settings.options));
-        worker.send(Request::HistoryLimit(settings.history_limit));
 
+        let mut tab = Tab::new(&cc.egui_ctx, settings.options, settings.history_limit);
         if let Some(path) = open {
             recent.remember(&path);
-            worker.send(Request::Open(path));
+            tab.opening = true;
+            tab.worker.send(Request::Open(path));
         }
 
         Self {
-            worker,
-            repo: None,
-            error: None,
-            opening,
-            busy: false,
-            note: None,
-            committing: false,
+            tabs: vec![tab],
+            current: 0,
             view: View::default(),
-            selected: None,
-            search: Search::default(),
-            scroll_to: None,
-            scope: Scope::default(),
             commands: Commands::default(),
             focus_search: false,
-            detail: Detail::default(),
             metrics: Metrics {
                 row_height: settings.density.row_height(),
                 ..Metrics::default()
             },
-            diff_cache: HashMap::new(),
-            status: None,
-            in_progress: None,
-            changes: Changes::default(),
-            conflicts: Conflicts::default(),
             cloning: CloneScreen::default(),
             recent,
             settings,
             prefs: Prefs::default(),
-            naming_branch: None,
-            tagging: None,
-            resetting: None,
-            diverged: None,
-            stashes: Vec::new(),
-            showing_stashes: false,
-            stashing: None,
-            was_conflicted: false,
-            chosen_remote: None,
             theme,
             palette,
         }
@@ -293,12 +332,12 @@ impl App {
 
     /// Send a write, and hold every other write off until it comes back.
     fn write(&mut self, write: Write) {
-        if self.busy {
+        if self.tab().busy {
             return;
         }
-        self.busy = true;
-        self.error = None;
-        self.worker.send(Request::Write(write));
+        self.tab_mut().busy = true;
+        self.tab_mut().error = None;
+        self.tab_mut().worker.send(Request::Write(write));
     }
 
     /// Narrow the history to a set of refs, or widen it back.
@@ -308,11 +347,11 @@ impl App {
     /// is a different commit from row 40 of all of it. The search goes with it
     /// for the same reason — its matches are row numbers too.
     fn set_scope(&mut self, scope: Scope) {
-        self.scope = scope;
-        self.selected = None;
-        self.search.clear();
-        self.scroll_to = None;
-        self.worker.send(Request::Scope(scope));
+        self.tab_mut().scope = scope;
+        self.tab_mut().selected = None;
+        self.tab_mut().search.clear();
+        self.tab_mut().scroll_to = None;
+        self.tab_mut().worker.send(Request::Scope(scope));
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
@@ -342,96 +381,102 @@ impl App {
         self.metrics.row_height = settings.density.row_height();
 
         if settings.options != was.options {
-            self.worker.send(Request::Options(settings.options));
+            self.tab_mut()
+                .worker
+                .send(Request::Options(settings.options));
         }
         if settings.history_limit != was.history_limit {
-            self.worker
+            self.tab_mut()
+                .worker
                 .send(Request::HistoryLimit(settings.history_limit));
         }
         // A diff already fetched was taken with the old context.
         if settings.options.diff_context != was.options.diff_context {
-            self.diff_cache.clear();
-            self.worker.send(Request::Reload);
-            self.worker.send(Request::Status);
+            self.tab_mut().diff_cache.clear();
+            self.tab_mut().worker.send(Request::Reload);
+            self.tab_mut().worker.send(Request::Status);
         } else if settings.options != was.options || settings.history_limit != was.history_limit {
-            self.worker.send(Request::Reload);
-            self.worker.send(Request::Status);
+            self.tab_mut().worker.send(Request::Reload);
+            self.tab_mut().worker.send(Request::Status);
         }
 
         settings.save();
     }
 
     fn open(&mut self, path: PathBuf) {
-        self.opening = true;
-        self.error = None;
+        self.tab_mut().opening = true;
+        self.tab_mut().error = None;
         // Remembered on the way in rather than once it loads: a path that
         // turns out not to be a repository is still one the user meant to go
         // back to, and the list is offered with no promise that every entry
         // still opens.
         self.recent.remember(&path);
-        self.worker.send(Request::Open(path));
+        self.tab_mut().worker.send(Request::Open(path));
     }
 
     fn take_replies(&mut self) {
         // Collected first: `drain` borrows the worker, and handling a reply
         // needs `&mut self`.
-        let replies: Vec<Reply> = self.worker.drain().collect();
+        let replies: Vec<Reply> = self.tab_mut().worker.drain().collect();
 
         for reply in replies {
             match reply {
                 Reply::Opened(loaded) => {
-                    self.opening = false;
-                    self.error = None;
-                    self.repo = Some(*loaded);
-                    self.selected = None;
-                    self.detail = Detail::default();
-                    self.diff_cache.clear();
+                    self.tab_mut().opening = false;
+                    self.tab_mut().error = None;
+                    self.tab_mut().repo = Some(*loaded);
+                    self.tab_mut().selected = None;
+                    self.tab_mut().detail = Detail::default();
+                    self.tab_mut().diff_cache.clear();
                     // A row index means nothing across a read: the same query
                     // has to be asked of the history that has just arrived.
-                    if let Some(repo) = &self.repo {
-                        self.search.run(&repo.commits);
+                    let tab = self.tab_mut();
+                    if let Some(repo) = &tab.repo {
+                        let commits = repo.commits.clone();
+                        tab.search.run(&commits);
                     }
                 }
                 Reply::Changes(id, changes) => {
-                    if self.detail.commit == Some(id) {
+                    if self.tab().detail.commit == Some(id) {
                         // Show the first file straight away: opening a commit
                         // to then have to click again is a wasted step.
                         if let Some(first) = changes.first() {
                             let path = first.path.clone();
-                            self.detail.file = Some(path.clone());
-                            self.worker.send(Request::Diff(id, path));
+                            self.tab_mut().detail.file = Some(path.clone());
+                            self.tab_mut().worker.send(Request::Diff(id, path));
                         }
-                        self.detail.changes = Some(changes);
+                        self.tab_mut().detail.changes = Some(changes);
                     }
                 }
                 Reply::Diff(id, path, diff) => {
-                    if self.detail.commit == Some(id) {
-                        self.diff_cache.insert(path.clone(), diff.clone());
-                        if self.detail.file.as_deref() == Some(path.as_str()) {
-                            self.detail.diff = Some(diff);
+                    if self.tab().detail.commit == Some(id) {
+                        self.tab_mut().diff_cache.insert(path.clone(), diff.clone());
+                        if self.tab().detail.file.as_deref() == Some(path.as_str()) {
+                            self.tab_mut().detail.diff = Some(diff);
                         }
                     }
                 }
                 Reply::Status(status) => {
-                    self.changes.reconcile(&status);
-                    self.conflicts.reconcile(&status);
-                    self.status = Some(status);
+                    self.tab_mut().changes.reconcile(&status);
+                    self.tab_mut().conflicts.reconcile(&status);
+                    self.tab_mut().status = Some(status);
 
                     // The patch on screen described the working tree as it was
                     // before whatever prompted this refresh. Staging one hunk
                     // of three leaves two, and a stale patch would go on
                     // offering the one already taken.
-                    if let Some(selection) = &self.changes.selection {
-                        self.worker.send(Request::WorkPatch {
+                    let tab = self.tab();
+                    if let Some(selection) = &tab.changes.selection {
+                        tab.worker.send(Request::WorkPatch {
                             path: selection.path.clone(),
                             staged: selection.side == Side::Staged,
                         });
                     }
                 }
-                Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
-                Reply::Stashes(stashes) => self.stashes = stashes,
+                Reply::InProgress(state) => self.tab_mut().in_progress = state.map(|s| *s),
+                Reply::Stashes(stashes) => self.tab_mut().stashes = stashes,
                 Reply::Conflict { path, file } => {
-                    self.conflicts.loaded(&path, file.map(|f| *f));
+                    self.tab_mut().conflicts.loaded(&path, file.map(|f| *f));
                 }
                 Reply::WorkPatch {
                     path,
@@ -442,12 +487,13 @@ impl App {
                     // A reply for a file the user has since clicked away from
                     // is stale, and would overwrite the one they are waiting on.
                     let wanted = self
+                        .tab()
                         .changes
                         .selection
                         .as_ref()
                         .is_some_and(|s| s.path == path && (s.side == Side::Staged) == staged);
                     if wanted {
-                        self.changes.patched(*patch, whole);
+                        self.tab_mut().changes.patched(*patch, whole);
                     }
                 }
                 Reply::Diverged {
@@ -468,7 +514,7 @@ impl App {
                     // someone who always rebases has said so once and should
                     // not be asked again every pull.
                     if self.settings.pull_asks {
-                        self.diverged = Some(diverged);
+                        self.tab_mut().diverged = Some(diverged);
                     } else {
                         self.write(Write::Integrate {
                             onto,
@@ -478,13 +524,13 @@ impl App {
                     }
                 }
                 Reply::Done(note) => {
-                    self.busy = false;
+                    self.tab_mut().busy = false;
                     // Only now: a commit that git refused should leave the
                     // message the user wrote where they can still see it.
-                    if std::mem::take(&mut self.committing) {
-                        self.changes.committed();
+                    if std::mem::take(&mut self.tab_mut().committing) {
+                        self.tab_mut().changes.committed();
                     }
-                    self.note = Some(note);
+                    self.tab_mut().note = Some(note);
                 }
                 Reply::Cloning(progress) => {
                     self.cloning.state = clone::State::Running(Some(progress));
@@ -502,9 +548,9 @@ impl App {
                     };
                 }
                 Reply::Failed(message) => {
-                    self.opening = false;
-                    self.busy = false;
-                    self.error = Some(message);
+                    self.tab_mut().opening = false;
+                    self.tab_mut().busy = false;
+                    self.tab_mut().error = Some(message);
                 }
             }
         }
@@ -518,13 +564,17 @@ impl App {
     /// Put the user on the Conflicts screen when conflicts appear, and take
     /// them off it when the operation is over.
     fn follow_the_conflicts(&mut self) {
-        let conflicted = self.status.as_ref().is_some_and(Status::has_conflicts);
-        let stopped = conflicted || self.in_progress.is_some();
+        let conflicted = self
+            .tab()
+            .status
+            .as_ref()
+            .is_some_and(Status::has_conflicts);
+        let stopped = conflicted || self.tab().in_progress.is_some();
 
-        if let Some(view) = follow(self.view, conflicted, self.was_conflicted, stopped) {
+        if let Some(view) = follow(self.view, conflicted, self.tab().was_conflicted, stopped) {
             self.view = view;
         }
-        self.was_conflicted = conflicted;
+        self.tab_mut().was_conflicted = conflicted;
     }
 
     /// Act on what the Changes screen reported the user did.
@@ -540,7 +590,7 @@ impl App {
                 body,
                 amend,
             } => {
-                self.committing = true;
+                self.tab_mut().committing = true;
                 if amend {
                     self.write(Write::Amend { summary, body });
                 } else {
@@ -550,17 +600,17 @@ impl App {
             // Only when the box is empty: filling it in is a convenience, and
             // overwriting something already typed would be losing work.
             Action::Amending(true) => {
-                if self.changes.summary.trim().is_empty()
+                if self.tab().changes.summary.trim().is_empty()
                     && let Some((summary, body)) = self
                         .head_commit()
                         .map(|c| (c.summary.clone(), c.body.clone()))
                 {
-                    self.changes.summary = summary;
-                    self.changes.body = body;
+                    self.tab_mut().changes.summary = summary;
+                    self.tab_mut().changes.body = body;
                 }
             }
             Action::Amending(false) => {}
-            Action::Stash => self.stashing = Some((String::new(), false)),
+            Action::Stash => self.tab_mut().stashing = Some((String::new(), false)),
             Action::Hunks {
                 path,
                 chosen,
@@ -569,7 +619,7 @@ impl App {
                 // The screen holds the patch the user chose against; sending it
                 // along is what stops a re-read from staging an edit they never
                 // saw.
-                let Some(patch) = self.changes.patch.clone() else {
+                let Some(patch) = self.tab().changes.patch.clone() else {
                     return;
                 };
                 self.write(Write::Hunks {
@@ -579,11 +629,11 @@ impl App {
                     staged,
                 });
             }
-            Action::Select(selection) => self.worker.send(Request::WorkPatch {
+            Action::Select(selection) => self.tab_mut().worker.send(Request::WorkPatch {
                 path: selection.path,
                 staged: selection.side == Side::Staged,
             }),
-            Action::Refresh => self.worker.send(Request::Status),
+            Action::Refresh => self.tab_mut().worker.send(Request::Status),
         }
     }
 
@@ -595,9 +645,9 @@ impl App {
                 // touches no repository that is open, so it must not be held
                 // off by, or hold off, anything happening in one.
                 self.cloning.state = clone::State::Running(None);
-                self.worker.send(Request::Clone { url, into });
+                self.tab_mut().worker.send(Request::Clone { url, into });
             }
-            clone::Action::Cancel => self.worker.send(Request::CancelClone),
+            clone::Action::Cancel => self.tab_mut().worker.send(Request::CancelClone),
             clone::Action::Open(path) => {
                 self.cloning.state = clone::State::Idle;
                 self.view = View::History;
@@ -622,12 +672,12 @@ impl App {
     /// Act on what the Conflicts screen reported the user did.
     fn act_on_conflict(&mut self, action: conflicts::Action) {
         match action {
-            conflicts::Action::Select(path) => self.worker.send(Request::Conflict(path)),
+            conflicts::Action::Select(path) => self.tab_mut().worker.send(Request::Conflict(path)),
             conflicts::Action::Resolve { path, takes } => {
                 // The screen holds the parse; the worker holds the repository.
                 // Sending the parse along is what lets a choice still be
                 // changed after it has been written.
-                let Some(Some(file)) = self.conflicts.file.clone() else {
+                let Some(Some(file)) = self.tab().conflicts.file.clone() else {
                     return;
                 };
                 self.write(Write::Resolve {
@@ -641,43 +691,48 @@ impl App {
             }
             conflicts::Action::Abort => self.write(Write::Abort),
             conflicts::Action::Resume => self.write(Write::Resume),
-            conflicts::Action::Refresh => self.worker.send(Request::Status),
+            conflicts::Action::Refresh => self.tab_mut().worker.send(Request::Status),
         }
     }
 
     fn select(&mut self, row: usize) {
-        let Some(repo) = &self.repo else { return };
+        let tab = self.tab();
+        let Some(repo) = &tab.repo else { return };
         let Some(commit) = repo.commits.get(row) else {
             return;
         };
 
-        if self.selected == Some(row) {
+        if self.tab().selected == Some(row) {
             return;
         }
-        self.selected = Some(row);
-        self.detail = Detail {
-            commit: Some(commit.id),
+        let id = commit.id;
+        let tab = self.tab_mut();
+        tab.selected = Some(row);
+        tab.detail = Detail {
+            commit: Some(id),
             ..Default::default()
         };
-        self.diff_cache.clear();
-        self.worker.send(Request::Changes(commit.id));
+        tab.diff_cache.clear();
+        tab.worker.send(Request::Changes(id));
     }
 
     /// The commit `HEAD` is on, out of the history already loaded.
     fn head_commit(&self) -> Option<&Commit> {
-        let repo = self.repo.as_ref()?;
+        let repo = self.tab().repo.as_ref()?;
         let head = repo.head.target?;
         repo.commits.iter().find(|c| c.id == head)
     }
 
     fn select_file(&mut self, path: String) {
-        let Some(id) = self.detail.commit else { return };
+        let Some(id) = self.tab().detail.commit else {
+            return;
+        };
 
-        self.detail.diff = self.diff_cache.get(&path).cloned();
-        if self.detail.diff.is_none() {
-            self.worker.send(Request::Diff(id, path.clone()));
+        self.tab_mut().detail.diff = self.tab().diff_cache.get(&path).cloned();
+        if self.tab().detail.diff.is_none() {
+            self.tab_mut().worker.send(Request::Diff(id, path.clone()));
         }
-        self.detail.file = Some(path);
+        self.tab_mut().detail.file = Some(path);
     }
 }
 
@@ -712,7 +767,7 @@ impl eframe::App for App {
                         self.open(path);
                     }
 
-                    if let Some(repo) = &self.repo {
+                    if let Some(repo) = &self.tab().repo {
                         ui.add_space(space::SP_5);
                         ui.label(
                             RichText::new(repo.path.display().to_string())
@@ -738,11 +793,11 @@ impl eframe::App for App {
                         );
                     }
 
-                    if self.opening || self.busy {
+                    if self.tab().opening || self.tab().busy {
                         ui.add_space(space::SP_5);
                         ui.spinner();
                         ui.label(
-                            RichText::new(if self.opening {
+                            RichText::new(if self.tab().opening {
                                 "reading history…"
                             } else {
                                 "working…"
@@ -782,12 +837,12 @@ impl eframe::App for App {
                 });
             });
 
-        if let Some(error) = self.error.clone() {
+        if let Some(error) = self.tab().error.clone() {
             egui::Panel::top("error").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(error).color(p.danger));
                     if ui.small_button("dismiss").clicked() {
-                        self.error = None;
+                        self.tab_mut().error = None;
                     }
                 });
             });
@@ -809,7 +864,7 @@ impl eframe::App for App {
                 self.status_bar(ui);
             });
 
-        if self.view == View::History && self.selected.is_some() {
+        if self.view == View::History && self.tab().selected.is_some() {
             let mut close = false;
             // The same panel either way — only which edge it is docked to
             // changes, so there is one detail pane and not two that have to be
@@ -857,7 +912,7 @@ impl eframe::App for App {
                 }
             }
             if close {
-                self.selected = None;
+                self.tab_mut().selected = None;
             }
         }
 
@@ -866,13 +921,14 @@ impl eframe::App for App {
             .show(ui, |ui| match self.view {
                 View::History => {
                     let count = self
+                        .tab()
                         .repo
                         .as_ref()
                         .map(|r| r.commits.len())
                         .unwrap_or_default();
                     // Decided in the header, acted on after it: the body
                     // closure takes `self`, and a panel holds both at once.
-                    let mut scope = self.scope;
+                    let mut scope = self.tab().scope;
                     widgets::panel(
                         ui,
                         &p,
@@ -897,35 +953,41 @@ impl eframe::App for App {
                         },
                         |ui| self.graph_view(ui),
                     );
-                    if scope != self.scope {
+                    if scope != self.tab().scope {
                         self.set_scope(scope);
                     }
                 }
                 View::Changes => {
-                    let status = self.status.take();
-                    let committed = self.repo.as_ref().is_some_and(|r| r.head.target.is_some());
-                    let action = self
-                        .changes
-                        .ui(ui, &p, status.as_ref(), committed, self.busy);
-                    self.status = status;
+                    let tab = self.tab_mut();
+                    let status = tab.status.take();
+                    let committed = tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
+                    let busy = tab.busy;
+                    let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
+                    tab.status = status;
                     if let Some(action) = action {
                         self.act(action);
                     }
                 }
                 View::Conflicts => {
-                    let status = self.status.take();
-                    let state = self.in_progress.take();
-                    let action = self.conflicts.ui(
+                    // Copied out before the tab is borrowed: `Settings` is
+                    // `Copy`, and reading it through `self` mid-borrow is not.
+                    let (context, opens) =
+                        (self.settings.conflict_context, self.settings.conflict_view);
+                    let tab = self.tab_mut();
+                    let status = tab.status.take();
+                    let state = tab.in_progress.take();
+                    let busy = tab.busy;
+                    let action = tab.conflicts.ui(
                         ui,
                         &p,
                         status.as_ref(),
                         state.as_ref(),
-                        self.busy,
-                        self.settings.conflict_context,
-                        self.settings.conflict_view,
+                        busy,
+                        context,
+                        opens,
                     );
-                    self.status = status;
-                    self.in_progress = state;
+                    tab.status = status;
+                    tab.in_progress = state;
                     if let Some(action) = action {
                         self.act_on_conflict(action);
                     }
@@ -972,19 +1034,21 @@ impl App {
     fn view_switch(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         let pending = self
+            .tab()
             .status
             .as_ref()
             .map(|s| s.entries.len())
             .unwrap_or_default();
 
         let conflicted = self
+            .tab()
             .status
             .as_ref()
             .map(|s| s.conflicts().count())
             .unwrap_or_default();
         // The screen only exists while there is something on it, or something
         // to get out of: an empty Conflicts tab is a tab that never applies.
-        let stopped = conflicted > 0 || self.in_progress.is_some();
+        let stopped = conflicted > 0 || self.tab().in_progress.is_some();
 
         ui.add_space(space::SP_3);
         // Icon, label and a count in a pill, as `AppShell.jsx` draws them —
@@ -1011,7 +1075,7 @@ impl App {
                 // The working tree moves under the app while it is not looking,
                 // so refresh on the way in rather than trusting what is held.
                 if view != View::History {
-                    self.worker.send(Request::Status);
+                    self.tab_mut().worker.send(Request::Status);
                 }
             }
         }
@@ -1027,7 +1091,7 @@ impl App {
         // size itself collapses to about half this, eliding every branch name.
         ui.set_min_width(chrome::SIDEBAR_W);
 
-        if self.repo.is_none() {
+        if self.tab().repo.is_none() {
             ui.add_space(space::SP_4);
             ui.label(
                 RichText::new("No repository open.")
@@ -1039,7 +1103,8 @@ impl App {
 
         self.view_switch(ui);
 
-        let Some(repo) = &self.repo else {
+        let tab = self.tab();
+        let Some(repo) = &tab.repo else {
             return;
         };
 
@@ -1081,7 +1146,7 @@ impl App {
                                 .on_hover_text("New branch")
                                 .clicked()
                             {
-                                self.naming_branch = Some(String::new());
+                                self.tab_mut().naming_branch = Some(String::new());
                             }
                         });
                     }
@@ -1162,11 +1227,11 @@ impl App {
     /// The design system's pinned card at the foot of the sidebar: how much is
     /// put away, and the way in to it.
     fn stash_card(&mut self, ui: &mut egui::Ui) {
-        if self.repo.is_none() {
+        if self.tab().repo.is_none() {
             return;
         }
         let p = self.palette;
-        let n = self.stashes.len();
+        let n = self.tab().stashes.len();
 
         // Pushed to the bottom of the panel rather than left to follow the
         // branch list, which is what "pinned" means and what stops it drifting
@@ -1199,7 +1264,7 @@ impl App {
                     p.fg_muted,
                 );
                 if hit.on_hover_text("What has been put aside").clicked() {
-                    self.showing_stashes = true;
+                    self.tab_mut().showing_stashes = true;
                 }
             });
         });
@@ -1207,7 +1272,7 @@ impl App {
         // The shortcut the design system puts on the card. Command on macOS,
         // Ctrl elsewhere, which is what egui's `command` already means.
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-            self.showing_stashes = true;
+            self.tab_mut().showing_stashes = true;
         }
     }
 
@@ -1220,11 +1285,11 @@ impl App {
     /// the toolbar's buttons resolve, so the palette can never send a push
     /// somewhere the button beside it would not have.
     fn remote_target(&self) -> Option<(String, String)> {
-        let repo = self.repo.as_ref()?;
+        let repo = self.tab().repo.as_ref()?;
         let remote = acting_on(
             &repo.remotes,
             repo.default_remote.as_deref(),
-            self.chosen_remote.as_deref(),
+            self.tab().chosen_remote.as_deref(),
         )?
         .to_owned();
         Some((remote, repo.head.branch.clone()?))
@@ -1327,7 +1392,7 @@ impl App {
 
         // Last, and one per branch: this is the reason a palette beats the
         // sidebar on a repository with sixty of them.
-        if let Some(repo) = &self.repo {
+        if let Some(repo) = &self.tab().repo {
             let head = repo.head.branch.as_deref();
             for entry in repo
                 .refs
@@ -1366,8 +1431,8 @@ impl App {
                 }
             }
             commands::Action::Refresh => {
-                self.worker.send(Request::Reload);
-                self.worker.send(Request::Status);
+                self.tab_mut().worker.send(Request::Reload);
+                self.tab_mut().worker.send(Request::Status);
             }
             commands::Action::Fetch => {
                 if let Some((remote, _)) = self.remote_target() {
@@ -1388,10 +1453,10 @@ impl App {
                     });
                 }
             }
-            commands::Action::NewBranch => self.naming_branch = Some(String::new()),
+            commands::Action::NewBranch => self.tab_mut().naming_branch = Some(String::new()),
             commands::Action::Checkout(name) => self.write(Write::Checkout(name)),
-            commands::Action::Stashes => self.showing_stashes = true,
-            commands::Action::Stash => self.stashing = Some((String::new(), false)),
+            commands::Action::Stashes => self.tab_mut().showing_stashes = true,
+            commands::Action::Stash => self.tab_mut().stashing = Some((String::new(), false)),
             commands::Action::ToggleTheme => self.set_theme(ctx, self.theme.toggled()),
             commands::Action::Find => {
                 self.view = View::History;
@@ -1497,13 +1562,14 @@ impl App {
 
     fn remote_buttons(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let Some(repo) = &self.repo else { return };
+        let tab = self.tab();
+        let Some(repo) = &tab.repo else { return };
         let remotes = repo.remotes.clone();
         let branch = repo.head.branch.clone();
         let remote = acting_on(
             &remotes,
             repo.default_remote.as_deref(),
-            self.chosen_remote.as_deref(),
+            self.tab().chosen_remote.as_deref(),
         )
         .map(str::to_owned);
 
@@ -1515,14 +1581,14 @@ impl App {
             .on_hover_text("Read the history and the working tree again")
             .clicked()
         {
-            self.worker.send(Request::Reload);
-            self.worker.send(Request::Status);
+            self.tab_mut().worker.send(Request::Reload);
+            self.tab_mut().worker.send(Request::Status);
         }
 
         // Both are needed to push or pull: a detached HEAD has no branch to
         // name, and without a remote there is nowhere to send it.
         let against = remote.clone().zip(branch.clone());
-        let enabled = against.is_some() && !self.busy;
+        let enabled = against.is_some() && !self.tab().busy;
         let at = |verb: &str| match (&remote, &branch) {
             (Some(remote), Some(branch)) => format!("{verb} {branch} — {remote}"),
             _ => format!("{verb} — nothing to {} against", verb.to_lowercase()),
@@ -1625,7 +1691,7 @@ impl App {
                         .selectable_label(remote == acting_on, name(remote))
                         .clicked()
                     {
-                        self.chosen_remote = Some(remote.clone());
+                        self.tab_mut().chosen_remote = Some(remote.clone());
                     }
                 }
             })
@@ -1640,12 +1706,12 @@ impl App {
     /// second kind of "current row" to tell apart from the selection.
     fn search_box(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let Some(count) = self.repo.as_ref().map(|repo| repo.commits.len()) else {
+        let Some(count) = self.tab().repo.as_ref().map(|repo| repo.commits.len()) else {
             return;
         };
 
         let mut jump = None;
-        let has_matches = self.search.hits() > 0;
+        let has_matches = self.tab().search.hits() > 0;
 
         // The enclosing layout runs right to left, so these are added in the
         // reverse of how they are read: arrows, count, box.
@@ -1660,17 +1726,17 @@ impl App {
             .on_hover_text("Next match  ·  Enter")
             .clicked()
         {
-            jump = self.search.step(true);
+            jump = self.tab_mut().search.step(true);
         }
         if ui
             .add_enabled(has_matches, arrow("↑"))
             .on_hover_text("Previous match  ·  Shift+Enter")
             .clicked()
         {
-            jump = self.search.step(false);
+            jump = self.tab_mut().search.step(false);
         }
 
-        let label = self.search.label();
+        let label = self.tab().search.label();
         if !label.is_empty() {
             ui.label(
                 RichText::new(label)
@@ -1683,7 +1749,7 @@ impl App {
         // says how many commits that actually is rather than implying the
         // whole repository.
         let field = ui.add(
-            egui::TextEdit::singleline(&mut self.search.query)
+            egui::TextEdit::singleline(&mut self.tabs[self.current].search.query)
                 // Named rather than left to the automatic id, which counts the
                 // widgets added before it: the count beside the box only
                 // exists once something matches, so the first keystroke would
@@ -1740,10 +1806,10 @@ impl App {
                 )
             });
             if escaped {
-                self.search.clear();
+                self.tab_mut().search.clear();
                 rerun = true;
             } else if let Some(back) = entered {
-                jump = self.search.step(!back);
+                jump = self.tab_mut().search.step(!back);
                 // Handed straight back, so a run of matches can be walked with
                 // Enter alone rather than clicking into the box between each.
                 field.request_focus();
@@ -1751,17 +1817,19 @@ impl App {
         }
 
         if rerun {
-            if let Some(repo) = &self.repo {
-                self.search.run(&repo.commits);
+            let tab = self.tab_mut();
+            if let Some(repo) = &tab.repo {
+                let commits = repo.commits.clone();
+                tab.search.run(&commits);
             }
             // Typing lands on a match as it is typed, as a find-in-page does;
             // Enter is then for the *next* one.
-            jump = self.search.current();
+            jump = self.tab_mut().search.current();
         }
 
         if let Some(row) = jump {
             self.select(row);
-            self.scroll_to = Some(row);
+            self.tab_mut().scroll_to = Some(row);
         }
     }
 
@@ -1774,7 +1842,7 @@ impl App {
     /// are the two that need a word first, and they are the two with a dialog.
     fn commit_actions(&mut self, ui: &mut egui::Ui, id: ObjectId) {
         let p = self.palette;
-        let ready = !self.busy;
+        let ready = !self.tab().busy;
         let mut write = None;
         let mut copied = false;
 
@@ -1839,7 +1907,7 @@ impl App {
             .on_hover_text("Give this commit a name")
             .clicked()
             {
-                self.tagging = Some(Tagging {
+                self.tab_mut().tagging = Some(Tagging {
                     target: id,
                     name: String::new(),
                     message: String::new(),
@@ -1858,7 +1926,7 @@ impl App {
             .on_hover_text("Move the current branch back to this commit")
             .clicked()
             {
-                self.resetting = Some(id);
+                self.tab_mut().resetting = Some(id);
             }
 
             if widgets::button(
@@ -1881,7 +1949,7 @@ impl App {
         });
 
         if copied {
-            self.note = Some(format!("Copied {}", short_hash(&id)));
+            self.tab_mut().note = Some(format!("Copied {}", short_hash(&id)));
         }
         if let Some(write) = write {
             self.write(write);
@@ -1894,7 +1962,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.add_space(space::SP_5);
 
-            if let Some(repo) = &self.repo {
+            if let Some(repo) = &self.tab().repo {
                 ui.label(
                     RichText::new(repo.head.branch.as_deref().unwrap_or("detached HEAD"))
                         .font(style::mono(text::FS_11))
@@ -1907,7 +1975,7 @@ impl App {
                 );
             }
 
-            if let Some(status) = &self.status {
+            if let Some(status) = &self.tab().status {
                 let staged = status.staged().count();
                 let unstaged = status.unstaged().count();
                 ui.label(
@@ -1943,7 +2011,7 @@ impl App {
                     self.commands.open();
                 }
 
-                if let Some(note) = &self.note {
+                if let Some(note) = &self.tab().note {
                     ui.add_space(space::SP_5);
                     ui.label(
                         RichText::new(note)
@@ -1956,15 +2024,16 @@ impl App {
     }
 
     fn new_branch_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(mut name) = self.naming_branch.clone() else {
+        let Some(mut name) = self.tab().naming_branch.clone() else {
             return;
         };
         let p = self.palette;
         // Branching from what is selected is what the graph is for; with
         // nothing selected, HEAD is the only sensible default.
         let start = self
+            .tab()
             .selected
-            .and_then(|row| self.repo.as_ref()?.commits.get(row))
+            .and_then(|row| self.tab().repo.as_ref()?.commits.get(row))
             .map(|commit| commit.id.to_string());
 
         let mut close = false;
@@ -2034,9 +2103,9 @@ impl App {
         });
 
         if close || modal.should_close() {
-            self.naming_branch = None;
+            self.tab_mut().naming_branch = None;
         } else {
-            self.naming_branch = Some(name);
+            self.tab_mut().naming_branch = Some(name);
         }
     }
 
@@ -2047,7 +2116,7 @@ impl App {
     /// name is a bare pointer. The dialog says which is about to happen rather
     /// than offering the choice as a switch, because the message is the choice.
     fn tag_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(mut tagging) = self.tagging.take() else {
+        let Some(mut tagging) = self.tab_mut().tagging.take() else {
             return;
         };
         let p = self.palette;
@@ -2138,7 +2207,7 @@ impl App {
         });
 
         if !close && !modal.should_close() {
-            self.tagging = Some(tagging);
+            self.tab_mut().tagging = Some(tagging);
         }
     }
 
@@ -2151,7 +2220,9 @@ impl App {
     /// drawn as the destructive one because it is the only one of the three
     /// that loses work.
     fn reset_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.resetting else { return };
+        let Some(id) = self.tab().resetting else {
+            return;
+        };
         let p = self.palette;
         let mut close = false;
 
@@ -2241,13 +2312,14 @@ impl App {
         });
 
         if close || modal.should_close() {
-            self.resetting = None;
+            self.tab_mut().resetting = None;
         }
     }
 
     /// What the checked-out branch is called, for a sentence about it.
     fn branch_name(&self) -> String {
-        self.repo
+        self.tab()
+            .repo
             .as_ref()
             .and_then(|repo| repo.head.branch.clone())
             .unwrap_or_else(|| "HEAD".to_owned())
@@ -2260,7 +2332,7 @@ impl App {
     /// dialog is a real answer — the fetch already happened and nothing else
     /// has, so walking away leaves the repository exactly where it was.
     fn diverged_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(diverged) = &self.diverged else {
+        let Some(diverged) = &self.tab().diverged else {
             return;
         };
         let p = self.palette;
@@ -2346,7 +2418,7 @@ impl App {
             close = true;
         }
         if close || modal.should_close() {
-            self.diverged = None;
+            self.tab_mut().diverged = None;
         }
     }
 
@@ -2358,7 +2430,7 @@ impl App {
     fn stash_dialogs(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
 
-        if let Some((mut message, mut untracked)) = self.stashing.clone() {
+        if let Some((mut message, mut untracked)) = self.tab().stashing.clone() {
             let mut close = false;
             let modal = egui::Modal::new(egui::Id::new("stash-push")).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
@@ -2423,13 +2495,13 @@ impl App {
             });
 
             if close || modal.should_close() {
-                self.stashing = None;
+                self.tab_mut().stashing = None;
             } else {
-                self.stashing = Some((message, untracked));
+                self.tab_mut().stashing = Some((message, untracked));
             }
         }
 
-        if !self.showing_stashes {
+        if !self.tab().showing_stashes {
             return;
         }
         let mut close = false;
@@ -2444,7 +2516,7 @@ impl App {
             );
             ui.add_space(space::SP_3);
 
-            if self.stashes.is_empty() {
+            if self.tab().stashes.is_empty() {
                 ui.label(
                     RichText::new("Nothing is put away.")
                         .font(style::ui(text::FS_12))
@@ -2452,7 +2524,7 @@ impl App {
                 );
             }
 
-            for stash in &self.stashes {
+            for stash in &self.tab().stashes {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("stash@{{{}}}", stash.index))
@@ -2475,7 +2547,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let small = |ui: &mut egui::Ui, label: &str| {
                             ui.add_enabled(
-                                !self.busy,
+                                !self.tab().busy,
                                 egui::Button::new(
                                     RichText::new(label).font(style::ui(text::FS_11)),
                                 ),
@@ -2537,12 +2609,25 @@ impl App {
             close = true;
         }
         if close || modal.should_close() {
-            self.showing_stashes = false;
+            self.tab_mut().showing_stashes = false;
         }
     }
 
     fn graph_view(&mut self, ui: &mut egui::Ui) {
-        let Some(repo) = &self.repo else {
+        // Taken before the repository is borrowed. It is read once per frame
+        // and cleared, and reading it later would mean holding a mutable
+        // borrow of the tab across the whole of the painting below.
+        let scroll_to = self.tab_mut().scroll_to.take();
+
+        // Bound once, and everything the painting below needs is read off it
+        // here. The closure then captures these rather than `self`, which is
+        // what lets the history be borrowed while a row is drawn.
+        let tab = self.tab();
+        let selected_row = tab.selected;
+        let search = &tab.search;
+        let searching = search.is_active();
+
+        let Some(repo) = &tab.repo else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("Open a repository to see its history.").weak());
             });
@@ -2568,7 +2653,7 @@ impl App {
         let mut area = egui::ScrollArea::vertical().auto_shrink([false; 2]);
         // A match stepped to is usually nowhere near the window; put it in the
         // middle rather than at an edge, so what surrounds it is readable too.
-        if let Some(row) = self.scroll_to.take() {
+        if let Some(row) = scroll_to {
             area =
                 area.vertical_scroll_offset((m.row_y(row) - ui.available_height() / 2.0).max(0.0));
         }
@@ -2631,14 +2716,14 @@ impl App {
                     continue;
                 };
                 let y = m.row_y(i) + origin.y;
-                let selected = self.selected == Some(i);
+                let selected = selected_row == Some(i);
 
                 // A row the search does not match fades; it does not go
                 // away. Filtering the list would mean laying the graph out
                 // again over a subset, where a commit whose parent had
                 // been filtered out comes back a root — and the picture is
                 // the whole point of this list.
-                let faded = self.search.is_active() && !self.search.is_hit(i);
+                let faded = searching && !search.is_hit(i);
                 let fade = |c: Color32| if faded { c.gamma_multiply(FADED) } else { c };
                 let rect = egui::Rect::from_min_size(
                     pos2(top.x, y - m.row_height / 2.0),
@@ -2755,8 +2840,14 @@ impl App {
     }
 
     fn detail_pane(&mut self, ui: &mut egui::Ui) {
-        let Some(repo) = &self.repo else { return };
-        let Some(commit) = self.selected.and_then(|i| repo.commits.get(i)).cloned() else {
+        let tab = self.tab();
+        let Some(repo) = &tab.repo else { return };
+        let Some(commit) = self
+            .tab()
+            .selected
+            .and_then(|i| repo.commits.get(i))
+            .cloned()
+        else {
             return;
         };
 
@@ -2809,7 +2900,7 @@ impl App {
         ui.add_space(space::SP_4);
         ui.separator();
 
-        let Some(changes) = self.detail.changes.clone() else {
+        let Some(changes) = self.tab().detail.changes.clone() else {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
@@ -2847,7 +2938,7 @@ impl App {
                                 ChangeKind::Modified => ("~", p.info),
                                 ChangeKind::Renamed { .. } => (">", p.warning),
                             };
-                            let selected = self.detail.file.as_deref() == Some(&change.path);
+                            let selected = self.tab().detail.file.as_deref() == Some(&change.path);
 
                             // Painted rather than laid out, for the same reason
                             // the Changes screen paints its rows: a path has to
@@ -2918,7 +3009,7 @@ impl App {
                 });
 
             ui.separator();
-            match &self.detail.diff {
+            match &self.tab().detail.diff {
                 Some(d) => diff::view(ui, &p, "commit-diff", d),
                 None => diff::spinner(ui, &p, "reading diff…"),
             }
