@@ -9,6 +9,30 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **A command palette**, on <kbd>Ctrl</kbd><kbd>K</kbd>. The design system names
+  it once — a `Command palette ⌘K` hint in the status bar — and specifies
+  nothing else about it, so the shape is this port's.
+  - **Matching is by subsequence, not substring**, which is the thing a palette
+    is for: `gth` finds *Go to History*. Subsequence matching alone matches far
+    too much, so the ranking does the real work — a character landing at the
+    start of a word scores most, one following the last match nearly as much,
+    and matching early breaks the tie. That is why `fe` finds *Fetch* before
+    *Refresh*, and `nb` finds *New branch…* before *Number*.
+  - **Every local branch is in it**, which is the reason a palette beats the
+    sidebar on a repository with sixty of them. The group is matched too, so
+    `branch` finds all of them — at a discount, so it does not bury
+    *New branch…* under every checkout.
+  - Fetch, pull, push, refresh, stash, the five screens, the three history
+    scopes, the theme and the search box are all reachable by name. Every one
+    routes to the same call the control on screen makes, so there is one path
+    to each and not two to keep agreeing.
+  - <kbd>↑</kbd><kbd>↓</kbd> move and wrap, <kbd>↵</kbd> runs, <kbd>Esc</kbd>
+    closes. The keyboard's row is filled and the pointer's is not, so moving
+    the mouse across the list never makes it unclear what <kbd>↵</kbd> would
+    run.
+  - The status bar carries the hint, which is the only way anybody finds out
+    the shortcut exists — and clicking it opens the palette too.
+
 - **`All / Local / Remote` over the history**, the segmented control the design
   system puts in the History panel's header. The title says how much is showing
   — `History · 1,204 shown` — which is now a fact rather than decoration.

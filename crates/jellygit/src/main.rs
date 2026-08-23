@@ -2,6 +2,7 @@
 
 mod app;
 mod clone;
+mod commands;
 mod commit;
 mod conflicts;
 mod diff;

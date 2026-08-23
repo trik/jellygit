@@ -10,6 +10,7 @@ use jg_git::{
 };
 
 use crate::clone::{self, CloneScreen};
+use crate::commands::{self, Command, Commands, Scoped, Screen};
 use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
@@ -168,6 +169,11 @@ pub struct App {
     /// picker, this lasts as long as the window. A view narrowed three days ago
     /// and forgotten is a repository that looks like it has lost commits.
     scope: Scope,
+    /// The command palette, on Ctrl+K.
+    commands: Commands,
+    /// Set when something other than the search box itself asked it to take
+    /// focus. Read and cleared by the toolbar on the next frame.
+    focus_search: bool,
     detail: Detail,
     metrics: Metrics,
     /// Diffs already fetched for the selected commit, so that clicking back and
@@ -255,6 +261,8 @@ impl App {
             search: Search::default(),
             scroll_to: None,
             scope: Scope::default(),
+            commands: Commands::default(),
+            focus_search: false,
             detail: Detail::default(),
             metrics: Metrics {
                 row_height: settings.density.row_height(),
@@ -941,6 +949,16 @@ impl eframe::App for App {
                 }
             });
 
+        // `consume_key` rather than `i.modifiers`: a frame carries every event
+        // since the last one, so a briefly-held Ctrl is already back up by the
+        // time the frame's modifier state is looked at.
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
+            self.commands.open();
+        }
+        self.command_palette(ui);
         self.new_branch_dialog(ui);
         self.tag_dialog(ui);
         self.reset_dialog(ui);
@@ -1198,6 +1216,285 @@ impl App {
     /// Which one that is only becomes a question worth putting on screen once a
     /// repository has more than one; with a single remote the picker would be a
     /// control with nothing to pick, so the name goes on the tooltips instead.
+    /// Which remote and branch the three remote commands act on: exactly what
+    /// the toolbar's buttons resolve, so the palette can never send a push
+    /// somewhere the button beside it would not have.
+    fn remote_target(&self) -> Option<(String, String)> {
+        let repo = self.repo.as_ref()?;
+        let remote = acting_on(
+            &repo.remotes,
+            repo.default_remote.as_deref(),
+            self.chosen_remote.as_deref(),
+        )?
+        .to_owned();
+        Some((remote, repo.head.branch.clone()?))
+    }
+
+    /// Everything the palette can do, in the order an empty query lists them.
+    ///
+    /// Rebuilt every frame it is open rather than held: half of it is the
+    /// branch list, which a fetch can change under the window, and a palette
+    /// offering to check out a branch that has been deleted is worse than one
+    /// that is a frame late.
+    fn command_list(&self) -> Vec<Command> {
+        let mut out = Vec::new();
+        let mut add = |label: String, group, shortcut, action| {
+            out.push(Command {
+                label,
+                group,
+                shortcut,
+                action,
+            })
+        };
+
+        // The things that move commits first: they are what somebody reaches
+        // for the keyboard to do.
+        add("Fetch".into(), "Remote", None, commands::Action::Fetch);
+        add("Pull".into(), "Remote", None, commands::Action::Pull);
+        add("Push".into(), "Remote", None, commands::Action::Push);
+        add(
+            "Refresh".into(),
+            "Repository",
+            None,
+            commands::Action::Refresh,
+        );
+
+        add(
+            "New branch…".into(),
+            "Repository",
+            None,
+            commands::Action::NewBranch,
+        );
+        add(
+            "Stash changes…".into(),
+            "Repository",
+            None,
+            commands::Action::Stash,
+        );
+        add(
+            "Stashes".into(),
+            "Repository",
+            Some("Ctrl+S"),
+            commands::Action::Stashes,
+        );
+        add(
+            "Open repository…".into(),
+            "Repository",
+            Some("Ctrl+O"),
+            commands::Action::Open,
+        );
+
+        add(
+            "Find a commit".into(),
+            "History",
+            Some("Ctrl+F"),
+            commands::Action::Find,
+        );
+        for (label, scope) in [
+            ("All", Scoped::All),
+            ("Local", Scoped::Local),
+            ("Remote", Scoped::Remote),
+        ] {
+            add(
+                format!("Show {label}"),
+                "History",
+                None,
+                commands::Action::Scope(scope),
+            );
+        }
+
+        for (screen, label) in [
+            (Screen::History, "History"),
+            (Screen::Changes, "Changes"),
+            (Screen::Conflicts, "Conflicts"),
+            (Screen::Clone, "Clone"),
+            (Screen::Settings, "Settings"),
+        ] {
+            add(
+                format!("Go to {label}"),
+                "Screen",
+                None,
+                commands::Action::Go(screen),
+            );
+        }
+
+        add(
+            format!("Switch to the {} theme", self.theme.toggled().label()),
+            "Appearance",
+            None,
+            commands::Action::ToggleTheme,
+        );
+
+        // Last, and one per branch: this is the reason a palette beats the
+        // sidebar on a repository with sixty of them.
+        if let Some(repo) = &self.repo {
+            let head = repo.head.branch.as_deref();
+            for entry in repo
+                .refs
+                .iter()
+                .filter(|r| r.kind == RefKind::LocalBranch && Some(r.name.as_str()) != head)
+            {
+                add(
+                    entry.name.clone(),
+                    "Check out branch",
+                    None,
+                    commands::Action::Checkout(entry.name.clone()),
+                );
+            }
+        }
+
+        out
+    }
+
+    /// Do what a command says. Every arm routes to the same call the control
+    /// on screen would make, so there is one path to each of these and not two
+    /// that have to be kept agreeing.
+    fn run_command(&mut self, ctx: &egui::Context, action: commands::Action) {
+        match action {
+            commands::Action::Go(screen) => {
+                self.view = match screen {
+                    Screen::History => View::History,
+                    Screen::Changes => View::Changes,
+                    Screen::Conflicts => View::Conflicts,
+                    Screen::Clone => View::Clone,
+                    Screen::Settings => View::Settings,
+                }
+            }
+            commands::Action::Open => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.open(path);
+                }
+            }
+            commands::Action::Refresh => {
+                self.worker.send(Request::Reload);
+                self.worker.send(Request::Status);
+            }
+            commands::Action::Fetch => {
+                if let Some((remote, _)) = self.remote_target() {
+                    self.write(Write::Fetch(remote));
+                }
+            }
+            commands::Action::Pull => {
+                if let Some((remote, branch)) = self.remote_target() {
+                    self.write(Write::Pull { remote, branch });
+                }
+            }
+            commands::Action::Push => {
+                if let Some((remote, branch)) = self.remote_target() {
+                    self.write(Write::Push {
+                        remote,
+                        branch,
+                        set_upstream: true,
+                    });
+                }
+            }
+            commands::Action::NewBranch => self.naming_branch = Some(String::new()),
+            commands::Action::Checkout(name) => self.write(Write::Checkout(name)),
+            commands::Action::Stashes => self.showing_stashes = true,
+            commands::Action::Stash => self.stashing = Some((String::new(), false)),
+            commands::Action::ToggleTheme => self.set_theme(ctx, self.theme.toggled()),
+            commands::Action::Find => {
+                self.view = View::History;
+                // The box is drawn by the toolbar, not from here, so this asks
+                // it to take focus on the next frame — the same thing Ctrl+F
+                // does once it is on screen.
+                self.focus_search = true;
+            }
+            commands::Action::Scope(scope) => {
+                self.view = View::History;
+                self.set_scope(match scope {
+                    Scoped::All => Scope::All,
+                    Scoped::Local => Scope::Local,
+                    Scoped::Remote => Scope::Remote,
+                });
+            }
+        }
+    }
+
+    /// The command palette. The design system names it in the status bar and
+    /// specifies nothing else about it, so this is a modal in the same idiom as
+    /// the app's other dialogs: a box to type in, a list, and the keyboard.
+    fn command_palette(&mut self, ui: &mut egui::Ui) {
+        if !self.commands.open {
+            return;
+        }
+        let p = self.palette;
+        let commands = self.command_list();
+        let found = commands::matching(&commands, &self.commands.query);
+        self.commands.clamp(found.len());
+
+        let mut chosen = None;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("command-palette")).show(ui.ctx(), |ui| {
+            ui.set_width(PALETTE_W);
+
+            let box_ = ui.add(
+                egui::TextEdit::singleline(&mut self.commands.query)
+                    // The list above it grows and shrinks as the query
+                    // narrows, which renumbers an automatic id and drops focus
+                    // after one character.
+                    .id_salt("command-palette-query")
+                    .desired_width(f32::INFINITY)
+                    .font(style::ui(text::FS_15))
+                    .hint_text("Type a command"),
+            );
+            // Asked once, on the frame it opens. Every frame is what made the
+            // tag dialog's second field impossible to type into.
+            if !self.commands.focused {
+                box_.request_focus();
+                self.commands.focused = true;
+            }
+            if box_.changed() {
+                self.commands.at = 0;
+            }
+
+            ui.add_space(space::SP_3);
+            egui::ScrollArea::vertical()
+                .max_height(PALETTE_H)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if found.is_empty() {
+                        ui.add_space(space::SP_4);
+                        ui.label(
+                            RichText::new("Nothing matches.")
+                                .font(style::ui(text::FS_12))
+                                .color(p.fg_muted),
+                        );
+                    }
+                    for (n, command) in found.iter().enumerate() {
+                        if palette_row(ui, &p, command, n == self.commands.at) {
+                            chosen = Some(command.action.clone());
+                        }
+                    }
+                });
+        });
+
+        // Read off the events rather than off `i.modifiers`: a frame carries
+        // every event since the last one, and the key may already be back up.
+        ui.ctx().input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                self.commands.step(1, found.len());
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                self.commands.step(-1, found.len());
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                chosen = found.get(self.commands.at).map(|c| c.action.clone());
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                close = true;
+            }
+        });
+
+        if let Some(action) = chosen {
+            self.commands.close();
+            self.run_command(ui.ctx(), action);
+        } else if close || modal.should_close() {
+            self.commands.close();
+        }
+    }
+
     fn remote_buttons(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         let Some(repo) = &self.repo else { return };
@@ -1413,7 +1710,9 @@ impl App {
             ui.allocate_exact_size(egui::Vec2::splat(icons::size::ROW), egui::Sense::hover());
         icons::image(Icon::Search, icons::size::ROW, p.fg_muted).paint_at(ui, glyph.0);
 
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            || std::mem::take(&mut self.focus_search)
+        {
             field.request_focus();
         }
 
@@ -1627,7 +1926,25 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(space::SP_5);
+                // The one place the design system mentions the palette at all,
+                // and the only way anybody finds out the shortcut exists.
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("Command palette  Ctrl+K")
+                                .font(style::ui(text::FS_11))
+                                .color(p.fg_muted),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text("Everything jellygit can do, by name")
+                    .clicked()
+                {
+                    self.commands.open();
+                }
+
                 if let Some(note) = &self.note {
+                    ui.add_space(space::SP_5);
                     ui.label(
                         RichText::new(note)
                             .font(style::ui(text::FS_11))
@@ -2629,6 +2946,12 @@ const AVATAR: f32 = 16.0;
 /// The search box, at the width the design system's `HistoryScreen` gives it.
 const SEARCH_W: f32 = 230.0;
 
+/// The command palette's box, and how much of its list is on screen before it
+/// scrolls. Wide enough for a branch name and its group side by side; tall
+/// enough that the list reads as a list rather than as three suggestions.
+const PALETTE_W: f32 = 520.0;
+const PALETTE_H: f32 = 320.0;
+
 /// How far a row that a search does not match is taken down. Enough that the
 /// matches stand out at a glance, not so far that the history around them
 /// stops being readable — the rows in between are the context a match is read
@@ -2637,6 +2960,62 @@ const FADED: f32 = 0.35;
 
 /// The space the design system leaves around its panels: 8px of it, so a panel
 /// reads as a card on the application background rather than as the window.
+/// One row of the command palette: the label, its group, and the shortcut that
+/// does the same thing. Returns `true` when it was run.
+fn palette_row(ui: &mut egui::Ui, p: &Palette, command: &Command, current: bool) -> bool {
+    const ROW_H: f32 = 30.0;
+
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::click());
+
+    // The keyboard's row is filled and the pointer's is not, so moving the
+    // mouse across the list does not make it unclear which Enter would run.
+    if current {
+        ui.painter().rect_filled(rect, radius::XS, p.bg_selected);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+            0,
+            p.accent,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius::XS, p.bg_hover);
+    }
+
+    let painter = ui.painter();
+    let middle = rect.center().y;
+    let end = painter
+        .text(
+            pos2(rect.min.x + space::SP_4, middle),
+            egui::Align2::LEFT_CENTER,
+            &command.label,
+            style::ui(text::FS_13),
+            if current {
+                p.fg_primary
+            } else {
+                p.fg_secondary
+            },
+        )
+        .right();
+    painter.text(
+        pos2(end + space::SP_4, middle),
+        egui::Align2::LEFT_CENTER,
+        command.group,
+        style::ui(text::FS_11),
+        p.fg_muted,
+    );
+    if let Some(shortcut) = command.shortcut {
+        painter.text(
+            pos2(rect.max.x - space::SP_4, middle),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            style::mono(text::FS_11),
+            p.fg_muted,
+        );
+    }
+
+    response.clicked()
+}
+
 fn gutter(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.bg_app)

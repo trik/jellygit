@@ -35,8 +35,11 @@ The history can be narrowed to `All`, `Local` or `Remote` — which changes the
 refs it is walked from, so what you get is a smaller true graph rather than a
 filtered one.
 
-Not yet: a command palette, and a self-updater — a build has to be replaced by
-hand.
+<kbd>Ctrl</kbd><kbd>K</kbd> opens a command palette over everything the app can
+do, local branches included, matched by subsequence — `gth` finds *Go to
+History*.
+
+Not yet: a self-updater — a build has to be replaced by hand.
 
 ### Performance
 
