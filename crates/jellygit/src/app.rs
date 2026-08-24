@@ -19,6 +19,7 @@ use crate::icons::{self, Icon};
 use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
+use crate::session::{self, Session};
 use crate::settings::{DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
@@ -155,6 +156,10 @@ struct Detail {
 /// the app has always had, rather than a separate case to write twice.
 struct Tab {
     worker: Worker,
+    /// What this tab was asked to open. Held apart from `repo` because the tab
+    /// bar has to have something to call itself while the repository is still
+    /// loading, and because the session is saved from these.
+    path: Option<PathBuf>,
     repo: Option<Loaded>,
     error: Option<String>,
     /// Set between asking to open a repository and the reply arriving.
@@ -168,6 +173,9 @@ struct Tab {
     /// only once one is actually written.
     committing: bool,
 
+    /// Which screen this repository is showing. Per tab, so a stopped merge
+    /// in one does not move you off the history you are reading in another.
+    view: View,
     selected: Option<usize>,
     /// Finding a commit in the history that is loaded. Marks rows rather than
     /// filtering them — see [`crate::search`].
@@ -225,12 +233,14 @@ impl Tab {
 
         Self {
             worker,
+            path: None,
             repo: None,
             error: None,
             opening: false,
             busy: false,
             note: None,
             committing: false,
+            view: View::default(),
             selected: None,
             search: Search::default(),
             scroll_to: None,
@@ -252,15 +262,27 @@ impl Tab {
             chosen_remote: None,
         }
     }
+    /// What the tab bar shows: the repository's folder name, or a word for the
+    /// empty state rather than a strip nobody can tell is clickable.
+    fn title(&self) -> String {
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            None => "No repository".to_owned(),
+        }
+    }
 }
 
 pub struct App {
+    /// Kept so a tab opened later can spawn a worker that wakes the window.
+    ctx: egui::Context,
     /// Never empty: closing the last one leaves an empty tab, which is the
     /// no-repository state rather than a fourth thing to handle.
     tabs: Vec<Tab>,
     current: usize,
 
-    view: View,
     /// The command palette, on Ctrl+K.
     commands: Commands,
     /// Set when something other than the search box itself asked it to take
@@ -304,17 +326,59 @@ impl App {
         // go through `App::open`.
         let mut recent = Recent::load();
 
-        let mut tab = Tab::new(&cc.egui_ctx, settings.options, settings.history_limit);
-        if let Some(path) = open {
-            recent.remember(&path);
+        // What was open last time, minus anything that has since stopped
+        // being a repository. Checked here rather than at save: a folder can
+        // be moved or deleted while jellygit is not running, which is exactly
+        // when a saved session goes stale.
+        let restored = Session::load().existing(|path| path.join(".git").exists());
+
+        let mut tabs: Vec<Tab> = Vec::new();
+        for path in &restored.paths {
+            let mut tab = Tab::new(&cc.egui_ctx, settings.options, settings.history_limit);
+            tab.path = Some(path.clone());
             tab.opening = true;
-            tab.worker.send(Request::Open(path));
+            // Every tab walks its own history on its own thread, so restoring
+            // four costs the slowest of the four rather than the sum.
+            tab.worker.send(Request::Open(path.clone()));
+            tabs.push(tab);
         }
 
+        // Named on the command line: its own tab, in front, whether or not the
+        // session already had it.
+        let mut current = restored.current;
+        if let Some(path) = open {
+            recent.remember(&path);
+            match tabs
+                .iter()
+                .position(|t| t.path.as_deref() == Some(path.as_path()))
+            {
+                Some(at) => current = at,
+                None => {
+                    let mut tab = Tab::new(&cc.egui_ctx, settings.options, settings.history_limit);
+                    tab.path = Some(path.clone());
+                    tab.opening = true;
+                    tab.worker.send(Request::Open(path));
+                    tabs.push(tab);
+                    current = tabs.len() - 1;
+                }
+            }
+        }
+
+        // Never empty: an empty tab is the no-repository state.
+        if tabs.is_empty() {
+            tabs.push(Tab::new(
+                &cc.egui_ctx,
+                settings.options,
+                settings.history_limit,
+            ));
+            current = 0;
+        }
+        let current = current.min(tabs.len() - 1);
+
         Self {
-            tabs: vec![tab],
-            current: 0,
-            view: View::default(),
+            ctx: cc.egui_ctx.clone(),
+            tabs,
+            current,
             commands: Commands::default(),
             focus_search: false,
             metrics: Metrics {
@@ -403,69 +467,275 @@ impl App {
         settings.save();
     }
 
+    /// Open `path`, in a new tab unless the one in front is still empty.
+    ///
+    /// A repository already open is brought forward rather than opened twice.
+    /// Two tabs on one repository would be two workers, two idea of the status
+    /// and two answers to "is this branch checked out" — and whichever the user
+    /// happened to be looking at would win.
     fn open(&mut self, path: PathBuf) {
-        self.tab_mut().opening = true;
-        self.tab_mut().error = None;
+        if let Some(at) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(&path))
+        {
+            self.focus(at);
+            return;
+        }
+
         // Remembered on the way in rather than once it loads: a path that
         // turns out not to be a repository is still one the user meant to go
         // back to, and the list is offered with no promise that every entry
         // still opens.
         self.recent.remember(&path);
-        self.tab_mut().worker.send(Request::Open(path));
+
+        // The empty tab is a slot to fill, not something to keep beside the
+        // repository that is about to replace it.
+        if self.tab().path.is_some() {
+            self.new_tab();
+        }
+
+        let tab = self.tab_mut();
+        tab.path = Some(path.clone());
+        tab.opening = true;
+        tab.error = None;
+        tab.worker.send(Request::Open(path));
+
+        self.save_session();
+    }
+
+    /// Add an empty tab and put it in front.
+    fn new_tab(&mut self) {
+        let tab = Tab::new(
+            &self.ctx,
+            self.settings.options,
+            self.settings.history_limit,
+        );
+        self.tabs.push(tab);
+        self.current = self.tabs.len() - 1;
+    }
+
+    fn focus(&mut self, at: usize) {
+        if at < self.tabs.len() && at != self.current {
+            self.current = at;
+            self.save_session();
+        }
+    }
+
+    /// Close the tab at `at`, leaving an empty one if it was the last.
+    ///
+    /// The worker goes with it: dropping the `Tab` drops its `Sender`, the
+    /// thread's `for request in requests` ends, and the thread finishes on its
+    /// own. Nothing has to be told to stop.
+    fn close_tab(&mut self, at: usize) {
+        if at >= self.tabs.len() {
+            return;
+        }
+        let count = self.tabs.len();
+        self.tabs.remove(at);
+        if self.tabs.is_empty() {
+            self.new_tab();
+        }
+        self.current = session::after_closing(count, self.current, at).min(self.tabs.len() - 1);
+        self.save_session();
+    }
+
+    /// The strip of open repositories, above the toolbar.
+    ///
+    /// The design system has no tabs — its sidebar carries a repo *chooser*,
+    /// which shows one repository at a time — so this is drawn in its idiom
+    /// rather than copied from it: the surface colour, a rule under, and the
+    /// active tab marked with the same accent rule the sidebar uses for the
+    /// row you are on.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = 30.0;
+        const MAX_W: f32 = 190.0;
+        let p = self.palette;
+
+        let mut focus = None;
+        let mut close = None;
+
+        ui.horizontal_centered(|ui| {
+            ui.add_space(space::SP_2);
+            for (at, tab) in self.tabs.iter().enumerate() {
+                let active = at == self.current;
+                let title = tab.title();
+
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(title.clone(), style::ui(text::FS_12), Color32::WHITE)
+                    .rect
+                    .width()
+                    .min(MAX_W);
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(
+                        width + space::SP_5 * 2.0 + icons::size::ROW + space::SP_4,
+                        H,
+                    ),
+                    egui::Sense::click(),
+                );
+
+                if active {
+                    ui.painter().rect_filled(rect, radius::SM, p.bg_app);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
+                        0,
+                        p.accent,
+                    );
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, radius::SM, p.bg_hover);
+                }
+
+                let fg = if active { p.fg_primary } else { p.fg_secondary };
+                let painter = ui.painter_at(rect);
+                painter.text(
+                    pos2(rect.min.x + space::SP_4, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &title,
+                    if active {
+                        style::medium(text::FS_12)
+                    } else {
+                        style::ui(text::FS_12)
+                    },
+                    fg,
+                );
+
+                // The close sits inside the tab and is hit-tested by position
+                // rather than being its own widget: a button nested in a
+                // clickable strip means two responses fighting over the click.
+                let shut = egui::Rect::from_center_size(
+                    pos2(
+                        rect.max.x - space::SP_4 - icons::size::REF / 2.0,
+                        rect.center().y,
+                    ),
+                    egui::Vec2::splat(icons::size::REF + 4.0),
+                );
+                if active || response.hovered() {
+                    icons::image(Icon::X, icons::size::REF, p.fg_muted).paint_at(ui, shut);
+                }
+
+                if response.clicked() {
+                    let on_the_cross = response
+                        .interact_pointer_pos()
+                        .is_some_and(|at| shut.contains(at));
+                    if on_the_cross {
+                        close = Some(at);
+                    } else {
+                        focus = Some(at);
+                    }
+                }
+                response.on_hover_text(match &tab.path {
+                    Some(path) => path.display().to_string(),
+                    None => "Nothing open in this tab".to_owned(),
+                });
+                ui.add_space(space::SP_1);
+            }
+
+            if widgets::icon_button(ui, &p, Icon::Plus, false)
+                .on_hover_text("Open another repository  ·  Ctrl+T")
+                .clicked()
+            {
+                self.pick_folder();
+            }
+        });
+
+        if let Some(at) = close {
+            self.close_tab(at);
+        } else if let Some(at) = focus {
+            self.focus(at);
+        }
+    }
+
+    /// Ask for a folder and open it. The one path into the file dialog, so the
+    /// toolbar, the palette and the tab bar cannot disagree about what happens.
+    fn pick_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            self.open(path);
+        }
+    }
+
+    /// Write down what is open, so it comes back next time.
+    fn save_session(&self) {
+        Session {
+            paths: self.tabs.iter().filter_map(|t| t.path.clone()).collect(),
+            // The index among the tabs that *have* a path, since those are the
+            // only ones written: an empty tab is not worth restoring.
+            current: self
+                .tabs
+                .iter()
+                .take(self.current)
+                .filter(|t| t.path.is_some())
+                .count(),
+        }
+        .save();
     }
 
     fn take_replies(&mut self) {
+        // Every tab, not just the one in front. A background repository still
+        // has a fetch to finish and a status to report, and a channel nobody
+        // drains is a tab that silently stops updating.
+        for at in 0..self.tabs.len() {
+            self.take_replies_for(at);
+        }
+
+        // Once, after the whole batch: a refresh sends the status and the
+        // operation state as two replies, and deciding from inside either arm
+        // would be deciding on half the picture.
+        self.follow_the_conflicts();
+    }
+
+    fn take_replies_for(&mut self, at: usize) {
         // Collected first: `drain` borrows the worker, and handling a reply
         // needs `&mut self`.
-        let replies: Vec<Reply> = self.tab_mut().worker.drain().collect();
+        let replies: Vec<Reply> = self.tabs[at].worker.drain().collect();
 
         for reply in replies {
             match reply {
                 Reply::Opened(loaded) => {
-                    self.tab_mut().opening = false;
-                    self.tab_mut().error = None;
-                    self.tab_mut().repo = Some(*loaded);
-                    self.tab_mut().selected = None;
-                    self.tab_mut().detail = Detail::default();
-                    self.tab_mut().diff_cache.clear();
+                    self.tabs[at].opening = false;
+                    self.tabs[at].error = None;
+                    self.tabs[at].repo = Some(*loaded);
+                    self.tabs[at].selected = None;
+                    self.tabs[at].detail = Detail::default();
+                    self.tabs[at].diff_cache.clear();
                     // A row index means nothing across a read: the same query
                     // has to be asked of the history that has just arrived.
-                    let tab = self.tab_mut();
+                    let tab = &mut self.tabs[at];
                     if let Some(repo) = &tab.repo {
                         let commits = repo.commits.clone();
                         tab.search.run(&commits);
                     }
                 }
                 Reply::Changes(id, changes) => {
-                    if self.tab().detail.commit == Some(id) {
+                    if self.tabs[at].detail.commit == Some(id) {
                         // Show the first file straight away: opening a commit
                         // to then have to click again is a wasted step.
                         if let Some(first) = changes.first() {
                             let path = first.path.clone();
-                            self.tab_mut().detail.file = Some(path.clone());
-                            self.tab_mut().worker.send(Request::Diff(id, path));
+                            self.tabs[at].detail.file = Some(path.clone());
+                            self.tabs[at].worker.send(Request::Diff(id, path));
                         }
-                        self.tab_mut().detail.changes = Some(changes);
+                        self.tabs[at].detail.changes = Some(changes);
                     }
                 }
                 Reply::Diff(id, path, diff) => {
-                    if self.tab().detail.commit == Some(id) {
-                        self.tab_mut().diff_cache.insert(path.clone(), diff.clone());
-                        if self.tab().detail.file.as_deref() == Some(path.as_str()) {
-                            self.tab_mut().detail.diff = Some(diff);
+                    if self.tabs[at].detail.commit == Some(id) {
+                        self.tabs[at].diff_cache.insert(path.clone(), diff.clone());
+                        if self.tabs[at].detail.file.as_deref() == Some(path.as_str()) {
+                            self.tabs[at].detail.diff = Some(diff);
                         }
                     }
                 }
                 Reply::Status(status) => {
-                    self.tab_mut().changes.reconcile(&status);
-                    self.tab_mut().conflicts.reconcile(&status);
-                    self.tab_mut().status = Some(status);
+                    self.tabs[at].changes.reconcile(&status);
+                    self.tabs[at].conflicts.reconcile(&status);
+                    self.tabs[at].status = Some(status);
 
                     // The patch on screen described the working tree as it was
                     // before whatever prompted this refresh. Staging one hunk
                     // of three leaves two, and a stale patch would go on
                     // offering the one already taken.
-                    let tab = self.tab();
+                    let tab = &mut self.tabs[at];
                     if let Some(selection) = &tab.changes.selection {
                         tab.worker.send(Request::WorkPatch {
                             path: selection.path.clone(),
@@ -473,10 +743,10 @@ impl App {
                         });
                     }
                 }
-                Reply::InProgress(state) => self.tab_mut().in_progress = state.map(|s| *s),
-                Reply::Stashes(stashes) => self.tab_mut().stashes = stashes,
+                Reply::InProgress(state) => self.tabs[at].in_progress = state.map(|s| *s),
+                Reply::Stashes(stashes) => self.tabs[at].stashes = stashes,
                 Reply::Conflict { path, file } => {
-                    self.tab_mut().conflicts.loaded(&path, file.map(|f| *f));
+                    self.tabs[at].conflicts.loaded(&path, file.map(|f| *f));
                 }
                 Reply::WorkPatch {
                     path,
@@ -493,7 +763,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.path == path && (s.side == Side::Staged) == staged);
                     if wanted {
-                        self.tab_mut().changes.patched(*patch, whole);
+                        self.tabs[at].changes.patched(*patch, whole);
                     }
                 }
                 Reply::Diverged {
@@ -514,7 +784,7 @@ impl App {
                     // someone who always rebases has said so once and should
                     // not be asked again every pull.
                     if self.settings.pull_asks {
-                        self.tab_mut().diverged = Some(diverged);
+                        self.tabs[at].diverged = Some(diverged);
                     } else {
                         self.write(Write::Integrate {
                             onto,
@@ -524,13 +794,13 @@ impl App {
                     }
                 }
                 Reply::Done(note) => {
-                    self.tab_mut().busy = false;
+                    self.tabs[at].busy = false;
                     // Only now: a commit that git refused should leave the
                     // message the user wrote where they can still see it.
-                    if std::mem::take(&mut self.tab_mut().committing) {
-                        self.tab_mut().changes.committed();
+                    if std::mem::take(&mut self.tabs[at].committing) {
+                        self.tabs[at].changes.committed();
                     }
-                    self.tab_mut().note = Some(note);
+                    self.tabs[at].note = Some(note);
                 }
                 Reply::Cloning(progress) => {
                     self.cloning.state = clone::State::Running(Some(progress));
@@ -548,17 +818,12 @@ impl App {
                     };
                 }
                 Reply::Failed(message) => {
-                    self.tab_mut().opening = false;
-                    self.tab_mut().busy = false;
-                    self.tab_mut().error = Some(message);
+                    self.tabs[at].opening = false;
+                    self.tabs[at].busy = false;
+                    self.tabs[at].error = Some(message);
                 }
             }
         }
-
-        // Once, after the whole batch: a refresh sends the status and the
-        // operation state as two replies, and deciding from inside either arm
-        // would be deciding on half the picture.
-        self.follow_the_conflicts();
     }
 
     /// Put the user on the Conflicts screen when conflicts appear, and take
@@ -571,8 +836,13 @@ impl App {
             .is_some_and(Status::has_conflicts);
         let stopped = conflicted || self.tab().in_progress.is_some();
 
-        if let Some(view) = follow(self.view, conflicted, self.tab().was_conflicted, stopped) {
-            self.view = view;
+        if let Some(view) = follow(
+            self.tab().view,
+            conflicted,
+            self.tab().was_conflicted,
+            stopped,
+        ) {
+            self.tab_mut().view = view;
         }
         self.tab_mut().was_conflicted = conflicted;
     }
@@ -650,7 +920,7 @@ impl App {
             clone::Action::Cancel => self.tab_mut().worker.send(Request::CancelClone),
             clone::Action::Open(path) => {
                 self.cloning.state = clone::State::Idle;
-                self.view = View::History;
+                self.tab_mut().view = View::History;
                 self.open(path);
             }
             clone::Action::Browse => {
@@ -659,7 +929,7 @@ impl App {
                     // other is where a clone should land. Guessing wrong either
                     // way is worse than reading what is there.
                     if path.join(".git").exists() {
-                        self.view = View::History;
+                        self.tab_mut().view = View::History;
                         self.open(path);
                     } else {
                         self.cloning.into = path.display().to_string();
@@ -743,6 +1013,10 @@ impl eframe::App for App {
         let p = self.palette;
         let ctx = ui.ctx().clone();
 
+        egui::Panel::top("tabs")
+            .exact_size(30.0)
+            .show(ui, |ui| self.tab_bar(ui));
+
         egui::Panel::top("toolbar")
             .exact_size(chrome::TOOLBAR_H)
             .show(ui, |ui| {
@@ -763,8 +1037,8 @@ impl eframe::App for App {
                     .on_hover_text("Open a repository  ·  Ctrl+O")
                     .clicked()
                         || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
-                    if asked && let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.open(path);
+                    if asked {
+                        self.pick_folder();
                     }
 
                     if let Some(repo) = &self.tab().repo {
@@ -830,7 +1104,7 @@ impl eframe::App for App {
                         // rows to find. The design system puts it at the right
                         // of that screen's own toolbar; this port has one
                         // toolbar, so it goes at the right of that.
-                        if self.view == View::History {
+                        if self.tab().view == View::History {
                             self.search_box(ui);
                         }
                     });
@@ -864,7 +1138,7 @@ impl eframe::App for App {
                 self.status_bar(ui);
             });
 
-        if self.view == View::History && self.tab().selected.is_some() {
+        if self.tab().view == View::History && self.tab().selected.is_some() {
             let mut close = false;
             // The same panel either way — only which edge it is docked to
             // changes, so there is one detail pane and not two that have to be
@@ -918,7 +1192,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(gutter(&p))
-            .show(ui, |ui| match self.view {
+            .show(ui, |ui| match self.tab().view {
                 View::History => {
                     let count = self
                         .tab()
@@ -1020,6 +1294,18 @@ impl eframe::App for App {
         {
             self.commands.open();
         }
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
+        {
+            self.pick_folder();
+        }
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
+        {
+            self.close_tab(self.current);
+        }
         self.command_palette(ui);
         self.new_branch_dialog(ui);
         self.tag_dialog(ui);
@@ -1070,8 +1356,10 @@ impl App {
                 (View::Conflicts, _, n) if n > 0 => Some((n.to_string(), p.danger, p.danger_bg)),
                 _ => None,
             };
-            if widgets::sidebar_row(ui, &p, Some(icon), label, badge, self.view == view).clicked() {
-                self.view = view;
+            if widgets::sidebar_row(ui, &p, Some(icon), label, badge, self.tab().view == view)
+                .clicked()
+            {
+                self.tab_mut().view = view;
                 // The working tree moves under the app while it is not looking,
                 // so refresh on the way in rather than trusting what is held.
                 if view != View::History {
@@ -1348,6 +1636,18 @@ impl App {
             Some("Ctrl+O"),
             commands::Action::Open,
         );
+        add(
+            "Open another repository in a tab".into(),
+            "Repository",
+            Some("Ctrl+T"),
+            commands::Action::Open,
+        );
+        add(
+            "Close this tab".into(),
+            "Repository",
+            Some("Ctrl+W"),
+            commands::Action::CloseTab,
+        );
 
         add(
             "Find a commit".into(),
@@ -1417,7 +1717,7 @@ impl App {
     fn run_command(&mut self, ctx: &egui::Context, action: commands::Action) {
         match action {
             commands::Action::Go(screen) => {
-                self.view = match screen {
+                self.tab_mut().view = match screen {
                     Screen::History => View::History,
                     Screen::Changes => View::Changes,
                     Screen::Conflicts => View::Conflicts,
@@ -1425,11 +1725,8 @@ impl App {
                     Screen::Settings => View::Settings,
                 }
             }
-            commands::Action::Open => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.open(path);
-                }
-            }
+            commands::Action::Open => self.pick_folder(),
+            commands::Action::CloseTab => self.close_tab(self.current),
             commands::Action::Refresh => {
                 self.tab_mut().worker.send(Request::Reload);
                 self.tab_mut().worker.send(Request::Status);
@@ -1459,14 +1756,14 @@ impl App {
             commands::Action::Stash => self.tab_mut().stashing = Some((String::new(), false)),
             commands::Action::ToggleTheme => self.set_theme(ctx, self.theme.toggled()),
             commands::Action::Find => {
-                self.view = View::History;
+                self.tab_mut().view = View::History;
                 // The box is drawn by the toolbar, not from here, so this asks
                 // it to take focus on the next frame — the same thing Ctrl+F
                 // does once it is on screen.
                 self.focus_search = true;
             }
             commands::Action::Scope(scope) => {
-                self.view = View::History;
+                self.tab_mut().view = View::History;
                 self.set_scope(match scope {
                     Scoped::All => Scope::All,
                     Scoped::Local => Scope::Local,

@@ -32,6 +32,8 @@ pub struct Command {
 pub enum Action {
     Go(Screen),
     Open,
+    /// Shut the tab in front. Not "quit": the last one leaves an empty tab.
+    CloseTab,
     Refresh,
     Fetch,
     Pull,

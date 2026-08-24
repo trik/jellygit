@@ -11,6 +11,7 @@ mod icons;
 mod prefs;
 mod recent;
 mod search;
+mod session;
 mod settings;
 mod style;
 mod tokens;

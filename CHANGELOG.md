@@ -9,6 +9,34 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Several repositories open at once, in tabs.** Each keeps its own history,
+  working tree, selection, search, screen and dialogs, so switching between two
+  is switching between two pieces of work rather than reloading one.
+  - **A tab owns its own worker thread**, and that is the point rather than a
+    detail. A reply can only arrive on the channel of the tab that asked for
+    it, so a slow history walk finishing in a background repository cannot land
+    in the foreground one. A shared worker would have to route replies by id
+    and would get that wrong exactly once, silently.
+  - **The tabs come back on the next run**, from a `session` file beside the
+    recent list. Anything that has stopped being a repository since is dropped
+    without comment — coming back to one missing tab is a smaller surprise than
+    a dialog about a path nobody remembers opening.
+  - **Opening a repository already open brings it forward** rather than opening
+    it twice. Two tabs on one repository would be two workers with two ideas of
+    the status, and whichever you happened to be looking at would win.
+  - **Closing the tab in front moves to the one on its right**, except at the
+    end, where the left neighbour takes over. Closing a tab *behind* the
+    current one leaves you where you are — the case that is easy to get wrong
+    and impossible to see in a screenshot, so it has a test.
+  - Closing the last tab leaves an empty one, which is the no-repository state
+    the app already had rather than a fourth case.
+  - <kbd>Ctrl</kbd><kbd>T</kbd> opens another, <kbd>Ctrl</kbd><kbd>W</kbd>
+    closes this one, and both are in the command palette.
+  - **The design system has no tabs** — its sidebar carries a repo *chooser*,
+    which shows one repository at a time and so does not answer this. The bar
+    is drawn in the design's idiom rather than copied from it: the surface
+    colour, and the same accent rule the sidebar puts on the row you are on.
+
 - **A command palette**, on <kbd>Ctrl</kbd><kbd>K</kbd>. The design system names
   it once — a `Command palette ⌘K` hint in the status bar — and specifies
   nothing else about it, so the shape is this port's.
