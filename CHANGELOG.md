@@ -32,10 +32,9 @@ The format follows [Keep a Changelog], and the project adheres to
     the app already had rather than a fourth case.
   - <kbd>Ctrl</kbd><kbd>T</kbd> opens another, <kbd>Ctrl</kbd><kbd>W</kbd>
     closes this one, and both are in the command palette.
-  - **The design system has no tabs** — its sidebar carries a repo *chooser*,
-    which shows one repository at a time and so does not answer this. The bar
-    is drawn in the design's idiom rather than copied from it: the surface
-    colour, and the same accent rule the sidebar puts on the row you are on.
+  - The bar is drawn in the design system's idiom — the surface colour, and the
+    same accent rule the sidebar puts on the row you are on — but not from it:
+    it has no tabs, only a sidebar chooser that shows one repository at a time.
 
 - **A command palette**, on <kbd>Ctrl</kbd><kbd>K</kbd>. The design system names
   it once — a `Command palette ⌘K` hint in the status bar — and specifies
