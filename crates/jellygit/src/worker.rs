@@ -45,6 +45,10 @@ const CHUNK: usize = 2_000;
 /// A repository, read and laid out, ready to draw.
 pub struct Loaded {
     pub path: PathBuf,
+    /// Where this repository keeps its own files, so that the watcher can tell
+    /// git's writes from the user's. Not derived from `path`: a linked
+    /// worktree's is under the main repository.
+    pub git_dir: PathBuf,
     /// The shape of the history. Rows past the first [`EAGER`] arrive without
     /// their text, which [`Reply::Details`] fills in afterwards.
     pub commits: Vec<Commit>,
@@ -72,6 +76,7 @@ impl Loaded {
     #[allow(clippy::too_many_arguments)]
     fn build(
         path: PathBuf,
+        git_dir: PathBuf,
         commits: Vec<Commit>,
         refs: Vec<RefEntry>,
         head: Head,
@@ -93,6 +98,7 @@ impl Loaded {
 
         Self {
             path,
+            git_dir,
             commits,
             layout,
             generation,
@@ -521,6 +527,15 @@ impl Worker {
 
     pub fn send(&self, request: Request) {
         let _ = self.to_worker.send(request);
+    }
+
+    /// A handle for sending from somewhere that is not the UI thread.
+    ///
+    /// The file watcher needs one: its callback runs on the watching thread,
+    /// and it has to reach *this* tab's worker rather than whichever tab
+    /// happens to be in front when a file changes.
+    pub fn sender(&self) -> Sender<Request> {
+        self.to_worker.clone()
     }
 
     /// Replies that have arrived since the last call. Never blocks.
@@ -1014,11 +1029,13 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;
     let default_remote = repo.default_remote();
+    let git_dir = repo.git_dir().to_path_buf();
 
     // Stamped by `History::adopt` on the way out; there is no generation to
     // give it here, and one that was never adopted must not look current.
     Ok(Loaded::build(
         path,
+        git_dir,
         commits,
         refs,
         head,
@@ -1069,7 +1086,16 @@ mod tests {
     #[test]
     fn every_commit_gets_a_layout_row() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
-        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None, 1);
+        let loaded = Loaded::build(
+            "/tmp".into(),
+            "/tmp/.git".into(),
+            commits,
+            vec![],
+            head(),
+            vec![],
+            None,
+            1,
+        );
 
         assert_eq!(loaded.layout.rows.len(), 2);
     }
@@ -1078,7 +1104,16 @@ mod tests {
     fn refs_are_grouped_against_the_row_they_point_at() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
         let refs = vec![branch("main", 2), branch("old", 1), branch("also-here", 2)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None, 1);
+        let loaded = Loaded::build(
+            "/tmp".into(),
+            "/tmp/.git".into(),
+            commits,
+            refs,
+            head(),
+            vec![],
+            None,
+            1,
+        );
 
         let names = |row: usize| -> Vec<String> {
             let mut names: Vec<String> = loaded.refs_by_row[&row]
@@ -1103,7 +1138,16 @@ mod tests {
     fn a_ref_outside_the_window_is_listed_but_not_placed() {
         let commits = vec![commit(2, vec![])];
         let refs = vec![branch("main", 2), branch("far-away", 9)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None, 1);
+        let loaded = Loaded::build(
+            "/tmp".into(),
+            "/tmp/.git".into(),
+            commits,
+            refs,
+            head(),
+            vec![],
+            None,
+            1,
+        );
 
         assert_eq!(loaded.refs.len(), 2, "the sidebar lists every branch");
         assert_eq!(loaded.refs_by_row.len(), 1);
@@ -1120,6 +1164,7 @@ mod tests {
     fn an_empty_repository_lays_out_to_nothing() {
         let loaded = Loaded::build(
             "/tmp".into(),
+            "/tmp/.git".into(),
             vec![],
             vec![],
             Head {
@@ -1144,7 +1189,16 @@ mod tests {
     }
 
     fn loaded(commits: Vec<Commit>) -> Loaded {
-        Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None, 0)
+        Loaded::build(
+            "/tmp".into(),
+            "/tmp/.git".into(),
+            commits,
+            vec![],
+            head(),
+            vec![],
+            None,
+            0,
+        )
     }
 
     #[test]

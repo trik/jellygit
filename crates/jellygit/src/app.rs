@@ -23,6 +23,7 @@ use crate::session::{self, Session};
 use crate::settings::{DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
+use crate::watch::{Change, Watch};
 use crate::widgets;
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
 
@@ -45,6 +46,17 @@ enum View {
 /// go there, and dragging them back on the next refresh would be a fight.
 /// Leaving is the other way round — once the operation is over the tab is gone,
 /// and staying would strand them on an empty screen.
+/// The row a previously selected commit is on in a history just read again.
+///
+/// The row *number* is meaningless across a read — a commit made in the
+/// meantime shifts everything down by one — so the commit is found by id. This
+/// matters much more now that the watcher re-reads without being asked: a fetch
+/// in another window would otherwise close whatever commit was being read.
+fn reselect(previous: Option<ObjectId>, commits: &[Commit]) -> Option<usize> {
+    let previous = previous?;
+    commits.iter().position(|c| c.id == previous)
+}
+
 fn follow(view: View, conflicted: bool, was_conflicted: bool, stopped: bool) -> Option<View> {
     if conflicted && !was_conflicted {
         return Some(View::Conflicts);
@@ -221,6 +233,18 @@ struct Tab {
     /// Message being typed into the "put this aside" dialog, when it is open,
     /// and whether untracked files should go too.
     stashing: Option<(String, bool)>,
+    /// Watches the repository so that a change made elsewhere shows up without
+    /// pressing Refresh. Dropping it stops the watching, so it goes with the
+    /// tab. `None` when the setting is off, before a repository has opened, or
+    /// when the watcher could not be started.
+    watch: Option<Watch>,
+    /// What `watch` is watching, so that a reload does not tear down a perfectly
+    /// good watcher and build the same one again.
+    watching: Option<PathBuf>,
+    /// Why there is no watcher, where there should be one. Shown on the
+    /// Settings screen rather than as an error: Refresh still works, so this is
+    /// a capability that is missing rather than something that went wrong.
+    watch_error: Option<String>,
     /// Whether the last refresh saw conflicts, so that arriving at them can be
     /// told apart from sitting in them.
     was_conflicted: bool,
@@ -267,6 +291,9 @@ impl Tab {
             stashes: Vec::new(),
             showing_stashes: false,
             stashing: None,
+            watch: None,
+            watching: None,
+            watch_error: None,
             was_conflicted: false,
             chosen_remote: None,
         }
@@ -457,6 +484,15 @@ impl App {
             self.tab_mut()
                 .worker
                 .send(Request::Options(settings.options));
+        }
+
+        // Every tab, not just the one in front: the setting is the app's, and a
+        // background repository left unwatched would come back stale the moment
+        // it was switched to.
+        if settings.watch_files != was.watch_files {
+            for at in 0..self.tabs.len() {
+                self.watch_repo(at);
+            }
         }
         if settings.history_limit != was.history_limit {
             self.tab_mut()
@@ -708,10 +744,21 @@ impl App {
                     // arrive whole is filling nothing.
                     self.tabs[at].filling = loaded.commits.iter().any(|c| c.details.is_none());
                     self.tabs[at].filling_from = None;
+
+                    // A history read again is not necessarily a different one.
+                    // Since the watcher re-reads whenever a ref moves — a fetch
+                    // in a terminal, a branch someone else pushed — dropping the
+                    // selection here would take the commit out from under
+                    // somebody reading it, for a reason that has nothing to do
+                    // with them.
+                    let row = reselect(self.tabs[at].detail.commit, &loaded.commits);
                     self.tabs[at].repo = Some(*loaded);
-                    self.tabs[at].selected = None;
-                    self.tabs[at].detail = Detail::default();
-                    self.tabs[at].diff_cache.clear();
+                    self.tabs[at].selected = row;
+                    if row.is_none() {
+                        self.tabs[at].detail = Detail::default();
+                        self.tabs[at].diff_cache.clear();
+                    }
+
                     // A row index means nothing across a read: the same query
                     // has to be asked of the history that has just arrived.
                     let tab = &mut self.tabs[at];
@@ -719,6 +766,7 @@ impl App {
                         let commits = repo.commits.clone();
                         tab.search.run(&commits);
                     }
+                    self.watch_repo(at);
                 }
                 Reply::Details {
                     generation,
@@ -1042,6 +1090,61 @@ impl App {
         tab.worker.send(Request::Changes(id));
     }
 
+    /// Start watching this tab's repository, or stop, to match the setting.
+    ///
+    /// Called whenever a repository arrives and whenever the setting changes.
+    /// A watcher already on the right repository is left alone — rebuilding it
+    /// on every reload would mean tearing down and re-adding a watch per
+    /// directory, and losing whatever happened in between.
+    fn watch_repo(&mut self, at: usize) {
+        if !self.settings.watch_files {
+            self.tabs[at].watch = None;
+            self.tabs[at].watching = None;
+            self.tabs[at].watch_error = None;
+            return;
+        }
+
+        let Some(repo) = &self.tabs[at].repo else {
+            return;
+        };
+        let (worktree, git_dir) = (repo.path.clone(), repo.git_dir.clone());
+        if self.tabs[at].watching.as_deref() == Some(worktree.as_path()) {
+            return;
+        }
+
+        // The tab's own sender, not the one in front: a file changing in a
+        // background repository has to reach the worker that holds it.
+        let sender = self.tabs[at].worker.sender();
+        let ctx = self.ctx.clone();
+        let started = Watch::spawn(&worktree, &git_dir, move |change| {
+            let _ = sender.send(Request::Status);
+            if change == Change::Refs {
+                let _ = sender.send(Request::Reload);
+            }
+            // The window may be idle and not repainting, which is exactly when
+            // this matters — nobody is touching it because they are in another
+            // application changing the files.
+            ctx.request_repaint();
+        });
+
+        match started {
+            Ok(watch) => {
+                self.tabs[at].watch = Some(watch);
+                self.tabs[at].watching = Some(worktree);
+                self.tabs[at].watch_error = None;
+            }
+            // Watching is a per-directory cost on Linux and a working tree can
+            // be large enough to exhaust what the kernel allows. Refresh still
+            // works, so this is said once, on the screen that offers the
+            // setting — not as a banner over the repository.
+            Err(e) => {
+                self.tabs[at].watch = None;
+                self.tabs[at].watching = None;
+                self.tabs[at].watch_error = Some(e);
+            }
+        }
+    }
+
     /// The commit `HEAD` is on, out of the history already loaded.
     fn head_commit(&self) -> Option<&Commit> {
         let repo = self.tab().repo.as_ref()?;
@@ -1324,7 +1427,8 @@ impl eframe::App for App {
                 }
                 View::Settings => {
                     let mut settings = self.settings;
-                    if self.prefs.ui(ui, &p, &mut settings) {
+                    let why = self.tabs[self.current].watch_error.clone();
+                    if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
                         self.apply(&ctx, settings);
                     }
                 }
@@ -3713,7 +3817,8 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Diverged, View, acting_on, follow, format_age, format_date};
+    use super::{Diverged, View, acting_on, follow, format_age, format_date, reselect};
+    use jg_git::{Commit, ObjectId};
 
     /// The names a repository with somewhere to push has.
     fn remotes() -> Vec<String> {
@@ -3869,5 +3974,44 @@ mod tests {
     #[test]
     fn dates_before_the_epoch_still_format() {
         assert_eq!(format_date(-86_400), "1969-12-31 00:00");
+    }
+
+    /// A commit with just what `reselect` reads.
+    fn stub(byte: u8) -> Commit {
+        Commit {
+            id: ObjectId::from_bytes_or_panic(&[byte; 20]),
+            parents: Vec::new(),
+            details: None,
+        }
+    }
+
+    /// The row number is meaningless across a read: a commit made in the
+    /// meantime shifts everything below it down.
+    #[test]
+    fn a_selected_commit_is_found_again_at_its_new_row() {
+        let before = stub(2);
+        let after = vec![stub(9), stub(1), before.clone()];
+
+        assert_eq!(reselect(Some(before.id), &after), Some(2));
+    }
+
+    #[test]
+    fn a_commit_that_is_no_longer_there_leaves_nothing_selected() {
+        assert_eq!(reselect(Some(stub(7).id), &[stub(1), stub(2)]), None);
+    }
+
+    #[test]
+    fn nothing_selected_stays_nothing_selected() {
+        assert_eq!(reselect(None, &[stub(1)]), None);
+    }
+
+    /// The case the watcher makes ordinary: a fetch writes remote refs, the
+    /// history is read again on its own, and the commit somebody is reading has
+    /// not moved at all.
+    #[test]
+    fn a_reload_that_changed_nothing_keeps_the_selection_where_it_was() {
+        let history = vec![stub(1), stub(2), stub(3)];
+
+        assert_eq!(reselect(Some(history[1].id), &history), Some(1));
     }
 }

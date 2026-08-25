@@ -21,3 +21,4 @@ eframe.workspace = true
 egui_extras.workspace = true
 rfd.workspace = true
 directories = "6"
+notify = "8.2"

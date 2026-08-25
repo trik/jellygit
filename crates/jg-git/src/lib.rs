@@ -371,6 +371,16 @@ impl Repo {
         self.inner.workdir()
     }
 
+    /// Where the repository keeps its own files.
+    ///
+    /// Usually `<workdir>/.git`, but not always: a linked worktree's is under
+    /// the main repository's `.git/worktrees/`, and a bare repository has no
+    /// working tree for it to be under at all. Anything that wants to tell
+    /// git's own writes from the user's has to ask rather than assume.
+    pub fn git_dir(&self) -> &Path {
+        self.inner.git_dir()
+    }
+
     pub fn head(&self) -> Result<Head, Error> {
         let head = self.inner.head().map_err(|e| Error::Refs(e.to_string()))?;
 

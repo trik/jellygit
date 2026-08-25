@@ -86,6 +86,11 @@ pub struct Settings {
     /// Asking is the default — which history to write is the user's to choose,
     /// not something a client should decide on their behalf.
     pub pull_asks: bool,
+    /// Whether the repository is watched, so that a change made elsewhere shows
+    /// up without pressing Refresh. On by default; offered because watching is
+    /// a per-directory cost on Linux and a very large working tree can exhaust
+    /// what the kernel will allow.
+    pub watch_files: bool,
     /// The choices the repository layer is read with.
     pub options: Options,
 }
@@ -100,6 +105,7 @@ impl Default for Settings {
             conflict_view: FileView::default(),
             detail_side: DetailSide::default(),
             pull_asks: true,
+            watch_files: true,
             options: Options::default(),
         }
     }
@@ -173,6 +179,7 @@ impl Settings {
                     }
                 }
                 "pull-asks" => set(&mut out.pull_asks, value),
+                "watch-files" => set(&mut out.watch_files, value),
                 "fetch-prunes" => set(&mut out.options.fetch_prunes, value),
                 "untracked-files-all" => set(&mut out.options.untracked_all, value),
                 "countable-bytes" => set(&mut out.options.countable_bytes, value),
@@ -213,6 +220,7 @@ impl Settings {
              conflict-view = {view}\n\
              detail-side = {side}\n\
              pull-asks = {}\n\
+             watch-files = {}\n\
              fetch-prunes = {}\n\
              untracked-files-all = {}\n\
              countable-bytes = {}\n\
@@ -221,6 +229,7 @@ impl Settings {
             o.diff_context,
             self.conflict_context,
             self.pull_asks,
+            self.watch_files,
             o.fetch_prunes,
             o.untracked_all,
             o.countable_bytes,
@@ -256,6 +265,7 @@ mod tests {
             conflict_view: FileView::Inline,
             detail_side: DetailSide::Bottom,
             pull_asks: false,
+            watch_files: false,
             options: Options {
                 diff_context: 6,
                 untracked_all: false,
@@ -266,6 +276,13 @@ mod tests {
         };
 
         assert_eq!(Settings::parse(&settings.render()), settings);
+    }
+
+    /// Off by omission would mean an existing settings file silently turning
+    /// the feature off for everyone who has one.
+    #[test]
+    fn a_settings_file_written_before_the_watcher_existed_still_watches() {
+        assert!(Settings::parse("theme = light\n").watch_files);
     }
 
     #[test]

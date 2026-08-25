@@ -16,6 +16,7 @@ mod session;
 mod settings;
 mod style;
 mod tokens;
+mod watch;
 mod widgets;
 mod worker;
 

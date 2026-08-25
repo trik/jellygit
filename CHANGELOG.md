@@ -7,6 +7,38 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **The repository is watched, so Refresh is no longer something you have to
+  remember.** A file edited in another window, a branch moved in a terminal, a
+  fetch someone else's script ran — all of it shows up on its own, within about
+  a quarter of a second.
+  - **A change is classified before anything is read back.** Most of what a
+    repository writes means nothing on screen: a fetch writes tens of thousands
+    of loose objects, and every git command takes and drops a `.lock`. Only the
+    index, the refs, `HEAD` and the in-progress markers mean anything, and only
+    the refs mean the *history* has to be walked again rather than just the
+    status.
+  - **A burst is one refresh, and sustained churn is two a second at most.**
+    Events are coalesced over a quiet window, with a floor under how often a
+    refresh can happen at all. Handling an event costs about 3µs, so a build
+    writing a couple of hundred files a second is not something the app
+    notices.
+  - **Filtering by `.gitignore` was considered and deliberately dropped.** It
+    would cost either a dependency or a partial reimplementation of git's ignore
+    rules, and the thing it buys is a few milliseconds — while getting it subtly
+    wrong would mean missing a change somebody made, which is the one failure
+    this must not have.
+  - **The selection now survives the history being read again.** It always
+    should have, but nothing re-read the history unprompted before, so it never
+    showed: a fetch in another window would have closed whatever commit was
+    being read. The commit is found by id rather than by row, because a commit
+    made in the meantime shifts every row below it.
+  - Watching can be turned off under Settings → Performance. It costs one
+    inotify watch per directory on Linux — 2,661 for this repository — and a
+    working tree can be large enough to exhaust what the kernel allows. Where
+    that happens the Settings screen says so and the Refresh button still works.
+
 ### Changed
 
 - **A large repository opens about eight times faster: 628ms to 81ms on odoo at

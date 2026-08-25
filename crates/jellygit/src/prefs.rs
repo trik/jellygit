@@ -81,7 +81,18 @@ impl Typed {
 impl Prefs {
     /// Draw the screen. Returns `true` where a setting changed, which the app
     /// takes as the moment to apply and save them.
-    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, settings: &mut Settings) -> bool {
+    ///
+    /// `watch_error` is why the repository in front is not being watched, where
+    /// the setting says it should be. It is shown here rather than over the
+    /// repository because Refresh still works: this is a capability that is
+    /// missing, not something that went wrong.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        settings: &mut Settings,
+        watch_error: Option<&str>,
+    ) -> bool {
         if self.typed.is_none() {
             self.typed = Some(Typed::from(settings));
         }
@@ -114,7 +125,9 @@ impl Prefs {
                                 changed = match tab {
                                     Tab::General => self.general(ui, p, settings),
                                     Tab::Appearance => self.appearance(ui, p, settings),
-                                    Tab::Performance => self.performance(ui, p, settings),
+                                    Tab::Performance => {
+                                        self.performance(ui, p, settings, watch_error)
+                                    }
                                 };
                             });
                         });
@@ -293,7 +306,13 @@ impl Prefs {
     }
 
     /// What the app is allowed to spend time on.
-    fn performance(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) -> bool {
+    fn performance(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &mut Settings,
+        watch_error: Option<&str>,
+    ) -> bool {
         let mut changed = false;
 
         changed |= row(
@@ -303,6 +322,29 @@ impl Prefs {
             "How many commits are read. Bounds the work on a repository far larger than the one being looked at; takes effect on the next refresh.",
             |ui| number(ui, &mut self.typed().history_limit, &mut s.history_limit),
         );
+
+        changed |= row(
+            ui,
+            p,
+            "Watch the repository for changes",
+            "Refreshes on its own when a file changes or a branch moves, so an edit made in another window or a commit made in a terminal shows up without pressing Refresh. Off falls back to the Refresh button.",
+            |ui| toggle(ui, p, &mut s.watch_files),
+        );
+
+        // Only when the setting is on: with it off there is nothing to explain,
+        // and a stale complaint under a switch somebody has already turned off
+        // reads as the switch not having worked.
+        if s.watch_files
+            && let Some(why) = watch_error
+        {
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new(format!("Not watching this repository — {why}"))
+                    .font(style::ui(text::FS_11))
+                    .color(p.warning),
+            );
+            ui.add_space(space::SP_4);
+        }
 
         changed |= row(
             ui,

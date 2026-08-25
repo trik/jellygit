@@ -466,3 +466,18 @@ fn a_walk_filled_in_afterwards_matches_reading_it_all_at_once() {
 
     assert_eq!(walked, whole);
 }
+
+/// Anything that has to tell git's own writes from the user's needs this, and
+/// cannot assume `<workdir>/.git` — a linked worktree's is somewhere else
+/// entirely.
+#[test]
+fn a_repository_reports_where_it_keeps_its_own_files() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let repo = Repo::open(f.path()).unwrap();
+
+    assert_eq!(
+        repo.git_dir().canonicalize().unwrap(),
+        f.path().join(".git").canonicalize().unwrap()
+    );
+}
