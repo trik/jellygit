@@ -183,6 +183,13 @@ struct Tab {
     /// A row to bring into view on the next frame, set when a search steps to
     /// a match that is somewhere else entirely.
     scroll_to: Option<usize>,
+    /// Whether the history still has rows with no text — see [`crate::fill`].
+    /// Worth saying out loud beside a search: "no matches" out of a history
+    /// half of which has not been read is not an answer.
+    filling: bool,
+    /// The top row asked for last, so the worker is nudged when the view moves
+    /// rather than once a frame while it sits still.
+    filling_from: Option<usize>,
     /// Which refs the history is walked from. Not saved: like the remote
     /// picker, this lasts as long as the window. A view narrowed three days ago
     /// and forgotten is a repository that looks like it has lost commits.
@@ -244,6 +251,8 @@ impl Tab {
             selected: None,
             search: Search::default(),
             scroll_to: None,
+            filling: false,
+            filling_from: None,
             scope: Scope::default(),
             detail: Detail::default(),
             diff_cache: HashMap::new(),
@@ -694,6 +703,11 @@ impl App {
                 Reply::Opened(loaded) => {
                     self.tabs[at].opening = false;
                     self.tabs[at].error = None;
+                    // Rows past the first chunk arrive without their text, and
+                    // it comes in behind this. A repository small enough to
+                    // arrive whole is filling nothing.
+                    self.tabs[at].filling = loaded.commits.iter().any(|c| c.details.is_none());
+                    self.tabs[at].filling_from = None;
                     self.tabs[at].repo = Some(*loaded);
                     self.tabs[at].selected = None;
                     self.tabs[at].detail = Detail::default();
@@ -704,6 +718,44 @@ impl App {
                     if let Some(repo) = &tab.repo {
                         let commits = repo.commits.clone();
                         tab.search.run(&commits);
+                    }
+                }
+                Reply::Details {
+                    generation,
+                    from,
+                    details,
+                } => {
+                    let tab = &mut self.tabs[at];
+                    // Row numbers are only meaningful within the walk they were
+                    // measured against. A chunk still in flight when the history
+                    // was read again is about commits that are no longer there.
+                    let Some(repo) = tab.repo.as_mut().filter(|r| r.generation == generation)
+                    else {
+                        continue;
+                    };
+
+                    let rows = from..from + details.len();
+                    for (row, one) in rows.clone().zip(details) {
+                        if let Some(commit) = repo.commits.get_mut(row) {
+                            commit.details = Some(one);
+                        }
+                    }
+
+                    if tab.search.is_active()
+                        && let Some(repo) = &tab.repo
+                    {
+                        let commits = repo.commits.clone();
+                        tab.search.extend(&commits, rows);
+                    }
+                }
+                Reply::Filled(generation) => {
+                    let tab = &mut self.tabs[at];
+                    if tab
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| r.generation == generation)
+                    {
+                        tab.filling = false;
                     }
                 }
                 Reply::Changes(id, changes) => {
@@ -870,10 +922,14 @@ impl App {
             // Only when the box is empty: filling it in is a convenience, and
             // overwriting something already typed would be losing work.
             Action::Amending(true) => {
+                // Nothing to copy while HEAD's text is still being read, which
+                // leaves the box empty — the same as it is for a commit with no
+                // message worth repeating, and the user types.
                 if self.tab().changes.summary.trim().is_empty()
                     && let Some((summary, body)) = self
                         .head_commit()
-                        .map(|c| (c.summary.clone(), c.body.clone()))
+                        .and_then(|c| c.details.as_ref())
+                        .map(|d| (d.summary.clone(), d.body.clone()))
                 {
                     self.tab_mut().changes.summary = summary;
                     self.tab_mut().changes.body = body;
@@ -2040,6 +2096,18 @@ impl App {
                     .font(style::ui(text::FS_11))
                     .color(if has_matches { p.fg_muted } else { p.warning }),
             );
+            // A count taken over a history that is still being read is not the
+            // final one, and "no matches" out of it is not an answer at all.
+            // The rows arrive within a second, so this is a brief caveat rather
+            // than a fixture of the toolbar — but for that second it is the
+            // difference between a partial count and a wrong one.
+            if self.tab().filling {
+                ui.label(
+                    RichText::new("· still reading")
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                );
+            }
         }
 
         // The window that is loaded is the window that is searched, so the box
@@ -2943,6 +3011,7 @@ impl App {
         let gutter = m.width(repo.layout.lane_count);
         let background = p.bg_surface;
         let mut clicked = None;
+        let mut fill_from = None;
 
         // Only the visible rows are laid out and painted. This is what keeps a
         // hundred-thousand-commit history scrolling at frame rate: the cost of
@@ -3066,18 +3135,33 @@ impl App {
                     );
                 }
 
-                painter
-                    .with_clip_rect(egui::Rect::from_min_max(
-                        pos2(x, rect.min.y),
-                        pos2(summary_end, rect.max.y),
-                    ))
-                    .text(
-                        pos2(x + space::SP_2, y),
-                        egui::Align2::LEFT_CENTER,
-                        &commit.summary,
-                        style::ui(text::FS_13),
-                        fade(p.fg_primary),
-                    );
+                let summary_left = x + space::SP_2;
+                match commit.summary() {
+                    Some(summary) => {
+                        painter
+                            .with_clip_rect(egui::Rect::from_min_max(
+                                pos2(x, rect.min.y),
+                                pos2(summary_end, rect.max.y),
+                            ))
+                            .text(
+                                pos2(summary_left, y),
+                                egui::Align2::LEFT_CENTER,
+                                summary,
+                                style::ui(text::FS_13),
+                                fade(p.fg_primary),
+                            );
+                    }
+                    // The graph is drawn from the walk, which carries no text;
+                    // the words arrive a moment later. A bar rather than a blank
+                    // says which of those two this is — an empty row reads as a
+                    // commit with no message.
+                    None => skeleton(
+                        &painter,
+                        pos2(summary_left, y),
+                        (summary_end - summary_left).min(SKELETON_W),
+                        p.fg_muted,
+                    ),
+                }
 
                 painter.text(
                     pos2(hash_left, y),
@@ -3087,41 +3171,63 @@ impl App {
                     fade(p.fg_muted),
                 );
 
-                // The design system puts an avatar in front of the name: the
-                // same author is the same colour in every list, which is what
-                // makes a run of commits by one person readable at a glance.
-                widgets::avatar(
-                    &painter,
-                    pos2(author_left + AVATAR / 2.0, y),
-                    AVATAR,
-                    &commit.author_name,
-                    fade(p.lanes.get(widgets::author_lane(&commit.author_name))),
-                );
-
-                // Clipped to its own column: author names are long and a
-                // spill would run straight into the age.
                 let name_left = author_left + AVATAR + space::SP_2;
-                painter
-                    .with_clip_rect(egui::Rect::from_min_max(
-                        pos2(name_left, rect.min.y),
-                        pos2(age_left - space::SP_4, rect.max.y),
-                    ))
-                    .text(
-                        pos2(name_left, y),
-                        egui::Align2::LEFT_CENTER,
-                        &commit.author_name,
-                        style::ui(text::FS_12),
-                        fade(p.fg_secondary),
-                    );
+                match commit.author_name() {
+                    Some(author) => {
+                        // The design system puts an avatar in front of the name:
+                        // the same author is the same colour in every list,
+                        // which is what makes a run of commits by one person
+                        // readable at a glance.
+                        widgets::avatar(
+                            &painter,
+                            pos2(author_left + AVATAR / 2.0, y),
+                            AVATAR,
+                            author,
+                            fade(p.lanes.get(widgets::author_lane(author))),
+                        );
 
-                painter.text(
-                    pos2(age_right, y),
-                    egui::Align2::RIGHT_CENTER,
-                    format_age(commit.time, now),
-                    style::mono(text::FS_11),
-                    fade(p.fg_muted),
-                );
+                        // Clipped to its own column: author names are long and a
+                        // spill would run straight into the age.
+                        painter
+                            .with_clip_rect(egui::Rect::from_min_max(
+                                pos2(name_left, rect.min.y),
+                                pos2(age_left - space::SP_4, rect.max.y),
+                            ))
+                            .text(
+                                pos2(name_left, y),
+                                egui::Align2::LEFT_CENTER,
+                                author,
+                                style::ui(text::FS_12),
+                                fade(p.fg_secondary),
+                            );
+                    }
+                    None => skeleton(
+                        &painter,
+                        pos2(name_left, y),
+                        AUTHOR_W - AVATAR - space::SP_4,
+                        p.fg_muted,
+                    ),
+                }
+
+                if let Some(time) = commit.time() {
+                    painter.text(
+                        pos2(age_right, y),
+                        egui::Align2::RIGHT_CENTER,
+                        format_age(time, now),
+                        style::mono(text::FS_11),
+                        fade(p.fg_muted),
+                    );
+                }
             }
+
+            // The rows on screen are the ones worth having words for, so tell
+            // the worker to read there next. Only when they actually lack them,
+            // and only when the view has moved — otherwise this would send once
+            // a frame at a history sitting perfectly still.
+            let unread = range
+                .clone()
+                .any(|i| repo.commits.get(i).is_some_and(|c| c.details.is_none()));
+            fill_from = unread.then_some(range.start);
 
             if response.clicked()
                 && let Some(row) = hover
@@ -3130,6 +3236,13 @@ impl App {
                 clicked = Some(row);
             }
         });
+
+        if fill_from != self.tab().filling_from {
+            self.tab_mut().filling_from = fill_from;
+            if let Some(from) = fill_from {
+                self.tab().worker.send(Request::Fill { from });
+            }
+        }
 
         if let Some(row) = clicked {
             self.select(row);
@@ -3152,9 +3265,13 @@ impl App {
 
         ui.add_space(space::SP_4);
         ui.label(
-            RichText::new(&commit.summary)
+            RichText::new(commit.summary().unwrap_or("reading…"))
                 .font(style::semibold(text::FS_15))
-                .color(p.fg_primary),
+                .color(if commit.details.is_some() {
+                    p.fg_primary
+                } else {
+                    p.fg_muted
+                }),
         );
         ui.add_space(space::SP_1);
         ui.horizontal(|ui| {
@@ -3163,21 +3280,29 @@ impl App {
                     .font(style::mono(text::FS_12))
                     .color(p.accent),
             );
-            ui.label(
-                RichText::new(format!("{} <{}>", commit.author_name, commit.author_email))
+            // The hash above is always there; the rest of the line is not, and
+            // an empty `name <>` reads as a commit with a broken author rather
+            // than as one still being read.
+            if let Some(details) = &commit.details {
+                ui.label(
+                    RichText::new(format!(
+                        "{} <{}>",
+                        details.author_name, details.author_email
+                    ))
                     .font(style::ui(text::FS_12))
                     .color(p.fg_secondary),
-            );
-            ui.label(
-                RichText::new(format_date(commit.time))
-                    .font(style::mono(text::FS_11))
-                    .color(p.fg_muted),
-            );
+                );
+                ui.label(
+                    RichText::new(format_date(details.time))
+                        .font(style::mono(text::FS_11))
+                        .color(p.fg_muted),
+                );
+            }
         });
         ui.add_space(space::SP_3);
         self.commit_actions(ui, commit.id);
 
-        if !commit.body.is_empty() {
+        if !commit.body().unwrap_or_default().is_empty() {
             ui.add_space(space::SP_3);
             // Capped and scrolled: a long message would otherwise push the diff
             // down to a couple of visible lines, and the diff is what the pane
@@ -3187,7 +3312,7 @@ impl App {
                 .max_height(90.0)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(&commit.body)
+                        RichText::new(commit.body().unwrap_or_default())
                             .font(style::ui(text::FS_12))
                             .color(p.fg_secondary),
                     );
@@ -3330,6 +3455,25 @@ const DETAIL_W: f32 = 380.0;
 
 /// The avatar in front of an author's name, at the design system's size.
 const AVATAR: f32 = 16.0;
+
+/// The bar standing in for a summary that has not been read yet, and how solid
+/// it is. Wide enough to read as a line of text withheld, faint enough that a
+/// screenful of them is not a wall of stripes — this is on screen for a few
+/// hundred milliseconds and only ever on a repository large enough that the
+/// alternative was waiting a second for the window.
+const SKELETON_W: f32 = 220.0;
+const SKELETON_ALPHA: f32 = 0.18;
+
+/// A bar where a word has not arrived yet, centred on `at`.
+fn skeleton(painter: &egui::Painter, at: egui::Pos2, width: f32, color: Color32) {
+    const H: f32 = 8.0;
+
+    painter.rect_filled(
+        egui::Rect::from_min_size(pos2(at.x, at.y - H / 2.0), vec2(width.max(0.0), H)),
+        radius::XS,
+        color.gamma_multiply(SKELETON_ALPHA),
+    );
+}
 
 /// The search box, at the width the design system's `HistoryScreen` gives it.
 const SEARCH_W: f32 = 230.0;

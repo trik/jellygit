@@ -186,12 +186,30 @@ impl Default for Options {
 
 /// A commit, flattened into just what the graph and the commit list need.
 ///
-/// Deliberately owns its strings: the view holds these across frames, long
-/// after the odb handle they were decoded from has moved on.
+/// Split in two because the two halves cost so differently. Ids and parent
+/// links are the whole of what the graph needs to be drawn, and on a
+/// hundred-thousand-commit repository a walk produces them in about 36ms —
+/// gitoxide reads them straight out of the commit-graph file. Decoding each
+/// commit's message and author takes the best part of a second on top. So a
+/// walk hands back the shape with `details` empty, the window opens on that,
+/// and the text is read in afterwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub id: ObjectId,
     pub parents: Vec<ObjectId>,
+    /// The message and author, once they have been read. `None` means *not yet*
+    /// rather than *absent*, which is a distinction the UI has to draw: a row
+    /// with no summary is still loading, and a search that has not seen a row
+    /// cannot report it as not matching.
+    pub details: Option<Details>,
+}
+
+/// The text of a commit: everything that has to be decoded to know it.
+///
+/// Deliberately owns its strings: the view holds these across frames, long
+/// after the odb handle they were decoded from has moved on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Details {
     /// First line of the message.
     pub summary: String,
     /// Everything after the first line, trimmed. Empty when there is none.
@@ -200,6 +218,31 @@ pub struct Commit {
     pub author_email: String,
     /// Author time, in seconds since the Unix epoch.
     pub time: i64,
+}
+
+impl Commit {
+    /// First line of the message, once it has been read.
+    pub fn summary(&self) -> Option<&str> {
+        self.details.as_ref().map(|d| d.summary.as_str())
+    }
+
+    /// Everything after the first line, once it has been read.
+    pub fn body(&self) -> Option<&str> {
+        self.details.as_ref().map(|d| d.body.as_str())
+    }
+
+    pub fn author_name(&self) -> Option<&str> {
+        self.details.as_ref().map(|d| d.author_name.as_str())
+    }
+
+    pub fn author_email(&self) -> Option<&str> {
+        self.details.as_ref().map(|d| d.author_email.as_str())
+    }
+
+    /// Author time, in seconds since the Unix epoch, once it has been read.
+    pub fn time(&self) -> Option<i64> {
+        self.details.as_ref().map(|d| d.time)
+    }
 }
 
 /// What kind of thing a reference is, for grouping in the sidebar and for
@@ -384,12 +427,16 @@ impl Repo {
     }
 
     /// Walk history from the refs `scope` names, newest first, stopping after
-    /// `limit` commits.
+    /// `limit` commits — ids and parent links only.
     ///
     /// The walk starts from refs rather than just HEAD because a graph view is
     /// there to show branches that are *not* checked out — starting at HEAD
     /// would hide exactly the thing the user opened the app to look at.
-    pub fn history(&self, limit: usize, scope: Scope) -> Result<Vec<Commit>, Error> {
+    ///
+    /// No message is decoded here, and that is the point: this is what a window
+    /// waits on before it can draw anything, and it is two orders of magnitude
+    /// cheaper than the same walk with the text. See [`Repo::details`].
+    pub fn walk(&self, limit: usize, scope: Scope) -> Result<Vec<Commit>, Error> {
         let tips = tips(&self.refs()?, self.head()?.target, scope);
 
         if tips.is_empty() {
@@ -408,24 +455,61 @@ impl Repo {
         let mut out = Vec::new();
         for info in walk.take(limit) {
             let info = info.map_err(|e| Error::Walk(e.to_string()))?;
-            let commit = info.object().map_err(|e| Error::Walk(e.to_string()))?;
-            let commit = commit.decode().map_err(|e| Error::Walk(e.to_string()))?;
-
-            let message = commit.message();
-            let author = commit.author().map_err(|e| Error::Walk(e.to_string()))?;
-
             out.push(Commit {
                 id: info.id,
                 parents: info.parent_ids.iter().copied().collect(),
-                summary: message.summary().to_string(),
-                body: message
-                    .body
-                    .map(|b| b.to_string().trim().to_owned())
-                    .unwrap_or_default(),
-                author_name: author.name.to_string(),
-                author_email: author.email.to_string(),
-                time: author.seconds(),
+                details: None,
             });
+        }
+
+        Ok(out)
+    }
+
+    /// Read the message and author of each of `ids`, in the order given.
+    ///
+    /// Batched rather than one at a time so the caller can trade latency
+    /// against how soon a row on screen fills in: the cost is per commit, and
+    /// the batch size is the caller's choice of chunk.
+    pub fn details(&self, ids: &[ObjectId]) -> Result<Vec<Details>, Error> {
+        ids.iter()
+            .map(|id| {
+                let object = self
+                    .inner
+                    .find_object(*id)
+                    .map_err(|e| Error::Walk(e.to_string()))?;
+                let commit = object
+                    .try_to_commit_ref()
+                    .map_err(|e| Error::Walk(e.to_string()))?;
+
+                let message = commit.message();
+                let author = commit.author().map_err(|e| Error::Walk(e.to_string()))?;
+
+                Ok(Details {
+                    summary: message.summary().to_string(),
+                    body: message
+                        .body
+                        .map(|b| b.to_string().trim().to_owned())
+                        .unwrap_or_default(),
+                    author_name: author.name.to_string(),
+                    author_email: author.email.to_string(),
+                    time: author.seconds(),
+                })
+            })
+            .collect()
+    }
+
+    /// Walk history and read every message, in one call.
+    ///
+    /// What a caller wants when it needs the whole thing anyway and has nothing
+    /// to draw in the meantime. The app does not use it — it walks, draws, and
+    /// fills in — but the tests do, and it is the definition the two-step path
+    /// is checked against.
+    pub fn history(&self, limit: usize, scope: Scope) -> Result<Vec<Commit>, Error> {
+        let mut out = self.walk(limit, scope)?;
+        let ids: Vec<ObjectId> = out.iter().map(|c| c.id).collect();
+
+        for (commit, details) in out.iter_mut().zip(self.details(&ids)?) {
+            commit.details = Some(details);
         }
 
         Ok(out)

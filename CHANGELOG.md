@@ -7,6 +7,36 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **A large repository opens about eight times faster: 628ms to 81ms on odoo at
+  a hundred thousand commits.** History is now walked for its *shape* first and
+  read for its *words* afterwards. The walk hands back ids and parent links —
+  everything the graph is drawn from — and gitoxide reads those out of the
+  commit-graph file in 44ms; decoding every commit's summary and author was the
+  other 550ms, and none of it was needed to put a picture on screen.
+  - **The first 2,000 commits still arrive decoded**, so a repository that size
+    or smaller behaves exactly as it did before and never shows an intermediate
+    state. It costs 18ms on the way to the window.
+  - **The rest is read on the worker, a chunk at a time**, while the app is
+    already usable. A row whose text has not landed draws a bar where its
+    summary and author go — a blank row reads as a commit with no message,
+    which is a different thing.
+  - **Scrolling moves where the reading is happening**, so jumping to the
+    middle of a long history fills what you are looking at rather than making
+    you wait for everything above it. The rows skipped past are still read, once
+    it has been round.
+  - **A search knows the difference between "does not match" and "not read
+    yet".** Rows are judged again as their text arrives, and the count carries a
+    *still reading* note until it is complete — "no matches" out of a history
+    half of which has not been read is not an answer. A commit is findable by
+    hash from the moment the graph is drawn, since that is the one thing every
+    row has.
+  - Each walk is stamped, and text arriving for a walk that has since been
+    replaced is dropped. Row numbers only mean something within the walk they
+    were measured against; a chunk in flight across a fetch would otherwise
+    write summaries onto the wrong commits.
+
 ### Added
 
 - **Several repositories open at once, in tabs.** Each keeps its own history,

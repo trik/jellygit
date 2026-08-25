@@ -13,6 +13,15 @@
 //! The window that is loaded is the window that is searched. It is bounded by
 //! the history limit in the settings, and the box says how many commits that
 //! is rather than implying the whole repository.
+//!
+//! **A row whose text has not arrived yet cannot be judged.** History is walked
+//! for its shape first and read for its words afterwards, so for the first
+//! second of a large repository most rows have a hash and nothing else. Those
+//! rows are not matches, and they are not *not* matches either — they are
+//! unread, and [`Search::extend`] revisits them as their text lands rather than
+//! leaving a query typed early quietly wrong.
+
+use std::ops::Range;
 
 use jg_git::Commit;
 
@@ -39,7 +48,34 @@ impl Search {
     /// row index means nothing across a reload, so the matches cannot be kept.
     pub fn run(&mut self, commits: &[Commit]) {
         let was = self.current();
-        self.matches = find(commits, &self.query);
+        self.matches = find(commits, &self.query, 0..commits.len());
+        self.settle(was);
+    }
+
+    /// Judge `rows` again, their text having just arrived.
+    ///
+    /// Only those rows are re-read: the rest of the history has not changed,
+    /// and re-running the whole query on each of the fifty chunks a large
+    /// repository arrives in would spend more time searching than reading.
+    ///
+    /// Rows already matched inside `rows` are dropped and found again rather
+    /// than added to — a row can match on its hash before its text arrives, and
+    /// counting it twice would make "3 of 7" walk over the same commit twice.
+    pub fn extend(&mut self, commits: &[Commit], rows: Range<usize>) {
+        if !self.is_active() || rows.is_empty() {
+            return;
+        }
+
+        let was = self.current();
+        let from = self.matches.partition_point(|&m| m < rows.start);
+        let to = self.matches.partition_point(|&m| m < rows.end);
+        self.matches
+            .splice(from..to, find(commits, &self.query, rows));
+        self.settle(was);
+    }
+
+    /// Put the cursor back on the row it was on, or the next one below it.
+    fn settle(&mut self, was: Option<usize>) {
         self.at = match was {
             // Staying on the row already being looked at is what narrowing a
             // query means; failing that, the next one down, so typing walks
@@ -101,17 +137,13 @@ impl Search {
     }
 }
 
-/// The rows of `commits` that `query` matches, ascending.
-fn find(commits: &[Commit], query: &str) -> Vec<usize> {
+/// The rows of `commits` within `rows` that `query` matches, ascending.
+fn find(commits: &[Commit], query: &str, rows: Range<usize>) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
-    commits
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| hit(&c.summary, &c.author_name, &c.id.to_string(), &needle))
-        .map(|(i, _)| i)
+    rows.filter(|&row| commits.get(row).is_some_and(|c| hit(c, &needle)))
         .collect()
 }
 
@@ -122,27 +154,45 @@ fn find(commits: &[Commit], query: &str) -> Vec<usize> {
 /// matched only from its **start**, because that is the only part of one anybody
 /// types or pastes; a substring match would have `abc` hitting a thousand
 /// commits in a large repository and drown the two rows that were meant.
-fn hit(summary: &str, author: &str, hash: &str, needle: &str) -> bool {
-    summary.to_lowercase().contains(needle)
-        || author.to_lowercase().contains(needle)
-        || hash.starts_with(needle)
+///
+/// The hash is asked first because it is the one thing every row has: a commit
+/// whose text has not been read yet is still findable by the id under the
+/// cursor.
+fn hit(commit: &Commit, needle: &str) -> bool {
+    commit.id.to_string().starts_with(needle)
+        || commit
+            .summary()
+            .is_some_and(|s| s.to_lowercase().contains(needle))
+        || commit
+            .author_name()
+            .is_some_and(|a| a.to_lowercase().contains(needle))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jg_git::ObjectId;
+    use jg_git::{Details, ObjectId};
 
-    /// A commit with just the fields a search reads.
+    /// A commit whose text has been read.
     fn commit(hash: &str, summary: &str, author: &str) -> Commit {
+        Commit {
+            details: Some(Details {
+                summary: summary.to_owned(),
+                body: String::new(),
+                author_name: author.to_owned(),
+                author_email: String::new(),
+                time: 0,
+            }),
+            ..skeleton(hash)
+        }
+    }
+
+    /// A commit as a walk hands it back: an id, its links, and no text.
+    fn skeleton(hash: &str) -> Commit {
         Commit {
             id: ObjectId::from_hex(hash.as_bytes()).expect("40 hex characters"),
             parents: Vec::new(),
-            summary: summary.to_owned(),
-            body: String::new(),
-            author_name: author.to_owned(),
-            author_email: String::new(),
-            time: 0,
+            details: None,
         }
     }
 
@@ -287,6 +337,144 @@ mod tests {
             Some(2),
             "the next match below where we were, not the first in the history"
         );
+    }
+
+    /// The rows of a large repository arrive without their text. Reporting them
+    /// as not matching would make a query typed in the first second quietly
+    /// wrong, and it would look right.
+    #[test]
+    fn a_row_whose_text_has_not_arrived_is_not_judged_on_it() {
+        let history = vec![
+            commit(
+                "1111111111111111111111111111111111111111",
+                "Add the graph",
+                "Ada Lovelace",
+            ),
+            skeleton("2222222222222222222222222222222222222222"),
+        ];
+
+        let mut search = Search {
+            query: "add".into(),
+            ..Search::default()
+        };
+        search.run(&history);
+
+        assert_eq!(search.matches, [0]);
+    }
+
+    /// The one thing every row has from the moment the graph is drawn, so it is
+    /// findable straight away.
+    #[test]
+    fn a_hash_is_matched_before_the_text_has_arrived() {
+        let mut search = Search {
+            query: "abcdef".into(),
+            ..Search::default()
+        };
+        search.run(&[skeleton("abcdef0000000000000000000000000000000000")]);
+
+        assert_eq!(search.matches, [0]);
+    }
+
+    #[test]
+    fn text_arriving_brings_in_the_rows_it_matches() {
+        let mut history = vec![
+            commit(
+                "1111111111111111111111111111111111111111",
+                "Add the graph",
+                "Ada Lovelace",
+            ),
+            skeleton("2222222222222222222222222222222222222222"),
+            skeleton("3333333333333333333333333333333333333333"),
+        ];
+
+        let mut search = Search {
+            query: "add".into(),
+            ..Search::default()
+        };
+        search.run(&history);
+        assert_eq!(search.matches, [0], "only the row that had been read");
+
+        history[1] = commit(
+            "2222222222222222222222222222222222222222",
+            "Add the sidebar",
+            "Grace Hopper",
+        );
+        search.extend(&history, 1..2);
+
+        assert_eq!(
+            search.matches,
+            [0, 1],
+            "and in the order they are on screen"
+        );
+    }
+
+    #[test]
+    fn text_arriving_leaves_the_matches_outside_it_alone() {
+        let mut history = history();
+        history.push(skeleton("5555555555555555555555555555555555555555"));
+
+        let mut search = searching("lovelace");
+        assert_eq!(search.matches, [0, 2]);
+
+        search.extend(&history, 4..5);
+
+        assert_eq!(search.matches, [0, 2]);
+    }
+
+    /// A row can match on its hash before its text arrives. Judging it again
+    /// has to replace that match, not add a second one beside it.
+    #[test]
+    fn a_row_that_matched_on_its_hash_is_not_counted_twice_when_its_text_lands() {
+        let mut history = vec![skeleton("abcdef0000000000000000000000000000000000")];
+
+        let mut search = Search {
+            query: "abcdef".into(),
+            ..Search::default()
+        };
+        search.run(&history);
+        assert_eq!(search.hits(), 1);
+
+        history[0] = commit(
+            "abcdef0000000000000000000000000000000000",
+            "Add the sidebar",
+            "Ada Lovelace",
+        );
+        search.extend(&history, 0..1);
+
+        assert_eq!(search.matches, [0]);
+        assert_eq!(search.label(), "1 of 1");
+    }
+
+    /// Text landing somewhere else must not move the user off the match they
+    /// are reading — this arrives while they are looking at the screen.
+    #[test]
+    fn text_arriving_does_not_move_the_match_being_looked_at() {
+        let mut history = history();
+        history.push(skeleton("5555555555555555555555555555555555555555"));
+
+        let mut search = searching("lovelace");
+        search.step(true);
+        assert_eq!(search.current(), Some(2));
+
+        history[4] = commit(
+            "5555555555555555555555555555555555555555",
+            "Tidy up",
+            "Ada Lovelace",
+        );
+        search.extend(&history, 4..5);
+
+        assert_eq!(search.current(), Some(2), "still on the same commit");
+        assert_eq!(search.label(), "2 of 3");
+    }
+
+    #[test]
+    fn text_arriving_with_nothing_typed_is_not_a_search() {
+        let mut search = Search::default();
+
+        search.extend(&history(), 0..4);
+
+        assert_eq!(search.hits(), 0);
+        assert!(!search.is_active());
     }
 
     #[test]

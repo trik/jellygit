@@ -104,7 +104,7 @@ fn changes_are_reported_against_the_first_parent_of_a_merge() {
         .history(usize::MAX, Scope::All)
         .unwrap()
         .into_iter()
-        .find(|c| c.summary == "merge side")
+        .find(|c| c.summary() == Some("merge side"))
         .unwrap();
     let changes = repo.changes(merge.id).unwrap();
 

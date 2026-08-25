@@ -1,7 +1,15 @@
 mod support;
 
-use jg_git::{RefKind, Repo, Scope};
+use jg_git::{Commit, RefKind, Repo, Scope};
 use support::Fixture;
+
+/// A commit's summary, where it has certainly been read.
+///
+/// `history` decodes every commit it hands back, so anything it returns has
+/// one; a `walk` does not, and the tests that use one say so themselves.
+fn said(commit: &Commit) -> &str {
+    commit.summary().expect("history reads every message")
+}
 
 #[test]
 fn opens_a_repository_and_reports_its_workdir() {
@@ -54,7 +62,7 @@ fn history_is_newest_first() {
     let repo = Repo::open(f.path()).unwrap();
     let log = repo.history(usize::MAX, Scope::All).unwrap();
 
-    let summaries: Vec<&str> = log.iter().map(|c| c.summary.as_str()).collect();
+    let summaries: Vec<&str> = log.iter().map(said).collect();
     assert_eq!(summaries, ["three", "two", "one"]);
 }
 
@@ -82,7 +90,11 @@ fn history_honours_the_limit() {
     let log = repo.history(4, Scope::All).unwrap();
 
     assert_eq!(log.len(), 4);
-    assert_eq!(log[0].summary, "c9", "the limit keeps the newest commits");
+    assert_eq!(
+        log[0].summary(),
+        Some("c9"),
+        "the limit keeps the newest commits"
+    );
 }
 
 #[test]
@@ -93,13 +105,13 @@ fn commits_carry_their_author_and_summary() {
     let repo = Repo::open(f.path()).unwrap();
     let c = &repo.history(usize::MAX, Scope::All).unwrap()[0];
 
-    assert_eq!(c.summary, "only");
-    assert_eq!(c.author_name, "Test");
-    assert_eq!(c.author_email, "test@example.com");
+    assert_eq!(c.summary(), Some("only"));
+    assert_eq!(c.author_name(), Some("Test"));
+    assert_eq!(c.author_email(), Some("test@example.com"));
     // Checked against git's own reading of the same commit rather than a
     // hard-coded constant, so this stays honest if the fixture clock changes.
     let expected: i64 = f.git(&["log", "-1", "--format=%at"]).parse().unwrap();
-    assert_eq!(c.time, expected);
+    assert_eq!(c.time(), Some(expected));
 }
 
 #[test]
@@ -117,8 +129,8 @@ fn a_multi_line_message_is_summarised_by_its_first_line() {
     let repo = Repo::open(f.path()).unwrap();
     let c = &repo.history(usize::MAX, Scope::All).unwrap()[0];
 
-    assert_eq!(c.summary, "the subject");
-    assert!(c.body.contains("the body goes here"));
+    assert_eq!(c.summary(), Some("the subject"));
+    assert!(c.body().unwrap().contains("the body goes here"));
 }
 
 #[test]
@@ -133,7 +145,7 @@ fn history_includes_branches_that_are_not_checked_out() {
     let repo = Repo::open(f.path()).unwrap();
     let log = repo.history(usize::MAX, Scope::All).unwrap();
 
-    let summaries: Vec<&str> = log.iter().map(|c| c.summary.as_str()).collect();
+    let summaries: Vec<&str> = log.iter().map(said).collect();
     assert!(
         summaries.contains(&"on the side"),
         "a graph view has to show every branch, not just HEAD: {summaries:?}"
@@ -155,7 +167,7 @@ fn history_reports_a_merge_with_both_parents() {
     let log = repo.history(usize::MAX, Scope::All).unwrap();
     let merge = log
         .iter()
-        .find(|c| c.summary == "merge side")
+        .find(|c| c.summary() == Some("merge side"))
         .expect("merge commit");
 
     assert_eq!(merge.parents.len(), 2);
@@ -303,7 +315,7 @@ fn local_walks_the_checkouts_own_commits_and_not_the_remotes() {
         .history(usize::MAX, Scope::Local)
         .expect("walk")
         .into_iter()
-        .map(|c| c.summary)
+        .map(|c| said(&c).to_owned())
         .collect();
 
     assert!(summaries.contains(&"only in the checkout".to_owned()));
@@ -323,7 +335,7 @@ fn remote_walks_the_remotes_commits_and_not_the_checkouts() {
         .history(usize::MAX, Scope::Remote)
         .expect("walk")
         .into_iter()
-        .map(|c| c.summary)
+        .map(|c| said(&c).to_owned())
         .collect();
 
     assert!(summaries.contains(&"only on the remote".to_owned()));
@@ -340,7 +352,7 @@ fn all_walks_both_sides_of_a_divergence() {
         .history(usize::MAX, Scope::All)
         .expect("walk")
         .into_iter()
-        .map(|c| c.summary)
+        .map(|c| said(&c).to_owned())
         .collect();
 
     assert!(summaries.contains(&"only in the checkout".to_owned()));
@@ -363,9 +375,94 @@ fn a_narrowed_walk_is_still_a_complete_history() {
                 assert!(
                     ids.contains(parent),
                     "{scope:?} lost the parent of {}",
-                    commit.summary
+                    said(commit)
                 );
             }
         }
     }
+}
+
+/// The graph needs ids and parent links; it does not need a word of text. On a
+/// large repository the two cost wildly different amounts — the walk is
+/// milliseconds and decoding every message is the best part of a second — so
+/// they are separate calls, and this is the one the window waits for.
+#[test]
+fn a_walk_carries_the_shape_of_the_history_and_none_of_its_text() {
+    let f = Fixture::empty();
+    f.commit("one");
+    f.commit("two");
+
+    let repo = Repo::open(f.path()).unwrap();
+    let log = repo.walk(usize::MAX, Scope::All).expect("walk");
+
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].parents, vec![log[1].id], "the links are all there");
+    assert!(
+        log.iter().all(|c| c.details.is_none()),
+        "a walk reads no messages"
+    );
+    assert!(log[0].summary().is_none());
+}
+
+#[test]
+fn details_read_the_text_a_walk_left_out() {
+    let f = Fixture::empty();
+    f.commit("one");
+    f.commit("two");
+
+    let repo = Repo::open(f.path()).unwrap();
+    let log = repo.walk(usize::MAX, Scope::All).expect("walk");
+    let ids: Vec<_> = log.iter().map(|c| c.id).collect();
+
+    let details = repo.details(&ids).expect("read the messages");
+
+    let summaries: Vec<&str> = details.iter().map(|d| d.summary.as_str()).collect();
+    assert_eq!(
+        summaries,
+        ["two", "one"],
+        "in the order they were asked for"
+    );
+    assert_eq!(details[0].author_name, "Test");
+}
+
+/// Asked for none, read none — rather than an error or a walk of everything.
+#[test]
+fn details_of_nothing_is_nothing() {
+    let f = Fixture::empty();
+    f.commit("one");
+
+    assert!(
+        Repo::open(f.path())
+            .unwrap()
+            .details(&[])
+            .expect("no ids is not a failure")
+            .is_empty()
+    );
+}
+
+/// The two paths have to agree, or a row would change its wording the moment
+/// its text arrived in the background.
+#[test]
+fn a_walk_filled_in_afterwards_matches_reading_it_all_at_once() {
+    let f = Fixture::empty();
+    std::fs::write(f.path().join("f.txt"), "x").unwrap();
+    f.git(&["add", "."]);
+    f.git(&[
+        "commit",
+        "--quiet",
+        "-m",
+        "the subject\n\nthe body goes here",
+    ]);
+    f.commit("later");
+
+    let repo = Repo::open(f.path()).unwrap();
+    let whole = repo.history(usize::MAX, Scope::All).expect("history");
+
+    let mut walked = repo.walk(usize::MAX, Scope::All).expect("walk");
+    let ids: Vec<_> = walked.iter().map(|c| c.id).collect();
+    for (commit, details) in walked.iter_mut().zip(repo.details(&ids).expect("details")) {
+        commit.details = Some(details);
+    }
+
+    assert_eq!(walked, whole);
 }

@@ -9,25 +9,50 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use jg_git::{
-    Applied, Chosen, Commit, ConflictFile, FileChange, FileDiff, Head, InProgress, Integrate,
-    Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset, Scope, Stash,
-    Status, Take,
+    Applied, Chosen, Commit, ConflictFile, Details, FileChange, FileDiff, Head, InProgress,
+    Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset,
+    Scope, Stash, Status, Take,
 };
 use jg_graph::Layout;
+
+use crate::fill::Fill;
 
 /// How much history to read before the Settings screen has said otherwise.
 /// Enough to cover any repository a person browses interactively, while
 /// bounding the work for a pathological one.
 const HISTORY_LIMIT: usize = 100_000;
 
+/// How many commits' text is read before [`Reply::Opened`] goes out.
+///
+/// A threshold, not a budget: a repository of this size or smaller arrives
+/// whole, so none of the machinery below is on the path of the repositories
+/// most people open, and there is no half-read state to have got wrong. It
+/// costs about 18ms on the way to the window, which does not show against a
+/// walk of a hundred thousand commits.
+const EAGER: usize = 2_000;
+
+/// How many commits' text is read at a time once the window is up.
+///
+/// A latency budget: at roughly 5µs a commit this is about 10ms, which is
+/// short enough that a request arriving behind one is not felt, and long
+/// enough that a hundred thousand commits do not mean a hundred thousand
+/// wake-ups. The same number as [`EAGER`] today, for unrelated reasons.
+const CHUNK: usize = 2_000;
+
 /// A repository, read and laid out, ready to draw.
 pub struct Loaded {
     pub path: PathBuf,
+    /// The shape of the history. Rows past the first [`EAGER`] arrive without
+    /// their text, which [`Reply::Details`] fills in afterwards.
     pub commits: Vec<Commit>,
     pub layout: Layout,
+    /// Which walk this is. Carried so that text arriving late can be told from
+    /// text arriving for a history that has since been read again — the row
+    /// numbers a chunk is addressed by mean nothing across a reload.
+    pub generation: u64,
     pub head: Head,
     /// Refs that point at a commit in `commits`, grouped by the row they belong
     /// against.
@@ -44,6 +69,7 @@ impl Loaded {
     ///
     /// A ref whose target is not in the window is kept in `refs` but has no
     /// row: it still belongs in the sidebar, it just cannot be drawn as a badge.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         path: PathBuf,
         commits: Vec<Commit>,
@@ -51,6 +77,7 @@ impl Loaded {
         head: Head,
         remotes: Vec<String>,
         default_remote: Option<String>,
+        generation: u64,
     ) -> Self {
         let layout = jg_graph::layout(&commits, |c| c.id, |c| c.parents.as_slice());
 
@@ -68,11 +95,90 @@ impl Loaded {
             path,
             commits,
             layout,
+            generation,
             head,
             refs_by_row,
             refs,
             remotes,
             default_remote,
+        }
+    }
+
+    /// How many rows at the top already have their text.
+    ///
+    /// Counted from the data rather than assumed to be [`EAGER`], so that a
+    /// repository shorter than one chunk is not left with a fill that thinks it
+    /// has work to do.
+    fn decoded(&self) -> usize {
+        self.commits
+            .iter()
+            .position(|c| c.details.is_none())
+            .unwrap_or(self.commits.len())
+    }
+}
+
+/// The history the worker is currently serving, and how much of its text has
+/// been read.
+struct History {
+    /// The commit at each row, in walk order — the same order the UI holds them
+    /// in, which is what lets a chunk be addressed by row number.
+    ids: Vec<ObjectId>,
+    fill: Fill,
+    generation: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            ids: Vec::new(),
+            fill: Fill::new(0),
+            generation: 0,
+        }
+    }
+}
+
+impl History {
+    /// Take up a freshly walked history, stamping it with a new generation.
+    fn adopt(&mut self, loaded: &mut Loaded) {
+        self.generation += 1;
+        loaded.generation = self.generation;
+
+        self.ids = loaded.commits.iter().map(|c| c.id).collect();
+        self.fill = Fill::new(self.ids.len());
+        self.fill.already_done(0..loaded.decoded());
+    }
+
+    /// Read the next chunk of text, if there is one and a repository to read it
+    /// from.
+    fn read_a_chunk(&mut self, repo: Option<&Repo>, out: &mut Vec<Reply>) {
+        let Some(repo) = repo else {
+            // Nothing to read from, and nothing will make one appear without a
+            // request arriving first. Giving up here is what keeps the loop
+            // from spinning on an empty channel.
+            self.fill.stop();
+            return;
+        };
+        let Some(rows) = self.fill.take(CHUNK) else {
+            return;
+        };
+
+        match repo.details(&self.ids[rows.clone()]) {
+            Ok(details) => out.push(Reply::Details {
+                generation: self.generation,
+                from: rows.start,
+                details,
+            }),
+            Err(e) => {
+                // One message, then stop. The rows are already marked read, so
+                // retrying them would spin, and a failure repeated once per
+                // chunk would bury whatever else the status bar had to say.
+                self.fill.stop();
+                out.push(Reply::Failed(e.to_string()));
+            }
+        }
+
+        if self.fill.is_done() {
+            out.push(Reply::Filled(self.generation));
         }
     }
 }
@@ -110,6 +216,16 @@ pub enum Request {
     /// view the user just clicked, so it re-reads at once rather than waiting
     /// for the next refresh.
     Scope(Scope),
+    /// The user is looking at row `from`; read the text there next.
+    ///
+    /// A nudge rather than an order: it moves where the background read is
+    /// working, and the rows it skips past are still read, once it has been
+    /// round. Sending one costs nothing, so the UI sends it whenever the rows
+    /// on screen have no text — including for a row that is about to be filled
+    /// in anyway.
+    Fill {
+        from: usize,
+    },
     Write(Write),
 }
 
@@ -216,6 +332,16 @@ pub enum Write {
 /// What comes back.
 pub enum Reply {
     Opened(Box<Loaded>),
+    /// The text for rows `from..from + details.len()` of the walk `generation`
+    /// names. Anything for an older generation is stale and must be dropped:
+    /// row 900 of the previous walk is a different commit.
+    Details {
+        generation: u64,
+        from: usize,
+        details: Vec<Details>,
+    },
+    /// Every row of `generation` has its text now.
+    Filled(u64),
     Changes(ObjectId, Vec<FileChange>),
     Diff(ObjectId, String, FileDiff),
     Status(Status),
@@ -286,8 +412,38 @@ impl Worker {
                     let mut options = Options::default();
                     let mut limit = HISTORY_LIMIT;
                     let mut scope = Scope::default();
+                    // The text the walk left out, and how far through reading
+                    // it we are.
+                    let mut history = History::default();
 
-                    for request in requests {
+                    loop {
+                        // With text still to read, an empty channel is not a
+                        // reason to sleep — it is the chance to read some. With
+                        // nothing left, block, so an idle worker costs nothing.
+                        let request = if history.fill.is_done() {
+                            match requests.recv() {
+                                Ok(request) => request,
+                                Err(_) => break,
+                            }
+                        } else {
+                            match requests.try_recv() {
+                                Ok(request) => request,
+                                Err(TryRecvError::Disconnected) => break,
+                                Err(TryRecvError::Empty) => {
+                                    let mut out = Vec::new();
+                                    let repo = open.as_ref().map(|(repo, _)| repo);
+                                    history.read_a_chunk(repo, &mut out);
+
+                                    let gone = out.into_iter().any(|r| replies.send(r).is_err());
+                                    if gone {
+                                        break;
+                                    }
+                                    wake();
+                                    continue;
+                                }
+                            }
+                        };
+
                         // The requests that change what the worker reads *with*
                         // rather than asking it for something are settled here,
                         // where the state they change lives. What comes out is
@@ -327,11 +483,23 @@ impl Worker {
                                 scope = changed;
                                 Request::Reload
                             }
+                            Request::Fill { from } => {
+                                history.fill.prioritise(from);
+                                continue;
+                            }
                             request => request,
                         };
 
                         let mut out: Vec<Reply> = Vec::new();
-                        handle(request, &mut open, options, limit, scope, &mut out);
+                        handle(
+                            request,
+                            &mut open,
+                            &mut history,
+                            options,
+                            limit,
+                            scope,
+                            &mut out,
+                        );
 
                         // A send error means the UI is gone, so there is nothing
                         // left to do.
@@ -366,9 +534,11 @@ impl Worker {
 /// A write produces more than one reply: the outcome, then the state that
 /// outcome invalidated. Refreshing here rather than making the UI ask keeps the
 /// screen from ever showing a working tree that is one action out of date.
+#[allow(clippy::too_many_arguments)]
 fn handle(
     request: Request,
     open: &mut Option<(Repo, PathBuf)>,
+    history: &mut History,
     options: Options,
     limit: usize,
     scope: Scope,
@@ -376,9 +546,10 @@ fn handle(
 ) {
     if let Request::Open(path) = request {
         match load(&path, options, limit, scope) {
-            Ok((repo, loaded)) => {
+            Ok((repo, mut loaded)) => {
                 let mut refreshed = Vec::new();
                 refresh(&repo, &mut refreshed);
+                history.adopt(&mut loaded);
                 *open = Some((repo, loaded.path.clone()));
                 out.push(Reply::Opened(Box::new(loaded)));
                 out.extend(refreshed);
@@ -401,11 +572,17 @@ fn handle(
         Request::Clone { .. } | Request::CancelClone => {
             unreachable!("served on the clone thread, not here")
         }
-        Request::Options(_) | Request::HistoryLimit(_) | Request::Scope(_) => {
+        Request::Options(_)
+        | Request::HistoryLimit(_)
+        | Request::Scope(_)
+        | Request::Fill { .. } => {
             unreachable!("held by the loop, not served here")
         }
         Request::Reload => match reload(repo, path.clone(), limit, scope) {
-            Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
+            Ok(mut loaded) => {
+                history.adopt(&mut loaded);
+                out.push(Reply::Opened(Box::new(loaded)));
+            }
             Err(e) => out.push(Reply::Failed(e)),
         },
         Request::Changes(id) => match repo.changes(id) {
@@ -447,7 +624,10 @@ fn handle(
             refresh(repo, out);
             if moves_a_ref {
                 match reload(repo, path.clone(), limit, scope) {
-                    Ok(loaded) => out.push(Reply::Opened(Box::new(loaded))),
+                    Ok(mut loaded) => {
+                        history.adopt(&mut loaded);
+                        out.push(Reply::Opened(Box::new(loaded)));
+                    }
                     Err(e) => out.push(Reply::Failed(e)),
                 }
             }
@@ -813,15 +993,30 @@ fn run_clone(
 /// remote added or dropped in a terminal is exactly the kind of thing someone
 /// presses Refresh about, and gitoxide caches config for the life of the
 /// handle. It costs a reopen, which the history walk below dwarfs.
+/// The first [`EAGER`] rows come back decoded, and the rest do not: a
+/// repository small enough to fit in one chunk therefore arrives whole, with no
+/// intermediate state to have got wrong, and a large one shows its graph in the
+/// time the walk alone takes.
 fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<Loaded, String> {
     repo.reload().map_err(|e| e.to_string())?;
 
-    let commits = repo.history(limit, scope).map_err(|e| e.to_string())?;
+    let mut commits = repo.walk(limit, scope).map_err(|e| e.to_string())?;
+    let head_rows = commits.len().min(EAGER);
+    let ids: Vec<ObjectId> = commits[..head_rows].iter().map(|c| c.id).collect();
+    for (commit, details) in commits
+        .iter_mut()
+        .zip(repo.details(&ids).map_err(|e| e.to_string())?)
+    {
+        commit.details = Some(details);
+    }
+
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;
     let default_remote = repo.default_remote();
 
+    // Stamped by `History::adopt` on the way out; there is no generation to
+    // give it here, and one that was never adopted must not look current.
     Ok(Loaded::build(
         path,
         commits,
@@ -829,6 +1024,7 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
         head,
         remotes,
         default_remote,
+        0,
     ))
 }
 
@@ -841,11 +1037,13 @@ mod tests {
         Commit {
             id: id(byte),
             parents,
-            summary: format!("commit {byte}"),
-            body: String::new(),
-            author_name: "Test".into(),
-            author_email: "test@example.com".into(),
-            time: 0,
+            details: Some(Details {
+                summary: format!("commit {byte}"),
+                body: String::new(),
+                author_name: "Test".into(),
+                author_email: "test@example.com".into(),
+                time: 0,
+            }),
         }
     }
 
@@ -871,7 +1069,7 @@ mod tests {
     #[test]
     fn every_commit_gets_a_layout_row() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
-        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None);
+        let loaded = Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None, 1);
 
         assert_eq!(loaded.layout.rows.len(), 2);
     }
@@ -880,7 +1078,7 @@ mod tests {
     fn refs_are_grouped_against_the_row_they_point_at() {
         let commits = vec![commit(2, vec![id(1)]), commit(1, vec![])];
         let refs = vec![branch("main", 2), branch("old", 1), branch("also-here", 2)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None);
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None, 1);
 
         let names = |row: usize| -> Vec<String> {
             let mut names: Vec<String> = loaded.refs_by_row[&row]
@@ -905,7 +1103,7 @@ mod tests {
     fn a_ref_outside_the_window_is_listed_but_not_placed() {
         let commits = vec![commit(2, vec![])];
         let refs = vec![branch("main", 2), branch("far-away", 9)];
-        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None);
+        let loaded = Loaded::build("/tmp".into(), commits, refs, head(), vec![], None, 1);
 
         assert_eq!(loaded.refs.len(), 2, "the sidebar lists every branch");
         assert_eq!(loaded.refs_by_row.len(), 1);
@@ -930,10 +1128,86 @@ mod tests {
             },
             vec![],
             None,
+            1,
         );
 
         assert!(loaded.layout.rows.is_empty());
         assert!(loaded.refs_by_row.is_empty());
+    }
+
+    /// A commit with its text, and one as a walk hands it back.
+    fn walked(byte: u8) -> Commit {
+        Commit {
+            details: None,
+            ..commit(byte, vec![])
+        }
+    }
+
+    fn loaded(commits: Vec<Commit>) -> Loaded {
+        Loaded::build("/tmp".into(), commits, vec![], head(), vec![], None, 0)
+    }
+
+    #[test]
+    fn the_rows_that_came_decoded_are_counted_and_the_rest_are_not() {
+        let history = loaded(vec![commit(1, vec![]), commit(2, vec![]), walked(3)]);
+
+        assert_eq!(history.decoded(), 2);
+    }
+
+    /// Every walk is a different set of row numbers. Two of them must never
+    /// carry the same stamp, or a chunk still in flight when the history was
+    /// read again would be written onto whatever commit now sits at that row.
+    #[test]
+    fn reading_the_history_again_stamps_it_with_a_new_generation() {
+        let mut history = History::default();
+
+        let mut first = loaded(vec![commit(1, vec![])]);
+        history.adopt(&mut first);
+        let mut second = loaded(vec![commit(2, vec![])]);
+        history.adopt(&mut second);
+
+        assert_ne!(first.generation, second.generation);
+        assert_eq!(
+            second.generation, history.generation,
+            "the worker stamps its chunks with the newer one"
+        );
+    }
+
+    #[test]
+    fn a_history_that_arrived_whole_has_nothing_left_to_read() {
+        let mut history = History::default();
+
+        history.adopt(&mut loaded(vec![commit(1, vec![]), commit(2, vec![])]));
+
+        assert!(history.fill.is_done());
+    }
+
+    #[test]
+    fn a_history_with_rows_still_to_read_hands_them_out() {
+        let mut history = History::default();
+
+        history.adopt(&mut loaded(vec![commit(1, vec![]), walked(2), walked(3)]));
+
+        assert!(!history.fill.is_done());
+        assert_eq!(
+            history.fill.take(CHUNK),
+            Some(1..3),
+            "the row that arrived decoded is not read again"
+        );
+    }
+
+    /// Without this the worker would spin: an empty channel is its cue to read,
+    /// and with nothing to read from it would take that cue for ever.
+    #[test]
+    fn a_read_with_no_repository_open_gives_up_rather_than_spinning() {
+        let mut history = History::default();
+        history.adopt(&mut loaded(vec![walked(1), walked(2)]));
+
+        let mut out = Vec::new();
+        history.read_a_chunk(None, &mut out);
+
+        assert!(history.fill.is_done());
+        assert!(out.is_empty(), "and says nothing about it");
     }
 
     #[test]

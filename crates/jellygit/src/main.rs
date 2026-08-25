@@ -6,6 +6,7 @@ mod commands;
 mod commit;
 mod conflicts;
 mod diff;
+mod fill;
 mod graph;
 mod icons;
 mod prefs;
