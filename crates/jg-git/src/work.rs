@@ -120,6 +120,50 @@ impl FileStatus {
     }
 }
 
+/// What a submodule's own working tree is doing, out of porcelain v2's `sub`
+/// field.
+///
+/// A submodule is one entry in the superproject's status, and collapsing it to
+/// a plain `M` loses the distinction that matters: *the pointer moved* and
+/// *somebody left work in there* are different situations, and committing the
+/// first when you meant the second records a commit that exists only on your
+/// disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Submodule {
+    /// The commit it is checked out at is not the one the superproject records.
+    /// This is the change a commit would capture.
+    pub commit_changed: bool,
+    /// Tracked files inside it have been edited. A commit here records nothing
+    /// of them — they are the submodule's to commit.
+    pub modified: bool,
+    /// It has untracked files inside it.
+    pub untracked: bool,
+}
+
+impl Submodule {
+    /// Read the four-character `sub` field: `N...` for an ordinary path, or
+    /// `S<C><M><U>` for a submodule.
+    ///
+    /// `None` where the path is not a submodule at all, which is every entry in
+    /// a repository that has none.
+    fn from_field(field: &[u8]) -> Option<Self> {
+        match field {
+            [b'S', commit, modified, untracked] => Some(Self {
+                commit_changed: *commit == b'C',
+                modified: *modified == b'M',
+                untracked: *untracked == b'U',
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether it has anything in it that a commit in the superproject will not
+    /// record — the reason to go and look inside.
+    pub fn dirty(self) -> bool {
+        self.modified || self.untracked
+    }
+}
+
 /// How many lines a change added and removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lines {
@@ -148,6 +192,9 @@ pub struct StatusEntry {
     /// too numerous to be worth reading.
     pub index_lines: Option<Lines>,
     pub worktree_lines: Option<Lines>,
+    /// Set where this path is a submodule rather than a file, with what its own
+    /// working tree is doing.
+    pub submodule: Option<Submodule>,
 }
 
 /// The working tree, as the commit screen sees it.
@@ -964,6 +1011,7 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     conflicted: false,
                     index_lines: None,
                     worktree_lines: None,
+                    submodule: Submodule::from_field(fields[2]),
                 });
             }
             // Rename or copy: same, plus a score, and the source path follows
@@ -986,6 +1034,7 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     conflicted: false,
                     index_lines: None,
                     worktree_lines: None,
+                    submodule: Submodule::from_field(fields[2]),
                 });
             }
             // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
@@ -1003,6 +1052,7 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                     conflicted: true,
                     index_lines: None,
                     worktree_lines: None,
+                    submodule: Submodule::from_field(fields[2]),
                 });
             }
             Some(b'?') => entries.push(StatusEntry {
@@ -1013,6 +1063,10 @@ fn parse_status(out: &[u8]) -> Vec<StatusEntry> {
                 conflicted: false,
                 index_lines: None,
                 worktree_lines: None,
+                // An untracked path has no `sub` field. A directory that turns
+                // out to hold a repository nobody has added is reported here,
+                // as a plain untracked path, which is what it is.
+                submodule: None,
             }),
             // `!` is an ignored path, which is not asked for, and `#` a header,
             // which is not either.

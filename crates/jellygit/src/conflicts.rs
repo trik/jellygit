@@ -1022,6 +1022,7 @@ mod tests {
             conflicted: true,
             index_lines: None,
             worktree_lines: None,
+            submodule: None,
         }
     }
 

@@ -9,6 +9,33 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **Submodules are legible, and open in a tab.** They were never broken — a
+  submodule showed up as a modified file called `vendor/lib` whose diff was the
+  two `Subproject commit <sha>` lines git actually stores — but nothing said it
+  was a submodule, and one distinction was being thrown away.
+  - **A `SUBMODULES` section in the sidebar**, listing what `.gitmodules` names,
+    with what each one is doing: *moved*, *changes inside*, both, or *not
+    cloned*. A submodule that has never been cloned is still listed, because
+    that is the state most worth being told about — the directory is simply
+    empty, and nothing else on screen explains why.
+  - **Clicking one opens it as its own tab.** Everything else about a submodule
+    is somebody else's repository, and the app already knows how to show one of
+    those. Its own history, branches, working tree and detached `HEAD` all work
+    as they do anywhere else.
+  - **The status no longer collapses a submodule to `M`.** `git status` reports
+    it as `S<C><M><U>` — the pointer moved, tracked content inside was
+    modified, there are untracked files inside — and jellygit was reading only
+    the first two characters of the record. Those mean different things:
+    committing records the pointer and nothing else, so work left inside a
+    submodule is work the commit will not carry, and a pointer moved to a
+    commit nobody has pushed is a repository only your machine can check out.
+    The row spells all of it out on hover.
+  - **`+1 −1` is gone from a submodule row**, replaced by the word *submodule*.
+    That count was real — it is the gitlink's two lines — but reading it as
+    "one line changed" is worse than reading nothing.
+  - Not included, and on the backlog: `submodule update --init`, `sync`,
+    recursive clone, and adding one. This release only reads.
+
 - **The repository is watched, so Refresh is no longer something you have to
   remember.** A file edited in another window, a branch moved in a terminal, a
   fetch someone else's script ran — all of it shows up on its own, within about

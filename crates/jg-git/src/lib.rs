@@ -22,7 +22,9 @@ pub use conflict::{
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use stash::{Applied, Stash};
-pub use work::{FileStatus, Integrate, Integrated, Lines, Pulled, Reset, Status, StatusEntry};
+pub use work::{
+    FileStatus, Integrate, Integrated, Lines, Pulled, Reset, Status, StatusEntry, Submodule,
+};
 
 /// Anything that can go wrong reading or changing a repository.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +41,8 @@ pub enum Error {
     Diff(String),
     #[error("could not read the index: {0}")]
     Index(String),
+    #[error("could not read the submodules: {0}")]
+    Submodules(String),
     /// A git command ran and failed. `stderr` is git's own message, which is
     /// usually the most useful thing to show.
     #[error("{command} failed: {stderr}")]
@@ -338,6 +342,41 @@ pub struct Head {
     pub target: Option<ObjectId>,
 }
 
+/// A repository pinned inside this one at a commit.
+///
+/// Read from `.gitmodules` and the index, so a submodule that has never been
+/// cloned is still listed — which is the state a user most needs to be told
+/// about, because the directory is simply empty and nothing else says why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmoduleEntry {
+    /// Path relative to the working tree root, as `.gitmodules` gives it.
+    pub path: String,
+    /// Where it is cloned from, where `.gitmodules` says.
+    pub url: Option<String>,
+    /// The commit the superproject's index points at.
+    pub recorded: Option<ObjectId>,
+    /// The commit it is actually checked out at. `None` until it is cloned.
+    pub checked_out: Option<ObjectId>,
+    /// Whether it has been cloned and checked out at all. An uncloned
+    /// submodule is an empty directory, and opening it is not possible.
+    pub cloned: bool,
+}
+
+impl SubmoduleEntry {
+    /// Whether the checkout is somewhere other than where the superproject
+    /// points.
+    ///
+    /// `false` when it has not been cloned: there is nothing to differ from,
+    /// and reporting "moved" for an empty directory would send someone looking
+    /// for a change nobody made.
+    pub fn moved(&self) -> bool {
+        match (self.recorded, self.checked_out) {
+            (Some(recorded), Some(checked_out)) => recorded != checked_out,
+            _ => false,
+        }
+    }
+}
+
 pub struct Repo {
     inner: gix::Repository,
     options: Options,
@@ -388,6 +427,64 @@ impl Repo {
             branch: head.referent_name().map(|name| name.shorten().to_string()),
             target: head.id().map(|id| id.detach()),
         })
+    }
+
+    /// Every submodule `.gitmodules` names, sorted by path.
+    ///
+    /// A repository with no `.gitmodules` has none, which is not an error — it
+    /// is the ordinary case.
+    pub fn submodules(&self) -> Result<Vec<SubmoduleEntry>, Error> {
+        let Some(found) = self
+            .inner
+            .submodules()
+            .map_err(|e| Error::Submodules(e.to_string()))?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut out: Vec<SubmoduleEntry> = found
+            .map(|submodule| {
+                let path = submodule
+                    .path()
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|_| submodule.name().to_string());
+
+                // Every one of these is read separately, and any of them can
+                // fail on its own — a malformed url, a submodule removed from
+                // the index but not from `.gitmodules`. None of those is a
+                // reason to refuse to list the rest, so each falls back to "not
+                // known" rather than to an error.
+                let state = submodule.state().ok();
+                let cloned = state.is_some_and(|s| s.repository_exists && s.worktree_checkout);
+
+                SubmoduleEntry {
+                    path,
+                    url: submodule.url().ok().map(|u| u.to_bstring().to_string()),
+                    recorded: submodule.index_id().ok().flatten(),
+                    // Asked of the submodule itself rather than of the
+                    // superproject: `index_id` and `head_id` are both what the
+                    // *parent* records, and neither says where the checkout
+                    // actually is.
+                    //
+                    // Only where there *is* a checkout. `git submodule deinit`
+                    // removes the working tree but keeps the repository under
+                    // `.git/modules`, so opening it still succeeds and still
+                    // answers with a commit — one that names nothing on disk.
+                    checked_out: cloned
+                        .then(|| submodule.open().ok().flatten())
+                        .flatten()
+                        .and_then(|repo| {
+                            // Detached inside the closure: the id borrows the
+                            // repository, which does not outlive this call.
+                            repo.head_id().ok().map(|id| id.detach())
+                        }),
+                    cloned,
+                }
+            })
+            .collect();
+
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     /// Every local branch, remote branch and tag, sorted by kind and then name.

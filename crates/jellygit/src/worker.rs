@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, Details, FileChange, FileDiff, Head, InProgress,
     Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset,
-    Scope, Stash, Status, Take,
+    Scope, Stash, Status, SubmoduleEntry, Take,
 };
 use jg_graph::Layout;
 
@@ -66,6 +66,11 @@ pub struct Loaded {
     pub remotes: Vec<String>,
     /// The one to act on when the user has not picked, as git would choose it.
     pub default_remote: Option<String>,
+    /// Repositories pinned inside this one. Read with the refs rather than with
+    /// the status: `.gitmodules` is committed, so the *list* changes when the
+    /// history does, and what is going on inside each one travels with the
+    /// status instead.
+    pub submodules: Vec<SubmoduleEntry>,
 }
 
 impl Loaded {
@@ -82,6 +87,7 @@ impl Loaded {
         head: Head,
         remotes: Vec<String>,
         default_remote: Option<String>,
+        submodules: Vec<SubmoduleEntry>,
         generation: u64,
     ) -> Self {
         let layout = jg_graph::layout(&commits, |c| c.id, |c| c.parents.as_slice());
@@ -107,6 +113,7 @@ impl Loaded {
             refs,
             remotes,
             default_remote,
+            submodules,
         }
     }
 
@@ -1030,6 +1037,9 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
     let remotes = repo.remotes().map_err(|e| e.to_string())?;
     let default_remote = repo.default_remote();
     let git_dir = repo.git_dir().to_path_buf();
+    // A malformed `.gitmodules` is not a reason to refuse to open the
+    // repository: the rest of it reads perfectly well without them.
+    let submodules = repo.submodules().unwrap_or_default();
 
     // Stamped by `History::adopt` on the way out; there is no generation to
     // give it here, and one that was never adopted must not look current.
@@ -1041,6 +1051,7 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
         head,
         remotes,
         default_remote,
+        submodules,
         0,
     ))
 }
@@ -1094,6 +1105,7 @@ mod tests {
             head(),
             vec![],
             None,
+            vec![],
             1,
         );
 
@@ -1112,6 +1124,7 @@ mod tests {
             head(),
             vec![],
             None,
+            vec![],
             1,
         );
 
@@ -1146,6 +1159,7 @@ mod tests {
             head(),
             vec![],
             None,
+            vec![],
             1,
         );
 
@@ -1173,6 +1187,7 @@ mod tests {
             },
             vec![],
             None,
+            vec![],
             1,
         );
 
@@ -1197,6 +1212,7 @@ mod tests {
             head(),
             vec![],
             None,
+            vec![],
             0,
         )
     }

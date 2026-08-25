@@ -1,7 +1,7 @@
 //! The application: sidebar, commit graph, commit detail.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{
@@ -1559,6 +1559,21 @@ impl App {
         // Cloned so that the click handler below can borrow `self` mutably.
         let refs = repo.refs.clone();
         let head = repo.head.branch.clone();
+        let submodules = repo.submodules.clone();
+        let root = repo.path.clone();
+        // What each submodule's own working tree is doing, which travels with
+        // the status rather than with the list.
+        let inside: HashMap<String, jg_git::Submodule> = tab
+            .status
+            .as_ref()
+            .map(|status| {
+                status
+                    .entries
+                    .iter()
+                    .filter_map(|e| Some((e.path.clone(), e.submodule?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let rows: HashMap<ObjectId, usize> = repo
             .commits
             .iter()
@@ -1667,9 +1682,94 @@ impl App {
                     });
                 }
             }
+
+            self.submodule_list(ui, &submodules, &inside, &root);
         });
 
         self.stash_card(ui);
+    }
+
+    /// Repositories pinned inside this one, under the refs.
+    ///
+    /// The design system has nothing like this — it has no notion of a
+    /// submodule at all — so the section borrows the shape of the ref groups
+    /// above it: a muted caps heading and a list of mono identifiers, since a
+    /// submodule path is an identifier and not prose.
+    ///
+    /// A click *opens it as its own tab*, which is the whole reason this is
+    /// worth having. Everything else about a submodule is somebody else's
+    /// repository, and the app already knows how to show one of those.
+    fn submodule_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        submodules: &[jg_git::SubmoduleEntry],
+        inside: &HashMap<String, jg_git::Submodule>,
+        root: &Path,
+    ) {
+        if submodules.is_empty() {
+            return;
+        }
+        let p = self.palette;
+
+        ui.add_space(space::SP_5);
+        ui.label(
+            RichText::new("SUBMODULES")
+                .font(style::medium(text::FS_11))
+                .color(p.fg_muted),
+        );
+        ui.add_space(space::SP_1);
+
+        for entry in submodules {
+            let state = inside.get(&entry.path).copied().unwrap_or_default();
+            // Both at once is the ordinary case for a submodule somebody is
+            // working in — the pointer has moved *and* there is more in there
+            // uncommitted — and they call for different things, so the row says
+            // both rather than picking the more severe.
+            let mut notes = Vec::new();
+            if entry.moved() || state.commit_changed {
+                notes.push("moved");
+            }
+            if state.dirty() {
+                notes.push("changes inside");
+            }
+
+            // Not cloned overrides rather than joins: the directory is empty,
+            // so there is nothing in it to have moved or been changed.
+            let (note, colour) = if !entry.cloned {
+                (Some("not cloned".to_owned()), p.fg_muted)
+            } else if notes.is_empty() {
+                (None, p.fg_secondary)
+            } else {
+                (Some(notes.join(" · ")), p.warning)
+            };
+
+            let response = ui.selectable_label(
+                false,
+                RichText::new(&entry.path)
+                    .font(style::mono(text::FS_12))
+                    .color(colour),
+            );
+            if let Some(note) = note {
+                ui.label(
+                    RichText::new(format!("   {note}"))
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                );
+            }
+
+            let response = match (&entry.url, entry.cloned) {
+                // Said on the row rather than left to fail on the click: the
+                // directory is empty and nothing else on screen explains why.
+                (_, false) => response
+                    .on_hover_text("Not cloned yet — `git submodule update --init` in a terminal"),
+                (Some(url), _) => response.on_hover_text(format!("Open in a tab  ·  {url}")),
+                (None, _) => response.on_hover_text("Open in a tab"),
+            };
+
+            if response.clicked() && entry.cloned {
+                self.open(root.join(&entry.path));
+            }
+        }
     }
 
     /// The design system's pinned card at the foot of the sidebar: how much is

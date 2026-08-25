@@ -503,16 +503,34 @@ impl Changes {
         );
         x += STATUS_W + space::SP_3;
 
-        let lines = match side {
-            Side::Staged => entry.index_lines,
-            Side::Unstaged => entry.worktree_lines,
+        // A submodule's `+1 −1` is the two `Subproject commit` lines of the
+        // gitlink, and reading it as "one line changed" is worse than reading
+        // nothing — what changed is which commit is pinned. The word goes in
+        // that column instead, which is also the only place the row says it is
+        // a submodule at all.
+        let lines = match (entry.submodule, side) {
+            (Some(_), _) => None,
+            (None, Side::Staged) => entry.index_lines,
+            (None, Side::Unstaged) => entry.worktree_lines,
         };
-        let counted = diff::counts(
-            &painter,
-            p,
-            pos2(rect.max.x - space::SP_3, rect.center().y),
-            lines,
-        );
+        let right = pos2(rect.max.x - space::SP_3, rect.center().y);
+        let counted = match entry.submodule {
+            Some(_) => {
+                let galley = painter.layout_no_wrap(
+                    "submodule".to_owned(),
+                    style::ui(text::FS_11),
+                    p.fg_muted,
+                );
+                let width = galley.size().x;
+                painter.galley(
+                    pos2(right.x - width, right.y - galley.size().y / 2.0),
+                    galley,
+                    p.fg_muted,
+                );
+                width
+            }
+            None => diff::counts(&painter, p, right, lines),
+        };
 
         // Paths run off the left rather than the right when they are too long:
         // the file name is what identifies the row, and it lives at the end.
@@ -538,9 +556,29 @@ impl Changes {
             p.fg_primary,
         );
 
-        let hint = match &entry.from {
-            Some(from) => format!("{}\nrenamed from {from}", entry.path),
-            None => entry.path.clone(),
+        let hint = match (&entry.from, entry.submodule) {
+            (Some(from), _) => format!("{}\nrenamed from {from}", entry.path),
+            // Spelled out because the consequences differ and the row cannot
+            // show them: committing records the pointer and nothing else, so
+            // work left inside a submodule is work this commit will not carry —
+            // and a pointer moved to a commit nobody has pushed is a repository
+            // only this machine can check out.
+            (None, Some(sub)) => {
+                let mut hint = format!("{}\nsubmodule", entry.path);
+                if sub.commit_changed {
+                    hint.push_str("\nthe commit it is pinned at has moved");
+                }
+                if sub.modified {
+                    hint.push_str(
+                        "\nit has modified files inside it, which this commit will not record",
+                    );
+                }
+                if sub.untracked {
+                    hint.push_str("\nit has untracked files inside it");
+                }
+                hint
+            }
+            (None, None) => entry.path.clone(),
         };
         let response = response.on_hover_text(hint);
 
@@ -861,6 +899,7 @@ mod tests {
             conflicted: false,
             index_lines: None,
             worktree_lines: None,
+            submodule: None,
         }
     }
 
