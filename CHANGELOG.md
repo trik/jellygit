@@ -14,11 +14,10 @@ The format follows [Keep a Changelog], and the project adheres to
   complaint rather than an answer. It now shows what it found and a **Create a
   repository here** button, with a line saying what that will do — `git init`
   adds a `.git` directory and touches nothing already in the folder.
-  - **git's own `init.defaultBranch` decides the first branch name.** Imposing
-    `main` would be a client quietly making a decision about your repositories
-    that git leaves to you — the same reasoning as `pull` asking rather than
-    always rebasing. If your git has no `init.defaultBranch`, you will get
-    `master`, because that is what `git init` does.
+  - **The first branch is called `main`**, and the name is a setting —
+    Settings → General → *First branch of a new repository*. **Cleared, git
+    decides**, out of its own `init.defaultBranch`, so anyone whose answer is
+    different is not stuck fighting a client that only has one.
   - Creating one where a repository already exists is refused rather than run:
     it is harmless in git, but it would report "created" about a repository
     that already has history in it.

@@ -202,8 +202,12 @@ pub enum Request {
     /// Make a repository at `path` and open it.
     ///
     /// Only ever sent after [`Reply::NotARepository`] said there was none, so
-    /// it is the answer to a question the app already asked.
-    Init(PathBuf),
+    /// it is the answer to a question the app already asked. `branch` is the
+    /// name for its first branch, or `None` to leave that to git.
+    Init {
+        path: PathBuf,
+        branch: Option<String>,
+    },
     /// Read history again, in place: a write moved the refs.
     Reload,
     Changes(ObjectId),
@@ -582,7 +586,7 @@ fn handle(
     // whatever the app does with a repository that has just opened, it should
     // do with one that has just been created.
     let request = match request {
-        Request::Init(path) => match jg_git::init(&path) {
+        Request::Init { path, branch } => match jg_git::init(&path, branch.as_deref()) {
             Ok(()) => Request::Open(path),
             Err(e) => {
                 out.push(Reply::Failed(e.to_string()));
@@ -617,7 +621,7 @@ fn handle(
     };
 
     match request {
-        Request::Open(_) | Request::Init(_) => unreachable!("handled above"),
+        Request::Open(_) | Request::Init { .. } => unreachable!("handled above"),
         Request::Clone { .. } | Request::CancelClone => {
             unreachable!("served on the clone thread, not here")
         }

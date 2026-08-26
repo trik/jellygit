@@ -67,7 +67,7 @@ impl DetailSide {
 }
 
 /// Everything the Settings screen can change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: Theme,
     pub density: Density,
@@ -86,6 +86,14 @@ pub struct Settings {
     /// Asking is the default — which history to write is the user's to choose,
     /// not something a client should decide on their behalf.
     pub pull_asks: bool,
+    /// What the first branch of a repository created here is called.
+    ///
+    /// `main`, because that is what this app's author wanted and what most
+    /// hosts now default to. **Cleared, git decides** out of its own
+    /// `init.defaultBranch` — which keeps the door open for anyone whose
+    /// answer is different, without making them fight a client that only has
+    /// one.
+    pub initial_branch: String,
     /// Whether the repository is watched, so that a change made elsewhere shows
     /// up without pressing Refresh. On by default; offered because watching is
     /// a per-directory cost on Linux and a very large working tree can exhaust
@@ -105,6 +113,7 @@ impl Default for Settings {
             conflict_view: FileView::default(),
             detail_side: DetailSide::default(),
             pull_asks: true,
+            initial_branch: "main".to_owned(),
             watch_files: true,
             options: Options::default(),
         }
@@ -179,6 +188,9 @@ impl Settings {
                     }
                 }
                 "pull-asks" => set(&mut out.pull_asks, value),
+                // Not `set`: any string is a legal value here, including the
+                // empty one, which means "let git decide".
+                "initial-branch" => out.initial_branch = value.to_owned(),
                 "watch-files" => set(&mut out.watch_files, value),
                 "fetch-prunes" => set(&mut out.options.fetch_prunes, value),
                 "untracked-files-all" => set(&mut out.options.untracked_all, value),
@@ -220,6 +232,7 @@ impl Settings {
              conflict-view = {view}\n\
              detail-side = {side}\n\
              pull-asks = {}\n\
+             initial-branch = {}\n\
              watch-files = {}\n\
              fetch-prunes = {}\n\
              untracked-files-all = {}\n\
@@ -229,6 +242,7 @@ impl Settings {
             o.diff_context,
             self.conflict_context,
             self.pull_asks,
+            self.initial_branch,
             self.watch_files,
             o.fetch_prunes,
             o.untracked_all,
@@ -265,6 +279,7 @@ mod tests {
             conflict_view: FileView::Inline,
             detail_side: DetailSide::Bottom,
             pull_asks: false,
+            initial_branch: "trunk".to_owned(),
             watch_files: false,
             options: Options {
                 diff_context: 6,
@@ -283,6 +298,24 @@ mod tests {
     #[test]
     fn a_settings_file_written_before_the_watcher_existed_still_watches() {
         assert!(Settings::parse("theme = light\n").watch_files);
+    }
+
+    #[test]
+    fn a_new_repository_starts_on_main_unless_told_otherwise() {
+        assert_eq!(Settings::default().initial_branch, "main");
+    }
+
+    /// Not a value that failed to parse — an answer. It means "whatever git's
+    /// own `init.defaultBranch` says", so it has to survive the round trip
+    /// rather than falling back to the default.
+    #[test]
+    fn an_empty_branch_name_is_kept_rather_than_defaulted() {
+        let settings = Settings {
+            initial_branch: String::new(),
+            ..Settings::default()
+        };
+
+        assert_eq!(Settings::parse(&settings.render()).initial_branch, "");
     }
 
     #[test]

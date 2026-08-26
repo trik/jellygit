@@ -466,7 +466,7 @@ impl App {
             ctx,
             Settings {
                 theme,
-                ..self.settings
+                ..self.settings.clone()
             },
         );
     }
@@ -477,8 +477,10 @@ impl App {
     /// ones it cares about are sent rather than reached for; everything else is
     /// read straight off `self.settings` where it is needed.
     fn apply(&mut self, ctx: &egui::Context, settings: Settings) {
-        let was = self.settings;
-        self.settings = settings;
+        // Cloned rather than moved: the body below both reads these and calls
+        // methods that take `&mut self`, and one settings change per click is
+        // not a place to mind a `String`.
+        let was = std::mem::replace(&mut self.settings, settings.clone());
 
         if settings.theme != was.theme {
             self.theme = settings.theme;
@@ -1481,7 +1483,7 @@ impl eframe::App for App {
                     }
                 }
                 View::Settings => {
-                    let mut settings = self.settings;
+                    let mut settings = self.settings.clone();
                     let why = self.tabs[self.current].watch_error.clone();
                     if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
                         self.apply(&ctx, settings);
@@ -1797,9 +1799,14 @@ impl App {
                 .clicked()
                 {
                     let at = at.to_path_buf();
+                    // Blank means "let git decide", which is what clearing the
+                    // setting is for — so it travels as `None` rather than as
+                    // an empty name no branch could have.
+                    let branch = Some(self.settings.initial_branch.trim().to_owned())
+                        .filter(|b| !b.is_empty());
                     self.tab_mut().no_repository = None;
                     self.tab_mut().opening = true;
-                    self.tab().worker.send(Request::Init(at));
+                    self.tab().worker.send(Request::Init { path: at, branch });
                 }
                 if widgets::button(
                     ui,

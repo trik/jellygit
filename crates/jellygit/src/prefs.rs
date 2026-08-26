@@ -176,6 +176,22 @@ impl Prefs {
         changed |= row(
             ui,
             p,
+            "First branch of a new repository",
+            "What `main` is called when jellygit creates a repository. Cleared, git decides — out of its own `init.defaultBranch`.",
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.initial_branch)
+                        .font(style::mono(text::FS_12))
+                        .hint_text(RichText::new("git's default").font(style::ui(text::FS_12)))
+                        .desired_width(120.0),
+                )
+                .changed()
+            },
+        );
+
+        changed |= row(
+            ui,
+            p,
             "Prune on fetch",
             "Also drop remote branches that have been deleted on the remote. git does not, by default.",
             |ui| toggle(ui, p, &mut s.options.fetch_prunes),

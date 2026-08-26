@@ -487,7 +487,7 @@ fn a_new_repository_can_be_made_in_an_empty_directory() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("fresh");
 
-    jg_git::init(&at).expect("init");
+    jg_git::init(&at, Some("main")).expect("init");
 
     let repo = Repo::open(&at).expect("open what was just made");
     assert!(repo.history(usize::MAX, Scope::All).unwrap().is_empty());
@@ -502,7 +502,7 @@ fn a_directory_with_files_already_in_it_can_become_a_repository() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("existing.txt"), "kept").unwrap();
 
-    jg_git::init(dir.path()).expect("init");
+    jg_git::init(dir.path(), Some("main")).expect("init");
 
     let repo = Repo::open(dir.path()).expect("open");
     let status = repo.status().expect("status");
@@ -521,7 +521,42 @@ fn making_a_repository_where_one_exists_is_refused() {
     f.commit("one");
 
     assert!(matches!(
-        jg_git::init(f.path()),
+        jg_git::init(f.path(), Some("main")),
         Err(jg_git::Error::AlreadyARepository(_))
     ));
+}
+
+#[test]
+fn the_first_branch_is_the_one_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("named");
+
+    jg_git::init(&at, Some("trunk")).expect("init");
+
+    let repo = Repo::open(&at).expect("open");
+    assert_eq!(repo.head().unwrap().branch.as_deref(), Some("trunk"));
+}
+
+/// What someone who cleared the setting is asking for: git decides, out of
+/// `init.defaultBranch`, exactly as `git init` in a terminal would.
+#[test]
+fn no_branch_asked_for_leaves_the_choice_to_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("gits-choice");
+
+    jg_git::init(&at, None).expect("init");
+
+    let branch = Repo::open(&at).unwrap().head().unwrap().branch;
+    assert!(branch.is_some(), "git always starts on some branch");
+}
+
+/// A blank box is a cleared setting, not a request for a branch called "".
+#[test]
+fn a_blank_branch_name_is_the_same_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("blank");
+
+    jg_git::init(&at, Some("   ")).expect("init should not be refused by git");
+
+    assert!(Repo::open(&at).unwrap().head().unwrap().branch.is_some());
 }

@@ -235,27 +235,29 @@ fn remove(path: &Path) {
 
 /// Make a new repository at `path`, creating the directory if it is not there.
 ///
-/// **git's own `init.defaultBranch` decides what the first branch is called**,
-/// and that is deliberate. This machine's owner may keep `main` in their global
-/// config and someone else's may not; a client that quietly imposed one would
-/// be making a decision about the user's repositories that git itself leaves to
-/// them. Same reasoning as `pull` asking rather than always rebasing.
+/// `branch` names the first branch. **`None` falls back to git's own
+/// `init.defaultBranch`**, which is what someone who cleared the setting is
+/// asking for — a client that could only ever impose its own answer would be
+/// deciding something about the user's repositories that git leaves to them.
 ///
 /// Refuses where a repository already exists, rather than running `git init` in
 /// it — which is harmless in git but would read here as "created", and the
 /// caller only ever asks because it was told there was nothing.
-pub fn init(path: &Path) -> Result<(), Error> {
+pub fn init(path: &Path, branch: Option<&str>) -> Result<(), Error> {
     if path.join(".git").exists() {
         return Err(Error::AlreadyARepository(path.to_owned()));
     }
     std::fs::create_dir_all(path)?;
 
-    let out = Command::new("git")
-        .arg("init")
-        .arg("--quiet")
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()?;
+    let mut command = Command::new("git");
+    command.arg("init").arg("--quiet");
+    // Blank is the same as absent: a name of nothing is not a branch, and git
+    // rejects `--initial-branch=` rather than ignoring it.
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        command.arg(format!("--initial-branch={branch}"));
+    }
+
+    let out = command.arg(path).stdin(Stdio::null()).output()?;
 
     if !out.status.success() {
         return Err(Error::Command {
