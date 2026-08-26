@@ -233,6 +233,40 @@ fn remove(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Make a new repository at `path`, creating the directory if it is not there.
+///
+/// **git's own `init.defaultBranch` decides what the first branch is called**,
+/// and that is deliberate. This machine's owner may keep `main` in their global
+/// config and someone else's may not; a client that quietly imposed one would
+/// be making a decision about the user's repositories that git itself leaves to
+/// them. Same reasoning as `pull` asking rather than always rebasing.
+///
+/// Refuses where a repository already exists, rather than running `git init` in
+/// it — which is harmless in git but would read here as "created", and the
+/// caller only ever asks because it was told there was nothing.
+pub fn init(path: &Path) -> Result<(), Error> {
+    if path.join(".git").exists() {
+        return Err(Error::AlreadyARepository(path.to_owned()));
+    }
+    std::fs::create_dir_all(path)?;
+
+    let out = Command::new("git")
+        .arg("init")
+        .arg("--quiet")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()?;
+
+    if !out.status.success() {
+        return Err(Error::Command {
+            command: "git init".to_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

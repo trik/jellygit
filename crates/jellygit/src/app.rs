@@ -176,6 +176,10 @@ struct Tab {
     error: Option<String>,
     /// Set between asking to open a repository and the reply arriving.
     opening: bool,
+    /// A directory the user opened that holds no repository, and above which
+    /// there is none either. Its own state rather than an error: there is
+    /// something sensible to do about it, and the screen offers to do it.
+    no_repository: Option<PathBuf>,
     /// Set while a write is in flight, so a second click cannot start another
     /// one on top of it.
     busy: bool,
@@ -268,6 +272,7 @@ impl Tab {
             repo: None,
             error: None,
             opening: false,
+            no_repository: None,
             busy: false,
             note: None,
             committing: false,
@@ -360,7 +365,7 @@ impl App {
         // The one opened from the command line counts as recent too — it is
         // the most recent there is — and this is the only way in that does not
         // go through `App::open`.
-        let mut recent = Recent::load();
+        let recent = Recent::load();
 
         // What was open last time, minus anything that has since stopped
         // being a repository. Checked here rather than at save: a folder can
@@ -383,7 +388,9 @@ impl App {
         // session already had it.
         let mut current = restored.current;
         if let Some(path) = open {
-            recent.remember(&path);
+            // Not remembered here either — see `open`. Started with no
+            // argument, this path is simply the current directory, which is
+            // very often somewhere inside a repository rather than its root.
             match tabs
                 .iter()
                 .position(|t| t.path.as_deref() == Some(path.as_path()))
@@ -528,11 +535,11 @@ impl App {
             return;
         }
 
-        // Remembered on the way in rather than once it loads: a path that
-        // turns out not to be a repository is still one the user meant to go
-        // back to, and the list is offered with no promise that every entry
-        // still opens.
-        self.recent.remember(&path);
+        // Deliberately *not* remembered here. `git` discovers the repository
+        // by walking upwards, so the path the user picked is often a
+        // subdirectory of the one that actually opens — and the recent list
+        // should hold repositories, not wherever somebody happened to be
+        // standing. It is remembered when `Opened` says where it landed.
 
         // The empty tab is a slot to fill, not something to keep beside the
         // repository that is about to replace it.
@@ -544,6 +551,7 @@ impl App {
         tab.path = Some(path.clone());
         tab.opening = true;
         tab.error = None;
+        tab.no_repository = None;
         tab.worker.send(Request::Open(path));
 
         self.save_session();
@@ -736,9 +744,56 @@ impl App {
 
         for reply in replies {
             match reply {
+                Reply::NotARepository(at_path) => {
+                    self.tabs[at].opening = false;
+                    self.tabs[at].no_repository = Some(at_path);
+                    // Not also an error: the screen is about to offer to make
+                    // one, and saying it twice — once in red, once as an
+                    // invitation — reads as two different problems.
+                    self.tabs[at].error = None;
+                }
                 Reply::Opened(loaded) => {
                     self.tabs[at].opening = false;
                     self.tabs[at].error = None;
+                    self.tabs[at].no_repository = None;
+
+                    // git discovers a repository by walking *upwards*, so what
+                    // opened is often not what was asked for — and running
+                    // `jellygit` with no argument asks for the current
+                    // directory, which makes that the ordinary case rather than
+                    // a mistake. The tab and the recent list take the root git
+                    // actually found, so a tab is named after a repository
+                    // instead of after whichever directory somebody was
+                    // standing in.
+                    let asked = self.tabs[at].path.replace(loaded.path.clone());
+                    if asked.is_some_and(|asked| asked != loaded.path) {
+                        // Said once, in the status bar, rather than as a banner:
+                        // this is the normal way the app is started, and a
+                        // warning that fires every time is one nobody reads.
+                        self.tabs[at].note = Some(format!(
+                            "Opened the repository above it, at {}",
+                            loaded.path.display()
+                        ));
+                    }
+                    self.recent.remember(&loaded.path);
+
+                    // Adopting the root can reveal that another tab is already
+                    // on this repository — opening `repo/src` while `repo` is
+                    // open would otherwise be two workers with two ideas of the
+                    // status, which is exactly what `open` refuses to do when
+                    // it can tell.
+                    if let Some(other) = self
+                        .tabs
+                        .iter()
+                        .position(|t| t.path.as_deref() == Some(loaded.path.as_path()))
+                        .filter(|other| *other != at)
+                    {
+                        self.close_tab(at);
+                        self.focus(other);
+                        self.save_session();
+                        continue;
+                    }
+                    self.save_session();
                     // Rows past the first chunk arrive without their text, and
                     // it comes in behind this. A repository small enough to
                     // arrive whole is filling nothing.
@@ -1687,6 +1742,80 @@ impl App {
         });
 
         self.stash_card(ui);
+    }
+
+    /// A directory with no repository in it, and the way to make one.
+    ///
+    /// Drawn where the history would be rather than as an error bar. Nothing
+    /// has gone wrong — the user opened a folder that is not a repository yet,
+    /// which is a perfectly ordinary thing to do on purpose, and the only
+    /// useful reply is to offer the thing they probably came to do.
+    fn offer_to_init(&mut self, ui: &mut egui::Ui, at: &Path) {
+        let p = self.palette;
+
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No repository here")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new(at.display().to_string())
+                    .font(style::mono(text::FS_12))
+                    .color(p.fg_secondary),
+            );
+            ui.add_space(space::SP_1);
+            // Says what it will and will not do. `git init` touches nothing
+            // that is already there, and somebody about to run it on a folder
+            // of real work deserves to be told that before they click.
+            ui.label(
+                RichText::new(
+                    "Creating one adds a .git directory. Nothing already in the folder is \
+                     touched or committed.",
+                )
+                .font(style::ui(text::FS_12))
+                .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_5);
+
+            ui.horizontal(|ui| {
+                // Centred by hand: `vertical_centered` centres each widget, and
+                // a row of two would otherwise sit left of where the text is.
+                let buttons = 150.0 + space::SP_2 + 130.0;
+                ui.add_space((ui.available_width() - buttons).max(0.0) / 2.0);
+
+                if widgets::button(
+                    ui,
+                    &p,
+                    widgets::Variant::Primary,
+                    widgets::Size::Medium,
+                    Some(Icon::Plus),
+                    "Create a repository here",
+                    true,
+                )
+                .clicked()
+                {
+                    let at = at.to_path_buf();
+                    self.tab_mut().no_repository = None;
+                    self.tab_mut().opening = true;
+                    self.tab().worker.send(Request::Init(at));
+                }
+                if widgets::button(
+                    ui,
+                    &p,
+                    widgets::Variant::Secondary,
+                    widgets::Size::Medium,
+                    Some(Icon::Folder),
+                    "Open another…",
+                    true,
+                )
+                .clicked()
+                {
+                    self.pick_folder();
+                }
+            });
+        });
     }
 
     /// Repositories pinned inside this one, under the refs.
@@ -3197,8 +3326,12 @@ impl App {
         let searching = search.is_active();
 
         let Some(repo) = &tab.repo else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Open a repository to see its history.").weak());
+            let empty = self.tab().no_repository.clone();
+            ui.centered_and_justified(|ui| match empty {
+                Some(at) => self.offer_to_init(ui, &at),
+                None => {
+                    ui.label(RichText::new("Open a repository to see its history.").weak());
+                }
             });
             return;
         };

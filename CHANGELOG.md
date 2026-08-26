@@ -9,6 +9,23 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **A folder that is not a repository offers to become one.** Opening one used
+  to put a red `no git repository at …` bar over an empty window, which is a
+  complaint rather than an answer. It now shows what it found and a **Create a
+  repository here** button, with a line saying what that will do — `git init`
+  adds a `.git` directory and touches nothing already in the folder.
+  - **git's own `init.defaultBranch` decides the first branch name.** Imposing
+    `main` would be a client quietly making a decision about your repositories
+    that git leaves to you — the same reasoning as `pull` asking rather than
+    always rebasing. If your git has no `init.defaultBranch`, you will get
+    `master`, because that is what `git init` does.
+  - Creating one where a repository already exists is refused rather than run:
+    it is harmless in git, but it would report "created" about a repository
+    that already has history in it.
+  - It is a state with an action, not a failure, so it does not go to the error
+    bar. Saying it twice — once in red, once as an invitation — reads as two
+    different problems.
+
 - **Submodules are legible, and open in a tab.** They were never broken — a
   submodule showed up as a modified file called `vendor/lib` whose diff was the
   two `Subproject commit <sha>` lines git actually stores — but nothing said it
@@ -65,38 +82,6 @@ The format follows [Keep a Changelog], and the project adheres to
     inotify watch per directory on Linux — 2,661 for this repository — and a
     working tree can be large enough to exhaust what the kernel allows. Where
     that happens the Settings screen says so and the Refresh button still works.
-
-### Changed
-
-- **A large repository opens about eight times faster: 628ms to 81ms on odoo at
-  a hundred thousand commits.** History is now walked for its *shape* first and
-  read for its *words* afterwards. The walk hands back ids and parent links —
-  everything the graph is drawn from — and gitoxide reads those out of the
-  commit-graph file in 44ms; decoding every commit's summary and author was the
-  other 550ms, and none of it was needed to put a picture on screen.
-  - **The first 2,000 commits still arrive decoded**, so a repository that size
-    or smaller behaves exactly as it did before and never shows an intermediate
-    state. It costs 18ms on the way to the window.
-  - **The rest is read on the worker, a chunk at a time**, while the app is
-    already usable. A row whose text has not landed draws a bar where its
-    summary and author go — a blank row reads as a commit with no message,
-    which is a different thing.
-  - **Scrolling moves where the reading is happening**, so jumping to the
-    middle of a long history fills what you are looking at rather than making
-    you wait for everything above it. The rows skipped past are still read, once
-    it has been round.
-  - **A search knows the difference between "does not match" and "not read
-    yet".** Rows are judged again as their text arrives, and the count carries a
-    *still reading* note until it is complete — "no matches" out of a history
-    half of which has not been read is not an answer. A commit is findable by
-    hash from the moment the graph is drawn, since that is the one thing every
-    row has.
-  - Each walk is stamped, and text arriving for a walk that has since been
-    replaced is dropped. Row numbers only mean something within the walk they
-    were measured against; a chunk in flight across a fetch would otherwise
-    write summaries onto the wrong commits.
-
-### Added
 
 - **Several repositories open at once, in tabs.** Each keeps its own history,
   working tree, selection, search, screen and dialogs, so switching between two
@@ -173,6 +158,61 @@ The format follows [Keep a Changelog], and the project adheres to
   - Not saved between runs, like the remote picker. A view narrowed three days
     ago and forgotten is a repository that looks like it has lost commits.
 
+### Changed
+
+- **A tab, and the recent list, now name the repository that opened rather than
+  the folder you picked.** git discovers a repository by walking *upwards*, so
+  opening `repo/crates/jg-git/src` opens `repo` — and running `jellygit` with no
+  argument opens the current directory, which makes this the ordinary case
+  rather than a mistake. The tab used to be titled `src` while everything in it
+  was `jellygit`, and the recent list filled up with subdirectories.
+  - **The status bar says when that happened**: *Opened the repository above it,
+    at /path/to/repo*. Once, where "what just happened" is already said — not a
+    banner, because this is how the app is normally started and a warning that
+    fires every time is one nobody reads.
+  - Adopting the root can reveal that another tab is already on that
+    repository — opening `repo/src` while `repo` is open — and the two are now
+    merged into one. Two tabs on one repository would be two workers with two
+    ideas of the status, which is exactly what opening already refused to do
+    when it could tell.
+
+- **A large repository opens about eight times faster: 628ms to 81ms on odoo at
+  a hundred thousand commits.** History is now walked for its *shape* first and
+  read for its *words* afterwards. The walk hands back ids and parent links —
+  everything the graph is drawn from — and gitoxide reads those out of the
+  commit-graph file in 44ms; decoding every commit's summary and author was the
+  other 550ms, and none of it was needed to put a picture on screen.
+  - **The first 2,000 commits still arrive decoded**, so a repository that size
+    or smaller behaves exactly as it did before and never shows an intermediate
+    state. It costs 18ms on the way to the window.
+  - **The rest is read on the worker, a chunk at a time**, while the app is
+    already usable. A row whose text has not landed draws a bar where its
+    summary and author go — a blank row reads as a commit with no message,
+    which is a different thing.
+  - **Scrolling moves where the reading is happening**, so jumping to the
+    middle of a long history fills what you are looking at rather than making
+    you wait for everything above it. The rows skipped past are still read, once
+    it has been round.
+  - **A search knows the difference between "does not match" and "not read
+    yet".** Rows are judged again as their text arrives, and the count carries a
+    *still reading* note until it is complete — "no matches" out of a history
+    half of which has not been read is not an answer. A commit is findable by
+    hash from the moment the graph is drawn, since that is the one thing every
+    row has.
+  - Each walk is stamped, and text arriving for a walk that has since been
+    replaced is dropped. Row numbers only mean something within the walk they
+    were measured against; a chunk in flight across a fetch would otherwise
+    write summaries onto the wrong commits.
+
+- **`SegmentedControl` moved into the shared widget layer** now that a third
+  screen wanted one, and it is the design system's own: a sunken track with the
+  chosen option raised out of it, rather than a run of `selectable_label`s.
+  - **It lays itself out left to right explicitly.** Two of its three call
+    sites sit in right-to-left layouts, where inheriting the caller's direction
+    renders `Remote | Local | All`. The Settings screen had been working around
+    exactly this by reversing its options before drawing them; that workaround
+    is gone.
+
 ### Fixed
 
 - **A branch was drawn in the colour that means "added".** Lane 6 was
@@ -194,17 +234,6 @@ The format follows [Keep a Changelog], and the project adheres to
     a red stays readable; a lane that *is* the green does not.
   - Two tests now hold the line that was drawn: no lane may be a semantic
     colour, and no lane may come within 80 of any green.
-
-### Changed
-
-- **`SegmentedControl` moved into the shared widget layer** now that a third
-  screen wanted one, and it is the design system's own: a sunken track with the
-  chosen option raised out of it, rather than a run of `selectable_label`s.
-  - **It lays itself out left to right explicitly.** Two of its three call
-    sites sit in right-to-left layouts, where inheriting the caller's direction
-    renders `Remote | Local | All`. The Settings screen had been working around
-    exactly this by reversing its options before drawing them; that workaround
-    is gone.
 
 ## [0.1.0] - 2026-08-21
 

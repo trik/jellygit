@@ -481,3 +481,47 @@ fn a_repository_reports_where_it_keeps_its_own_files() {
         f.path().join(".git").canonicalize().unwrap()
     );
 }
+
+#[test]
+fn a_new_repository_can_be_made_in_an_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("fresh");
+
+    jg_git::init(&at).expect("init");
+
+    let repo = Repo::open(&at).expect("open what was just made");
+    assert!(repo.history(usize::MAX, Scope::All).unwrap().is_empty());
+    assert_eq!(
+        repo.workdir().map(|p| p.canonicalize().unwrap()),
+        Some(at.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn a_directory_with_files_already_in_it_can_become_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("existing.txt"), "kept").unwrap();
+
+    jg_git::init(dir.path()).expect("init");
+
+    let repo = Repo::open(dir.path()).expect("open");
+    let status = repo.status().expect("status");
+    assert!(
+        status.entries.iter().any(|e| e.path == "existing.txt"),
+        "what was already there shows up as untracked, not lost"
+    );
+}
+
+/// Asked for only after being told there is none, so finding one means the
+/// answer was wrong — and "created" would be a lie about a repository that
+/// already has history in it.
+#[test]
+fn making_a_repository_where_one_exists_is_refused() {
+    let f = Fixture::empty();
+    f.commit("one");
+
+    assert!(matches!(
+        jg_git::init(f.path()),
+        Err(jg_git::Error::AlreadyARepository(_))
+    ));
+}

@@ -15,7 +15,7 @@ mod conflict;
 mod patch;
 mod stash;
 mod work;
-pub use clone::{Progress, clone, destination};
+pub use clone::{Progress, clone, destination, init};
 pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
     conflict_starts, parse as parse_conflicts,
@@ -31,6 +31,8 @@ pub use work::{
 pub enum Error {
     #[error("no git repository at {0}")]
     NotARepository(PathBuf),
+    #[error("there is already a git repository at {0}")]
+    AlreadyARepository(PathBuf),
     #[error("could not read the repository: {0}")]
     Open(#[from] Box<gix::discover::Error>),
     #[error("could not read references: {0}")]

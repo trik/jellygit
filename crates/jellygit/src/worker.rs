@@ -199,6 +199,11 @@ impl History {
 /// What the UI asks the worker to do.
 pub enum Request {
     Open(PathBuf),
+    /// Make a repository at `path` and open it.
+    ///
+    /// Only ever sent after [`Reply::NotARepository`] said there was none, so
+    /// it is the answer to a question the app already asked.
+    Init(PathBuf),
     /// Read history again, in place: a write moved the refs.
     Reload,
     Changes(ObjectId),
@@ -345,6 +350,13 @@ pub enum Write {
 /// What comes back.
 pub enum Reply {
     Opened(Box<Loaded>),
+    /// There is no repository at this path, nor above it.
+    ///
+    /// Its own reply rather than a [`Reply::Failed`] with a recognisable
+    /// message: it is a *state with an action* — the app offers to create one —
+    /// and matching on prose to decide whether to offer that would break the
+    /// first time the wording changed.
+    NotARepository(PathBuf),
     /// The text for rows `from..from + details.len()` of the walk `generation`
     /// names. Anything for an older generation is stale and must be dropped:
     /// row 900 of the previous walk is a different commit.
@@ -566,6 +578,20 @@ fn handle(
     scope: Scope,
     out: &mut Vec<Reply>,
 ) {
+    // Making one and opening it are the same request with a step in front:
+    // whatever the app does with a repository that has just opened, it should
+    // do with one that has just been created.
+    let request = match request {
+        Request::Init(path) => match jg_git::init(&path) {
+            Ok(()) => Request::Open(path),
+            Err(e) => {
+                out.push(Reply::Failed(e.to_string()));
+                return;
+            }
+        },
+        request => request,
+    };
+
     if let Request::Open(path) = request {
         match load(&path, options, limit, scope) {
             Ok((repo, mut loaded)) => {
@@ -576,7 +602,8 @@ fn handle(
                 out.push(Reply::Opened(Box::new(loaded)));
                 out.extend(refreshed);
             }
-            Err(e) => out.push(Reply::Failed(e)),
+            Err(NotOpened::NoRepository(at)) => out.push(Reply::NotARepository(at)),
+            Err(NotOpened::Failed(e)) => out.push(Reply::Failed(e)),
         }
         return;
     }
@@ -590,7 +617,7 @@ fn handle(
     };
 
     match request {
-        Request::Open(_) => unreachable!("handled above"),
+        Request::Open(_) | Request::Init(_) => unreachable!("handled above"),
         Request::Clone { .. } | Request::CancelClone => {
             unreachable!("served on the clone thread, not here")
         }
@@ -962,16 +989,30 @@ fn work_patch(repo: &Repo, path: &str, staged: bool) -> Result<(Patch, Option<Fi
     Ok((patch, Some(whole.map_err(|e| e.to_string())?)))
 }
 
+/// Why a repository would not open.
+///
+/// The two are kept apart because only one of them has an answer: there being
+/// no repository is something the user can act on, and everything else is a
+/// failure to report.
+enum NotOpened {
+    NoRepository(PathBuf),
+    Failed(String),
+}
+
 fn load(
     path: &Path,
     options: Options,
     limit: usize,
     scope: Scope,
-) -> Result<(Repo, Loaded), String> {
-    let mut repo = Repo::open(path).map_err(|e| e.to_string())?;
+) -> Result<(Repo, Loaded), NotOpened> {
+    let mut repo = match Repo::open(path) {
+        Ok(repo) => repo,
+        Err(jg_git::Error::NotARepository(at)) => return Err(NotOpened::NoRepository(at)),
+        Err(e) => return Err(NotOpened::Failed(e.to_string())),
+    };
     repo.set_options(options);
     let at = repo.workdir().unwrap_or(path).to_path_buf();
-    let loaded = reload(&mut repo, at, limit, scope)?;
+    let loaded = reload(&mut repo, at, limit, scope).map_err(NotOpened::Failed)?;
 
     Ok((repo, loaded))
 }
