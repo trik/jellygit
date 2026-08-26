@@ -24,6 +24,7 @@ use crate::settings::{DetailSide, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::watch::{Change, Watch};
+use crate::welcome;
 use crate::widgets;
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
 
@@ -388,9 +389,10 @@ impl App {
         // session already had it.
         let mut current = restored.current;
         if let Some(path) = open {
-            // Not remembered here either — see `open`. Started with no
-            // argument, this path is simply the current directory, which is
-            // very often somewhere inside a repository rather than its root.
+            // Not remembered here either — see `open`. What was typed on the
+            // command line is often somewhere inside a repository rather than
+            // its root, and it is the root that gets remembered, once the
+            // worker has said where it found one.
             match tabs
                 .iter()
                 .position(|t| t.path.as_deref() == Some(path.as_path()))
@@ -760,13 +762,12 @@ impl App {
                     self.tabs[at].no_repository = None;
 
                     // git discovers a repository by walking *upwards*, so what
-                    // opened is often not what was asked for — and running
-                    // `jellygit` with no argument asks for the current
-                    // directory, which makes that the ordinary case rather than
-                    // a mistake. The tab and the recent list take the root git
-                    // actually found, so a tab is named after a repository
-                    // instead of after whichever directory somebody was
-                    // standing in.
+                    // opened is often not what was asked for: `jellygit src/`
+                    // opens the repository above it, and so does a folder
+                    // picked one level too deep. The tab and the recent list
+                    // take the root git actually found, so a tab is named
+                    // after a repository instead of after whichever directory
+                    // somebody happened to point at.
                     let asked = self.tabs[at].path.replace(loaded.path.clone());
                     if asked.is_some_and(|asked| asked != loaded.path) {
                         // Said once, in the status bar, rather than as a banner:
@@ -1079,6 +1080,7 @@ impl App {
                 self.tab_mut().worker.send(Request::Clone { url, into });
             }
             clone::Action::Cancel => self.tab_mut().worker.send(Request::CancelClone),
+            clone::Action::Back => self.tab_mut().view = View::History,
             clone::Action::Open(path) => {
                 self.cloning.state = clone::State::Idle;
                 self.tab_mut().view = View::History;
@@ -1097,6 +1099,18 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Act on what the Welcome screen reported the user did.
+    fn act_on_welcome(&mut self, action: welcome::Action) {
+        match action {
+            welcome::Action::Open(path) => self.open(path),
+            welcome::Action::Browse => self.pick_folder(),
+            // The screen, not a dialog: cloning has a URL to type, a
+            // destination to check and progress to watch, and the tab this is
+            // on is empty anyway.
+            welcome::Action::Clone => self.tab_mut().view = View::Clone,
         }
     }
 
@@ -1228,6 +1242,11 @@ impl eframe::App for App {
 
         let p = self.palette;
         let ctx = ui.ctx().clone();
+        // Decided once, before any panel is laid out: the sidebar, the Clone
+        // screen and the central panel all turn on these, and reading them
+        // twice would let them disagree inside a single frame.
+        let empty = self.tab().path.is_none();
+        let welcome = welcoming(self.tab().view, !empty);
 
         egui::Panel::top("tabs")
             .exact_size(30.0)
@@ -1341,12 +1360,21 @@ impl eframe::App for App {
         // Sized from the design system rather than shrunk to fit: truncating
         // labels report a tiny desired width, so a content-sized sidebar
         // collapses to about half this and elides every branch name.
-        egui::Panel::left("refs")
-            .resizable(true)
-            .default_size(chrome::SIDEBAR_W)
-            .show(ui, |ui| {
-                self.refs_sidebar(ui);
-            });
+        //
+        // Left off an empty tab entirely. There is nothing in it there but the
+        // words "No repository open." — which the screen beside it is already
+        // saying, at length — and a column of that shoves a centred form off
+        // the middle of the window. On `path` rather than on `repo`, so a tab
+        // part-way through opening one keeps the sidebar it is about to fill
+        // instead of laying itself out twice while the history loads.
+        if !empty {
+            egui::Panel::left("refs")
+                .resizable(true)
+                .default_size(chrome::SIDEBAR_W)
+                .show(ui, |ui| {
+                    self.refs_sidebar(ui);
+                });
+        }
 
         egui::Panel::bottom("statusbar")
             .exact_size(chrome::STATUSBAR_H)
@@ -1408,96 +1436,110 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(gutter(&p))
-            .show(ui, |ui| match self.tab().view {
-                View::History => {
-                    let count = self
-                        .tab()
-                        .repo
-                        .as_ref()
-                        .map(|r| r.commits.len())
-                        .unwrap_or_default();
-                    // Decided in the header, acted on after it: the body
-                    // closure takes `self`, and a panel holds both at once.
-                    let mut scope = self.tab().scope;
-                    widgets::panel(
-                        ui,
-                        &p,
-                        // "shown" rather than a bare count, as the design has
-                        // it — with a scope narrowing the walk it is now a
-                        // meaningful word rather than a decorative one.
-                        widgets::Title::Label(&format!(
-                            "History · {} shown",
-                            clone::thousands(count as u64)
-                        )),
-                        |ui| {
-                            widgets::segmented(
-                                ui,
-                                &p,
-                                &mut scope,
-                                &[
-                                    (Scope::All, "All"),
-                                    (Scope::Local, "Local"),
-                                    (Scope::Remote, "Remote"),
-                                ],
-                            );
-                        },
-                        |ui| self.graph_view(ui),
-                    );
-                    if scope != self.tab().scope {
-                        self.set_scope(scope);
-                    }
-                }
-                View::Changes => {
-                    let tab = self.tab_mut();
-                    let status = tab.status.take();
-                    let committed = tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
-                    let busy = tab.busy;
-                    let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
-                    tab.status = status;
-                    if let Some(action) = action {
-                        self.act(action);
-                    }
-                }
-                View::Conflicts => {
-                    // Copied out before the tab is borrowed: `Settings` is
-                    // `Copy`, and reading it through `self` mid-borrow is not.
-                    let (context, opens) =
-                        (self.settings.conflict_context, self.settings.conflict_view);
-                    let tab = self.tab_mut();
-                    let status = tab.status.take();
-                    let state = tab.in_progress.take();
-                    let busy = tab.busy;
-                    let action = tab.conflicts.ui(
-                        ui,
-                        &p,
-                        status.as_ref(),
-                        state.as_ref(),
-                        busy,
-                        context,
-                        opens,
-                    );
-                    tab.status = status;
-                    tab.in_progress = state;
-                    if let Some(action) = action {
-                        self.act_on_conflict(action);
-                    }
-                }
-                View::Settings => {
-                    let mut settings = self.settings.clone();
-                    let why = self.tabs[self.current].watch_error.clone();
-                    if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
-                        self.apply(&ctx, settings);
-                    }
-                }
-                View::Clone => {
+            .show(ui, |ui| {
+                if welcome {
+                    // Taken and put back, as the Clone screen does: the screen
+                    // borrows the list while the app it hangs off is borrowed
+                    // mutably to act on what was clicked.
                     let recent = std::mem::take(&mut self.recent);
-                    // Refreshed here rather than held: opening something moves
-                    // where the next clone would sensibly land.
-                    self.cloning.base = recent.parent();
-                    let action = self.cloning.ui(ui, &p, recent.paths());
+                    let action = welcome::ui(ui, &p, recent.paths());
                     self.recent = recent;
                     if let Some(action) = action {
-                        self.act_on_clone(action);
+                        self.act_on_welcome(action);
+                    }
+                    return;
+                }
+                match self.tab().view {
+                    View::History => {
+                        let count = self
+                            .tab()
+                            .repo
+                            .as_ref()
+                            .map(|r| r.commits.len())
+                            .unwrap_or_default();
+                        // Decided in the header, acted on after it: the body
+                        // closure takes `self`, and a panel holds both at once.
+                        let mut scope = self.tab().scope;
+                        widgets::panel(
+                            ui,
+                            &p,
+                            // "shown" rather than a bare count, as the design has
+                            // it — with a scope narrowing the walk it is now a
+                            // meaningful word rather than a decorative one.
+                            widgets::Title::Label(&format!(
+                                "History · {} shown",
+                                clone::thousands(count as u64)
+                            )),
+                            |ui| {
+                                widgets::segmented(
+                                    ui,
+                                    &p,
+                                    &mut scope,
+                                    &[
+                                        (Scope::All, "All"),
+                                        (Scope::Local, "Local"),
+                                        (Scope::Remote, "Remote"),
+                                    ],
+                                );
+                            },
+                            |ui| self.graph_view(ui),
+                        );
+                        if scope != self.tab().scope {
+                            self.set_scope(scope);
+                        }
+                    }
+                    View::Changes => {
+                        let tab = self.tab_mut();
+                        let status = tab.status.take();
+                        let committed = tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
+                        let busy = tab.busy;
+                        let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
+                        tab.status = status;
+                        if let Some(action) = action {
+                            self.act(action);
+                        }
+                    }
+                    View::Conflicts => {
+                        // Copied out before the tab is borrowed: `Settings` is
+                        // `Copy`, and reading it through `self` mid-borrow is not.
+                        let (context, opens) =
+                            (self.settings.conflict_context, self.settings.conflict_view);
+                        let tab = self.tab_mut();
+                        let status = tab.status.take();
+                        let state = tab.in_progress.take();
+                        let busy = tab.busy;
+                        let action = tab.conflicts.ui(
+                            ui,
+                            &p,
+                            status.as_ref(),
+                            state.as_ref(),
+                            busy,
+                            context,
+                            opens,
+                        );
+                        tab.status = status;
+                        tab.in_progress = state;
+                        if let Some(action) = action {
+                            self.act_on_conflict(action);
+                        }
+                    }
+                    View::Settings => {
+                        let mut settings = self.settings.clone();
+                        let why = self.tabs[self.current].watch_error.clone();
+                        if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
+                            self.apply(&ctx, settings);
+                        }
+                    }
+                    View::Clone => {
+                        let recent = std::mem::take(&mut self.recent);
+                        // Refreshed here rather than held: opening something moves
+                        // where the next clone would sensibly land.
+                        self.cloning.base = recent.parent();
+                        let action = self.cloning.ui(ui, &p, recent.paths(), empty);
+                        self.recent = recent;
+                        if let Some(action) = action {
+                            self.act_on_clone(action);
+                        }
                     }
                 }
             });
@@ -4055,10 +4097,39 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a tab has nothing in it, and the welcome is what to show.
+///
+/// The view is half the rule rather than an afterthought — see the test. A tab
+/// that is part-way through opening something has a path already, so this is
+/// false while it loads and the History screen shows its spinner rather than a
+/// welcome that flashes away again.
+fn welcoming(view: View, open: bool) -> bool {
+    view == View::History && !open
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Diverged, View, acting_on, follow, format_age, format_date, reselect};
+    use super::{Diverged, View, acting_on, follow, format_age, format_date, reselect, welcoming};
     use jg_git::{Commit, ObjectId};
+
+    #[test]
+    fn a_tab_with_nothing_in_it_gets_the_welcome() {
+        assert!(welcoming(View::History, false));
+    }
+
+    #[test]
+    fn a_repository_that_is_open_gets_its_history() {
+        assert!(!welcoming(View::History, true));
+    }
+
+    /// The Welcome screen's own Clone button moves an empty tab to the Clone
+    /// screen. A rule that only asked "is anything open" would paint the
+    /// welcome straight back over it, and the button would do nothing at all.
+    #[test]
+    fn the_welcome_does_not_paint_over_the_screen_its_own_button_opened() {
+        assert!(!welcoming(View::Clone, false));
+        assert!(!welcoming(View::Settings, false));
+    }
 
     /// The names a repository with somewhere to push has.
     fn remotes() -> Vec<String> {

@@ -274,6 +274,62 @@ pub fn sidebar_row(
     response
 }
 
+/// One repository in a recent list: a folder at the head, its name, where it
+/// lives, and a chevron at the tail saying that clicking goes somewhere.
+///
+/// Shared by the Welcome and Clone screens rather than drawn twice. They are
+/// the same list of the same thing, and two of these would drift the moment
+/// one of them grew a column.
+pub fn recent_row(ui: &mut Ui, p: &Palette, entry: &crate::recent::Entry) -> Response {
+    const H: f32 = 30.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
+
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, radius::SM as f32, p.bg_hover);
+    }
+
+    let middle = rect.center().y;
+    let glyph = icons::size::BUTTON;
+    let folder = egui::Rect::from_center_size(
+        pos2(rect.left() + space::SP_4 + glyph / 2.0, middle),
+        vec2(glyph, glyph),
+    );
+    icons::image(Icon::Folder, glyph, p.fg_muted).paint_at(ui, folder);
+    let chevron = egui::Rect::from_center_size(
+        pos2(rect.right() - space::SP_4 - glyph / 2.0, middle),
+        vec2(glyph, glyph),
+    );
+    icons::image(Icon::Chevron, glyph, p.fg_muted).paint_at(ui, chevron);
+
+    let painter = ui.painter();
+    let name_end = painter
+        .text(
+            pos2(folder.right() + space::SP_3, middle),
+            Align2::LEFT_CENTER,
+            &entry.name,
+            style::ui(text::FS_13),
+            p.fg_primary,
+        )
+        .right();
+    // Clipped short of the chevron rather than laid out freely: a deep path is
+    // long, and the two would otherwise overlap in a narrow window.
+    painter
+        .with_clip_rect(egui::Rect::from_min_max(
+            pos2(name_end, rect.top()),
+            pos2(chevron.left() - space::SP_3, rect.bottom()),
+        ))
+        .text(
+            pos2(name_end + space::SP_5, middle),
+            Align2::LEFT_CENTER,
+            &entry.parent,
+            style::mono(text::FS_11),
+            p.fg_muted,
+        );
+
+    response
+}
+
 /// The design system's `SegmentedControl`: a sunken track with the chosen
 /// option raised out of it. Returns `true` when the choice changed.
 ///

@@ -9,16 +9,15 @@ use std::path::PathBuf;
 use egui::{Color32, RichText, vec2};
 use jg_git::Progress;
 
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
 use crate::widgets;
 
 /// The width the design system gives the whole form, centred in the pane.
 const FORM_W: f32 = 520.0;
-/// Height of the progress bar, and of one row in the recent list.
+/// Height of the progress bar.
 const BAR_H: f32 = 8.0;
-const RECENT_ROW_H: f32 = 30.0;
 
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +31,8 @@ pub enum Action {
     /// recent list, or one picked from a folder dialog.
     Open(PathBuf),
     Browse,
+    /// Leave the screen without cloning anything.
+    Back,
 }
 
 /// How far a clone has got, as the screen sees it.
@@ -90,7 +91,17 @@ impl CloneScreen {
         !self.url.trim().is_empty() && self.destination().is_some()
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, recent: &[PathBuf]) -> Option<Action> {
+    /// `back` asks for a way off this screen. Set when the tab behind it has
+    /// no repository in it: the sidebar's screen switch is not drawn for an
+    /// empty tab, so without this a click on the Welcome screen's Clone button
+    /// is a room with no door.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        recent: &[PathBuf],
+        back: bool,
+    ) -> Option<Action> {
         egui::ScrollArea::vertical()
             .show(ui, |ui| {
                 ui.add_space(space::SP_9);
@@ -104,7 +115,7 @@ impl CloneScreen {
                             // The buttons win where both fire in one frame: a
                             // click on Clone is a more specific answer than the
                             // Browse beside it.
-                            let acted = self.controls(ui, p).or(typed);
+                            let acted = self.controls(ui, p, back).or(typed);
                             acted.or_else(|| self.recent(ui, p, recent))
                         })
                         .inner
@@ -136,65 +147,14 @@ impl CloneScreen {
         );
         ui.add_space(space::SP_2);
 
+        let home = crate::recent::home();
         let mut opened = None;
         for path in recent {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-
-            let (rect, hit) = ui.allocate_exact_size(
-                vec2(ui.available_width(), RECENT_ROW_H),
-                egui::Sense::click(),
-            );
-            if hit.hovered() {
-                ui.painter()
-                    .rect_filled(rect, radius::SM as f32, p.bg_hover);
-            }
-
-            // A folder at the head and a chevron at the tail, as the design
-            // system draws this row: the first says what kind of thing it is,
-            // the second that clicking goes somewhere.
-            let middle = rect.center().y;
-            let glyph = icons::size::BUTTON;
-            let folder = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + space::SP_4 + glyph / 2.0, middle),
-                vec2(glyph, glyph),
-            );
-            icons::image(Icon::Folder, glyph, p.fg_muted).paint_at(ui, folder);
-            let chevron = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - space::SP_4 - glyph / 2.0, middle),
-                vec2(glyph, glyph),
-            );
-            icons::image(Icon::Chevron, glyph, p.fg_muted).paint_at(ui, chevron);
-
-            let painter = ui.painter();
-            let name_at = egui::pos2(folder.right() + space::SP_3, middle);
-            let name_end = painter
-                .text(
-                    name_at,
-                    egui::Align2::LEFT_CENTER,
-                    &name,
-                    style::ui(text::FS_13),
-                    p.fg_primary,
-                )
-                .right();
-            // Clipped short of the chevron rather than laid out freely: a deep
-            // path is long, and the two would otherwise overlap.
-            painter
-                .with_clip_rect(egui::Rect::from_min_max(
-                    egui::pos2(name_end, rect.top()),
-                    egui::pos2(chevron.left() - space::SP_3, rect.bottom()),
-                ))
-                .text(
-                    egui::pos2(name_end + space::SP_5, middle),
-                    egui::Align2::LEFT_CENTER,
-                    path.display().to_string(),
-                    style::mono(text::FS_11),
-                    p.fg_muted,
-                );
-
-            if hit.on_hover_text("Open this repository").clicked() {
+            let entry = crate::recent::describe(path, home.as_deref());
+            if widgets::recent_row(ui, p, &entry)
+                .on_hover_text("Open this repository")
+                .clicked()
+            {
                 opened = Some(Action::Open(path.clone()));
             }
         }
@@ -301,13 +261,13 @@ impl CloneScreen {
     }
 
     /// The buttons, the progress bar, or the outcome — whichever applies.
-    fn controls(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Action> {
+    fn controls(&mut self, ui: &mut egui::Ui, p: &Palette, back: bool) -> Option<Action> {
         match self.state.clone() {
-            State::Idle => self.idle_buttons(ui, p),
+            State::Idle => self.idle_buttons(ui, p, back),
             State::Failed(why) => {
                 callout(ui, p, p.danger, "That did not work", &why);
                 ui.add_space(space::SP_5);
-                self.idle_buttons(ui, p)
+                self.idle_buttons(ui, p, back)
             }
             State::Running(progress) => self.running(ui, p, progress.as_ref()),
             State::Done(path) => {
@@ -334,7 +294,7 @@ impl CloneScreen {
         }
     }
 
-    fn idle_buttons(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Action> {
+    fn idle_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, back: bool) -> Option<Action> {
         ui.horizontal(|ui| {
             let ready = self.ready();
             let clone = widgets::button(
@@ -366,6 +326,19 @@ impl CloneScreen {
             )
             .clicked();
 
+            let left = back
+                && widgets::button(
+                    ui,
+                    p,
+                    widgets::Variant::Ghost,
+                    widgets::Size::Medium,
+                    None,
+                    "Back",
+                    true,
+                )
+                .on_hover_text("Back to the welcome screen")
+                .clicked();
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new("Ctrl+O")
@@ -379,7 +352,11 @@ impl CloneScreen {
                 );
             });
 
-            browsed.then_some(Action::Browse)
+            if browsed {
+                Some(Action::Browse)
+            } else {
+                left.then_some(Action::Back)
+            }
         })
         .inner
     }

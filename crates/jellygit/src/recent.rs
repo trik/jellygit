@@ -1,12 +1,14 @@
-//! Repositories opened before, so the Clone screen can offer them back.
+//! Repositories opened before, so the Welcome and Clone screens can offer
+//! them back.
 //!
 //! The only thing jellygit keeps between runs. It is a list of paths and
 //! nothing else — not window size, not the last selection — because a wrong or
 //! stale entry here costs a click, and there is nothing in it worth a migration
 //! when the format changes.
 //!
-//! The list algebra and the file format are pure functions; the two calls that
-//! touch the disk are the only part that cannot be tested by inspection.
+//! The list algebra, the file format and how a path is read out are pure
+//! functions; the two calls that touch the disk are the only part that cannot
+//! be tested by inspection.
 
 use std::path::{Path, PathBuf};
 
@@ -103,6 +105,51 @@ fn render(list: &[PathBuf]) -> String {
         .collect()
 }
 
+/// A remembered repository, as a row shows it: what it is called, and where
+/// it lives.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The folder's own name, which is what anyone calls the repository.
+    pub name: String,
+    /// The directory it sits in, with the home directory written `~`. Empty
+    /// where there is nothing above it to name.
+    pub parent: String,
+}
+
+/// Read `path` out as a name and a place.
+///
+/// The name leads because that is what the repository is called; the place is
+/// there to tell two checkouts of the same project apart, which is the whole
+/// reason the full path is on the row at all. `home` is shortened to `~`
+/// because it prefixes nearly every entry, and a column where every row starts
+/// with the same twelve characters is a column that has stopped saying
+/// anything.
+pub fn describe(path: &Path, home: Option<&Path>) -> Entry {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let parent = match path.parent() {
+        None => String::new(),
+        Some(parent) => match home.and_then(|home| parent.strip_prefix(home).ok()) {
+            // Component-wise, so `/home/mel` beside a home of `/home/me` is
+            // left alone rather than shortened to `~l`.
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => parent.display().to_string(),
+        },
+    };
+
+    Entry { name, parent }
+}
+
+/// Where this user's home is, for [`describe`]. `None` where the platform
+/// cannot say, which costs a longer row and nothing else.
+pub fn home() -> Option<PathBuf> {
+    directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +206,56 @@ mod tests {
         let list = paths(&["/ok", "/two\nlines", "/also-ok"]);
 
         assert_eq!(parse(&render(&list)), paths(&["/ok", "/also-ok"]));
+    }
+
+    fn described(path: &str, home: Option<&str>) -> (String, String) {
+        let entry = describe(Path::new(path), home.map(Path::new));
+        (entry.name, entry.parent)
+    }
+
+    #[test]
+    fn a_repository_is_named_after_its_folder_and_placed_by_what_is_above_it() {
+        assert_eq!(
+            described("/opt/src/thing", None),
+            ("thing".to_owned(), "/opt/src".to_owned())
+        );
+    }
+
+    #[test]
+    fn home_is_written_as_a_tilde() {
+        assert_eq!(
+            described("/home/me/code/thing", Some("/home/me")),
+            ("thing".to_owned(), "~/code".to_owned())
+        );
+        assert_eq!(
+            described("/home/me/thing", Some("/home/me")),
+            ("thing".to_owned(), "~".to_owned()),
+            "a repository directly in home has nothing left to say after the tilde"
+        );
+    }
+
+    /// The shortening is by directory, not by characters. `/home/mel` starts
+    /// with `/home/me` and is somebody else's home entirely.
+    #[test]
+    fn a_home_that_is_merely_a_prefix_of_the_path_is_not_shortened() {
+        assert_eq!(
+            described("/home/mel/thing", Some("/home/me")),
+            ("thing".to_owned(), "/home/mel".to_owned())
+        );
+    }
+
+    #[test]
+    fn somewhere_else_entirely_keeps_its_full_path() {
+        assert_eq!(
+            described("/mnt/work/thing", Some("/home/me")),
+            ("thing".to_owned(), "/mnt/work".to_owned())
+        );
+    }
+
+    /// A repository at the root of a filesystem, or of a mount. There is
+    /// nothing above it to name, and the row shows the name alone.
+    #[test]
+    fn a_path_with_nothing_above_it_has_no_place_to_show() {
+        assert_eq!(described("/", None), ("/".to_owned(), String::new()));
     }
 }

@@ -17,18 +17,20 @@ mod settings;
 mod style;
 mod tokens;
 mod watch;
+mod welcome;
 mod widgets;
 mod worker;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    // `jellygit [path]`, defaulting to the current directory so that running it
-    // from inside a repository just works.
-    let open: Option<PathBuf> = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
+    // `jellygit [path]`, and nothing at all without one. The current
+    // directory used to stand in for a missing argument, so that running it
+    // from inside a repository just worked — but a window started from a
+    // launcher or a dock inherits whatever directory that happened to be in,
+    // and opening it is a repository nobody chose. With no argument the window
+    // comes up on what was open last time, or on the welcome screen.
+    let open: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     eframe::run_native(
         "jellygit",

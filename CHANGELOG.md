@@ -9,6 +9,23 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **A window with nothing open shows a welcome screen.** A first run, a window
+  whose last tab was closed, and `jellygit` started on its own all land on the
+  same screen: what it is, the two ways in — **Open a repository…** and **Clone
+  from a remote…** — and the list of what was opened before, one click each.
+  - **The recent list is shared with the Clone screen** rather than drawn
+    twice, and both now read a path as a name and a place: `jellygit` in
+    `/mnt/work/Projects/tdev`, not the whole path in one grey run. Home is
+    written `~`, by directory rather than by characters, so a `/home/mel` next
+    door to a home of `/home/me` is left alone.
+  - **The Clone screen has a way back.** Reaching it from the welcome used to
+    be a room with no door: the sidebar's screen switch is not drawn for a tab
+    with no repository in it, so nothing but the command palette got you out.
+  - The empty sidebar is gone from a tab with nothing in it. It held one line
+    of text — "No repository open." — which the screen beside it was already
+    saying, and a column of it pushed every centred form off the middle of the
+    window.
+
 - **A folder that is not a repository offers to become one.** Opening one used
   to put a red `no git repository at …` bar over an empty window, which is a
   complaint rather than an answer. It now shows what it found and a **Create a
@@ -159,12 +176,21 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Changed
 
+- **Started with no argument, jellygit no longer opens the current
+  directory.** It used to, so that running it from inside a repository just
+  worked — but a window started from a launcher, a dock or a desktop file
+  inherits whatever directory *that* was in, which meant opening a repository
+  nobody chose, or a *No repository here* offer about `$HOME`. With no argument
+  it now comes up on whatever was open last time, or on the welcome screen.
+  **`jellygit <path>` is unchanged**, including the walk upwards to the
+  repository root and the offer to create one where there is none.
+
 - **A tab, and the recent list, now name the repository that opened rather than
   the folder you picked.** git discovers a repository by walking *upwards*, so
-  opening `repo/crates/jg-git/src` opens `repo` — and running `jellygit` with no
-  argument opens the current directory, which makes this the ordinary case
-  rather than a mistake. The tab used to be titled `src` while everything in it
-  was `jellygit`, and the recent list filled up with subdirectories.
+  opening `repo/crates/jg-git/src` opens `repo` — and a folder picked one level
+  too deep, or a path typed on the command line, makes that an ordinary thing
+  to do rather than a mistake. The tab used to be titled `src` while everything
+  in it was `jellygit`, and the recent list filled up with subdirectories.
   - **The status bar says when that happened**: *Opened the repository above it,
     at /path/to/repo*. Once, where "what just happened" is already said — not a
     banner, because this is how the app is normally started and a warning that
