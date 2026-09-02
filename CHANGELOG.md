@@ -253,6 +253,16 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Fixed
 
+- **The commit detail pane and the diff had no body padding**, so the title, the
+  author line and the message ran into the panel's border on both sides, and the
+  diff's line numbers sat against it. The rule the app already had — a list runs
+  to the panel's edges, anything else is inset — was simply not applied to
+  either. Everything above the rule in the commit pane is inset now; a diff
+  keeps its tint running edge to edge, as a diff should, and insets what is
+  *written* on it: the numbers, the code, the pick tick and the stage button.
+  Long lines are clipped where the padding starts rather than at the frame, so
+  they no longer run under the border or the scrollbar.
+
 - **A branch in the sidebar grew when the pointer crossed it, stepping every
   section below it down.** The rows were `ui.selectable_label`s, and egui gives
   a button *without* a frame two pixels less height than the same button with

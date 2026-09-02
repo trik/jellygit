@@ -9,6 +9,7 @@ use jg_git::{DiffLine, FileDiff, Patch, PatchLineKind};
 
 use crate::style;
 use crate::tokens::{Palette, space, text};
+use crate::widgets;
 
 /// Diff gutter: an old and a new line-number column, then the stripe that marks
 /// the change.
@@ -17,6 +18,45 @@ const GUTTER_W: f32 = NUMBER_W * 2.0;
 const STRIPE_W: f32 = 3.0;
 /// Room at the right of a hunk header for its stage button.
 const BUTTON_W: f32 = 96.0;
+/// The design system's `--sp-5` body inset, held to by every row rather than by
+/// the panel around them: a row's tint runs edge to edge, as a diff's does
+/// everywhere, and what is *written* on it keeps clear of the border.
+const PAD_X: f32 = space::SP_5;
+
+/// Where a row's columns sit inside the rectangle it is painted into.
+///
+/// One place, because the two renderers — a commit's diff and the working
+/// tree's stageable patch — have to line up with each other, and because the
+/// thing that went wrong here is arithmetic: every column was measured from the
+/// row's own left edge, so the line numbers sat against the panel border and
+/// the code ran under it on the right.
+struct Columns {
+    /// Where the pick tick goes, in the margin ahead of the numbers.
+    tick: f32,
+    /// The right edge of each line-number column; they are set right-aligned.
+    old: f32,
+    new: f32,
+    /// The stripe that says what the line does to the file.
+    stripe: f32,
+    /// Where the code starts.
+    text: f32,
+    /// Where anything on the row must stop.
+    right: f32,
+}
+
+impl Columns {
+    fn of(rect: egui::Rect) -> Self {
+        let x = rect.min.x + PAD_X;
+        Self {
+            tick: x,
+            old: x + NUMBER_W,
+            new: x + GUTTER_W - space::SP_2,
+            stripe: x + GUTTER_W,
+            text: x + GUTTER_W + STRIPE_W + space::SP_3,
+            right: rect.max.x - PAD_X,
+        }
+    }
+}
 
 /// How a single row is painted, whichever of the two models it came from.
 struct Row<'a> {
@@ -50,16 +90,20 @@ fn paint(
     font: &egui::FontId,
 ) {
     let (top, row_h) = (rect.min, rect.height());
+    let at = Columns::of(rect);
+    let middle = top.y + row_h / 2.0;
 
     // A jelly fill plus a saturated stripe in the gutter, so a change is
     // legible on the light theme where a tinted background alone nearly
-    // disappears.
+    // disappears. The fill is the one thing that runs the whole width: a diff
+    // reads as a continuous surface, and a tint inset from the border would
+    // read as a card per line.
     if let Some(fill) = row.fill {
         painter.rect_filled(rect, 0, fill);
     }
     if let Some(stripe) = row.stripe {
         painter.rect_filled(
-            egui::Rect::from_min_size(pos2(top.x + GUTTER_W, top.y), vec2(STRIPE_W, row_h)),
+            egui::Rect::from_min_size(pos2(at.stripe, top.y), vec2(STRIPE_W, row_h)),
             0,
             stripe,
         );
@@ -69,7 +113,7 @@ fn paint(
     let number = |value: Option<u32>, x: f32| {
         if let Some(value) = value {
             painter.text(
-                pos2(top.x + x, top.y + row_h / 2.0),
+                pos2(x, middle),
                 egui::Align2::RIGHT_CENTER,
                 value,
                 font.clone(),
@@ -77,19 +121,25 @@ fn paint(
             );
         }
     };
-    number(row.old, NUMBER_W);
-    number(row.new, GUTTER_W - space::SP_2);
+    number(row.old, at.old);
+    number(row.new, at.new);
 
-    painter.text(
-        pos2(
-            top.x + GUTTER_W + STRIPE_W + space::SP_3,
-            top.y + row_h / 2.0,
-        ),
-        egui::Align2::LEFT_CENTER,
-        format!("{} {}", row.sign, row.text),
-        font.clone(),
-        row.fg,
-    );
+    // Clipped where the padding starts rather than at the panel's border, so a
+    // long line runs out of room with a margin to spare instead of touching
+    // the frame — and, in the pane on the right, sliding under the scrollbar.
+    painter
+        .with_clip_rect(
+            painter
+                .clip_rect()
+                .intersect(egui::Rect::from_min_max(top, pos2(at.right, rect.max.y))),
+        )
+        .text(
+            pos2(at.text, middle),
+            egui::Align2::LEFT_CENTER,
+            format!("{} {}", row.sign, row.text),
+            font.clone(),
+            row.fg,
+        );
 }
 
 /// Paint `+42 −8` ending at `right`, and say how wide it was.
@@ -131,25 +181,32 @@ pub fn counts(
 ///
 /// Laid out top-down explicitly: these are called from inside horizontal
 /// arrangements, where a bare label would flow sideways off the pane.
+/// Inset, unlike the rows below it: a sentence is not a list, and the panel
+/// these stand in is otherwise empty, so a line of prose against the border is
+/// the only thing there is to look at.
 pub fn note(ui: &mut egui::Ui, p: &Palette, message: &str) {
     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.label(
-            RichText::new(message)
-                .font(style::ui(text::FS_12))
-                .color(p.fg_muted),
-        );
-    });
-}
-
-pub fn spinner(ui: &mut egui::Ui, p: &Palette, message: &str) {
-    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            ui.spinner();
+        widgets::padded(ui, |ui| {
             ui.label(
                 RichText::new(message)
                     .font(style::ui(text::FS_12))
                     .color(p.fg_muted),
             );
+        });
+    });
+}
+
+pub fn spinner(ui: &mut egui::Ui, p: &Palette, message: &str) {
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        widgets::padded(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(message)
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
+                );
+            });
         });
     });
 }
@@ -210,8 +267,38 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff) {
 
 #[cfg(test)]
 mod tests {
-    use super::Picked;
+    use super::{Columns, PAD_X, Picked};
     use jg_git::Chosen;
+
+    /// Every column is measured from the padded content edge, not from the
+    /// row's own, or the numbers sit against the panel border and the code runs
+    /// under it — which is what "the diff panel has no padding" was.
+    #[test]
+    fn a_diff_rows_columns_keep_clear_of_the_row_edges() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 40.0), egui::vec2(400.0, 18.0));
+        let c = Columns::of(rect);
+
+        assert!(c.tick - rect.min.x >= PAD_X, "the tick is against the edge");
+        assert!(c.text - rect.min.x >= PAD_X, "the code is against the edge");
+        assert!(
+            rect.max.x - c.right >= PAD_X,
+            "nothing stops short of the right edge"
+        );
+    }
+
+    /// And they stay in the order they are read in, whatever the numbers above
+    /// are changed to.
+    #[test]
+    fn a_diff_rows_columns_are_in_reading_order() {
+        let c = Columns::of(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(400.0, 18.0),
+        ));
+
+        assert!(c.tick < c.old, "the tick is drawn over the old numbers");
+        assert!(c.old < c.new && c.new < c.stripe && c.stripe < c.text);
+        assert!(c.text < c.right);
+    }
 
     #[test]
     fn picked_lines_are_grouped_under_the_hunk_they_belong_to() {
@@ -378,7 +465,7 @@ pub fn patch_view(
                     // it: the rows are painted in one pass to keep scrolling a
                     // long diff cheap, and a widget still needs a rectangle.
                     let at = egui::Rect::from_min_size(
-                        pos2(rect.max.x - BUTTON_W - space::SP_3, y),
+                        pos2(Columns::of(rect).right - BUTTON_W, y),
                         vec2(BUTTON_W, row_h),
                     );
                     // Once lines are being picked out, a whole-hunk button
@@ -448,7 +535,7 @@ pub fn patch_view(
                     // already tinted by what it does to the file, so another
                     // fill would say two things at once.
                     painter.text(
-                        pos2(rect.min.x + space::SP_2, rect.center().y),
+                        pos2(Columns::of(rect).tick, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "✔",
                         font.clone(),
@@ -462,7 +549,7 @@ pub fn patch_view(
                     );
                 } else if hit.hovered() {
                     painter.text(
-                        pos2(rect.min.x + space::SP_2, rect.center().y),
+                        pos2(Columns::of(rect).tick, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "✔",
                         font.clone(),

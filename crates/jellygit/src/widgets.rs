@@ -803,6 +803,37 @@ mod tests {
         seen
     }
 
+    /// `padded` is what a panel body that is prose rather than a list wraps
+    /// itself in — the commit detail's head, a diff's "pick a file" note — so
+    /// the inset it applies is worth pinning down.
+    #[test]
+    fn padded_insets_its_body_by_the_design_systems_body_spacing() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(style::fonts());
+        style::apply(&ctx, &Palette::new(crate::tokens::Theme::Dark));
+        let (mut outer, mut inner) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outer = ui.max_rect();
+                    padded(ui, |ui| inner = ui.label("a sentence").rect);
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        assert_eq!(inner.min.x - outer.min.x, space::SP_5);
+        assert_eq!(inner.min.y - outer.min.y, space::SP_5);
+    }
+
     /// The list must not move under the pointer. A row that is taller when it
     /// is hovered steps every section below it down as the pointer crosses it.
     #[test]

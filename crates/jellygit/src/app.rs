@@ -3659,82 +3659,74 @@ impl App {
 
         let p = self.palette;
 
-        ui.add_space(space::SP_4);
-        ui.label(
-            RichText::new(commit.summary().unwrap_or("reading…"))
-                .font(style::semibold(text::FS_15))
-                .color(if commit.details.is_some() {
-                    p.fg_primary
-                } else {
-                    p.fg_muted
-                }),
-        );
-        ui.add_space(space::SP_1);
-        ui.horizontal(|ui| {
+        // Everything above the rule is prose — a title, a line of facts, a row
+        // of buttons and a message — so it takes the design system's body
+        // inset. Only the file list and the diff below it run to the panel's
+        // edges, which is the rule `widgets::padded` is written down against.
+        widgets::padded(ui, |ui| {
             ui.label(
-                RichText::new(short_hash(&commit.id))
-                    .font(style::mono(text::FS_12))
-                    .color(p.accent),
+                RichText::new(commit.summary().unwrap_or("reading…"))
+                    .font(style::semibold(text::FS_15))
+                    .color(if commit.details.is_some() {
+                        p.fg_primary
+                    } else {
+                        p.fg_muted
+                    }),
             );
-            // The hash above is always there; the rest of the line is not, and
-            // an empty `name <>` reads as a commit with a broken author rather
-            // than as one still being read.
-            if let Some(details) = &commit.details {
+            ui.add_space(space::SP_1);
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "{} <{}>",
-                        details.author_name, details.author_email
-                    ))
-                    .font(style::ui(text::FS_12))
-                    .color(p.fg_secondary),
+                    RichText::new(short_hash(&commit.id))
+                        .font(style::mono(text::FS_12))
+                        .color(p.accent),
                 );
-                ui.label(
-                    RichText::new(format_date(details.time))
-                        .font(style::mono(text::FS_11))
-                        .color(p.fg_muted),
-                );
+                // The hash above is always there; the rest of the line is not, and
+                // an empty `name <>` reads as a commit with a broken author rather
+                // than as one still being read.
+                if let Some(details) = &commit.details {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} <{}>",
+                            details.author_name, details.author_email
+                        ))
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format_date(details.time))
+                            .font(style::mono(text::FS_11))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+            ui.add_space(space::SP_3);
+            self.commit_actions(ui, commit.id);
+
+            if !commit.body().unwrap_or_default().is_empty() {
+                ui.add_space(space::SP_3);
+                // Capped and scrolled: a long message would otherwise push the diff
+                // down to a couple of visible lines, and the diff is what the pane
+                // is for.
+                egui::ScrollArea::vertical()
+                    .id_salt("body")
+                    .max_height(90.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(commit.body().unwrap_or_default())
+                                .font(style::ui(text::FS_12))
+                                .color(p.fg_secondary),
+                        );
+                    });
             }
         });
-        ui.add_space(space::SP_3);
-        self.commit_actions(ui, commit.id);
-
-        if !commit.body().unwrap_or_default().is_empty() {
-            ui.add_space(space::SP_3);
-            // Capped and scrolled: a long message would otherwise push the diff
-            // down to a couple of visible lines, and the diff is what the pane
-            // is for.
-            egui::ScrollArea::vertical()
-                .id_salt("body")
-                .max_height(90.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(commit.body().unwrap_or_default())
-                            .font(style::ui(text::FS_12))
-                            .color(p.fg_secondary),
-                    );
-                });
-        }
-
-        ui.add_space(space::SP_4);
         ui.separator();
 
         let Some(changes) = self.tab().detail.changes.clone() else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("reading changes…")
-                        .font(style::ui(text::FS_12))
-                        .color(p.fg_muted),
-                );
-            });
+            diff::spinner(ui, &p, "reading changes…");
             return;
         };
         if changes.is_empty() {
-            ui.label(
-                RichText::new("No file changes.")
-                    .font(style::ui(text::FS_12))
-                    .color(p.fg_muted),
-            );
+            diff::note(ui, &p, "No file changes.");
             return;
         }
 
