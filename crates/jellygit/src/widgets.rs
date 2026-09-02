@@ -274,6 +274,98 @@ pub fn sidebar_row(
     response
 }
 
+/// A heading over one of the sidebar's lists: a chevron saying whether it is
+/// folded, the icon for what is in it, and its name. Clicking anywhere on it
+/// folds or unfolds the list.
+///
+/// `action` is a control belonging to the section — the `+` on `BRANCHES` —
+/// which this draws at the right of its *own* rectangle rather than leaving
+/// the caller to place beside it. That is deliberate, and was learnt the hard
+/// way: a heading that takes `available_width` with a sibling button next to
+/// it makes the row wider than the panel, an `egui` panel grows to fit its
+/// content and stores the result, and the sidebar ratcheted a few pixels wider
+/// every frame until it had swallowed the window. One widget owning the row
+/// cannot overflow it.
+///
+/// Returns whether the heading was clicked, and whether the action was.
+pub fn section_header(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    title: &str,
+    open: bool,
+    action: Option<(Icon, &str)>,
+) -> (bool, bool) {
+    const H: f32 = 22.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
+
+    // The action is resolved before either is drawn, so that a click on the
+    // `+` is not also a click on the heading under it.
+    let (acted, over_action) = match action {
+        None => (false, false),
+        Some((glyph, hint)) => {
+            let at = egui::Rect::from_center_size(
+                pos2(rect.right() - space::SP_2 - H / 2.0, rect.center().y),
+                Vec2::splat(H),
+            );
+            let hit = ui
+                .interact(at, response.id.with("action"), Sense::click())
+                .on_hover_text(hint);
+            if hit.hovered() {
+                ui.painter().rect_filled(at, radius::XS, p.bg_hover);
+            }
+            let tint = if hit.hovered() {
+                p.fg_primary
+            } else {
+                p.fg_muted
+            };
+            icons::image(glyph, icons::size::ROW, tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(at.center(), Vec2::splat(icons::size::ROW)),
+            );
+            (hit.clicked(), hit.hovered())
+        }
+    };
+
+    let hovered = response.hovered() && !over_action;
+    if hovered {
+        ui.painter().rect_filled(rect, radius::XS, p.bg_hover);
+    }
+    // A heading is not a row you select, so it stays muted until pointed at —
+    // which is also the only cue that it is something to click.
+    let fg = if hovered { p.fg_secondary } else { p.fg_muted };
+
+    let glyph = icons::size::ROW;
+    let mut x = rect.min.x + space::SP_2;
+    for glyph_icon in [
+        if open {
+            Icon::ChevronDown
+        } else {
+            Icon::Chevron
+        },
+        icon,
+    ] {
+        let at = egui::Rect::from_center_size(
+            pos2(x + glyph / 2.0, rect.center().y),
+            Vec2::splat(glyph),
+        );
+        icons::image(glyph_icon, glyph, fg).paint_at(ui, at);
+        x += glyph + space::SP_2;
+    }
+
+    // Clipped to the row, so a long name stops at the edge rather than running
+    // out over whatever is beside the panel.
+    ui.painter().with_clip_rect(rect).text(
+        pos2(x, rect.center().y),
+        Align2::LEFT_CENTER,
+        title.to_uppercase(),
+        style::medium(text::FS_11),
+        fg,
+    );
+
+    (response.clicked() && !over_action, acted)
+}
+
 /// One repository in a recent list: a folder at the head, its name, where it
 /// lives, and a chevron at the tail saying that clicking goes somewhere.
 ///

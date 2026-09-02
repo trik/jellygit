@@ -9,6 +9,19 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Added
 
+- **The refs sidebar scrolls, and its sections fold.** In a repository with a
+  few dozen branches the list ran off the bottom of the window and under the
+  stash card, with no way to reach what was below.
+  - **`BRANCHES`, `REMOTES`, `TAGS` and `SUBMODULES` each carry their own icon
+    and a chevron, and clicking the heading folds that list away.** Which ones
+    are folded is remembered between runs — the section most worth folding, a
+    `REMOTES` with four hundred branches under it, is one you fold once and
+    mean for good. It is the only thing in the settings file with no control on
+    the Settings screen, because the heading itself is where anyone would look
+    for it.
+  - **The screen switch and the stash card stay put**; only the lists between
+    them move.
+
 - **A window with nothing open shows a welcome screen.** A first run, a window
   whose last tab was closed, and `jellygit` started on its own all land on the
   same screen: what it is, the two ways in — **Open a repository…** and **Clone
@@ -239,6 +252,12 @@ The format follows [Keep a Changelog], and the project adheres to
     is gone.
 
 ### Fixed
+
+- **The refs list ran under the stash card instead of scrolling.** The card was
+  drawn after the list, but a `ScrollArea` takes the height available when it is
+  created — so the list was given the whole panel and the card laid out on top
+  of its last row. The card is reserved first now. It read as the sidebar
+  refusing to scroll at all, which is what it was reported as.
 
 - **A branch was drawn in the colour that means "added".** Lane 6 was
   `#17A85F` on light and `#34D07E` on dark — not merely close to the success

@@ -20,7 +20,7 @@ use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
 use crate::session::{self, Session};
-use crate::settings::{DetailSide, Settings};
+use crate::settings::{DetailSide, Section, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
 use crate::watch::{Change, Watch};
@@ -1680,15 +1680,33 @@ impl App {
             .map(|(i, c)| (c.id, i))
             .collect();
 
+        // Reserved before the list rather than drawn after it. A `ScrollArea`
+        // takes the height available when it is *created*, so a card added
+        // afterwards is laid out over the bottom of the list — which is what
+        // was happening, and read as the sidebar refusing to scroll at all.
+        egui::Panel::bottom("stash-card")
+            .exact_size(STASH_CARD_H)
+            .show(ui, |ui| self.stash_card(ui));
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Branch names get long. Truncating keeps one branch to one row, so
             // the list stays scannable instead of reflowing as names wrap.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
 
-            for (kind, title) in [
-                (RefKind::LocalBranch, "Branches"),
-                (RefKind::RemoteBranch, "Remotes"),
-                (RefKind::Tag, "Tags"),
+            for (kind, section, title, icon) in [
+                (
+                    RefKind::LocalBranch,
+                    Section::Branches,
+                    "Branches",
+                    Icon::Branch,
+                ),
+                (
+                    RefKind::RemoteBranch,
+                    Section::Remotes,
+                    "Remotes",
+                    Icon::Cloud,
+                ),
+                (RefKind::Tag, Section::Tags, "Tags", Icon::Tag),
             ] {
                 let group: Vec<_> = refs.iter().filter(|r| r.kind == kind).collect();
                 if group.is_empty() {
@@ -1696,23 +1714,20 @@ impl App {
                 }
 
                 ui.add_space(space::SP_5);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(title.to_uppercase())
-                            .font(style::medium(text::FS_11))
-                            .color(p.fg_muted),
-                    );
-                    if kind == RefKind::LocalBranch {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::icon_button(ui, &p, Icon::Plus, false)
-                                .on_hover_text("New branch")
-                                .clicked()
-                            {
-                                self.tab_mut().naming_branch = Some(String::new());
-                            }
-                        });
-                    }
-                });
+                let open = !self.settings.collapsed.is(section);
+                // Only Branches has a control of its own; the rest give the
+                // whole row to the heading.
+                let action = (kind == RefKind::LocalBranch).then_some((Icon::Plus, "New branch"));
+                let (fold, new_branch) = widgets::section_header(ui, &p, icon, title, open, action);
+                if new_branch {
+                    self.tab_mut().naming_branch = Some(String::new());
+                }
+                if fold {
+                    self.fold(section);
+                }
+                if !open {
+                    continue;
+                }
                 ui.add_space(space::SP_1);
 
                 for entry in group {
@@ -1784,8 +1799,15 @@ impl App {
 
             self.submodule_list(ui, &submodules, &inside, &root);
         });
+    }
 
-        self.stash_card(ui);
+    /// Fold a section away, or bring it back, and remember which.
+    fn fold(&mut self, section: Section) {
+        self.settings.collapsed.toggle(section);
+        // Saved on the click rather than on the way out: nothing else writes
+        // the settings from here, and a window that is killed rather than
+        // closed would otherwise lose it.
+        self.settings.save();
     }
 
     /// A directory with no repository in it, and the way to make one.
@@ -1890,11 +1912,13 @@ impl App {
         let p = self.palette;
 
         ui.add_space(space::SP_5);
-        ui.label(
-            RichText::new("SUBMODULES")
-                .font(style::medium(text::FS_11))
-                .color(p.fg_muted),
-        );
+        let open = !self.settings.collapsed.is(Section::Submodules);
+        if widgets::section_header(ui, &p, Icon::GitPr, "Submodules", open, None).0 {
+            self.fold(Section::Submodules);
+        }
+        if !open {
+            return;
+        }
         ui.add_space(space::SP_1);
 
         for entry in submodules {
@@ -1959,10 +1983,10 @@ impl App {
         let p = self.palette;
         let n = self.tab().stashes.len();
 
-        // Pushed to the bottom of the panel rather than left to follow the
-        // branch list, which is what "pinned" means and what stops it drifting
+        // Pinned by the panel it is drawn in — see `refs_sidebar` — rather
+        // than left to follow the branch list, which is what stops it drifting
         // up the sidebar in a repository with three branches.
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        {
             ui.add_space(space::SP_4);
             ui.horizontal(|ui| {
                 ui.add_space(space::SP_4);
@@ -1993,7 +2017,7 @@ impl App {
                     self.tab_mut().showing_stashes = true;
                 }
             });
-        });
+        }
 
         // The shortcut the design system puts on the card. Command on macOS,
         // Ctrl elsewhere, which is what egui's `command` already means.
@@ -4096,6 +4120,10 @@ fn now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// What the stash card at the foot of the sidebar takes: its own 30px, and the
+/// space above it that separates it from the list.
+const STASH_CARD_H: f32 = 30.0 + space::SP_4 * 2.0;
 
 /// Whether a tab has nothing in it, and the welcome is what to show.
 ///

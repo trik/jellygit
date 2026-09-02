@@ -66,6 +66,96 @@ impl DetailSide {
     }
 }
 
+/// One of the lists the refs sidebar is divided into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Branches,
+    Remotes,
+    Tags,
+    Submodules,
+}
+
+impl Section {
+    /// In the order the sidebar draws them, which is also the order they are
+    /// written to the settings file.
+    pub const ALL: [Section; 4] = [
+        Section::Branches,
+        Section::Remotes,
+        Section::Tags,
+        Section::Submodules,
+    ];
+
+    /// What it is called in the settings file. Lower case and stable: this is
+    /// a name a hand may well type, and it is not the heading on screen.
+    fn key(self) -> &'static str {
+        match self {
+            Section::Branches => "branches",
+            Section::Remotes => "remotes",
+            Section::Tags => "tags",
+            Section::Submodules => "submodules",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Section::Branches => 0,
+            Section::Remotes => 1,
+            Section::Tags => 2,
+            Section::Submodules => 3,
+        }
+    }
+}
+
+/// Which sections of the refs sidebar are folded away.
+///
+/// The one thing in here with no control on the Settings screen: it is set by
+/// clicking a section's own heading, which is where anybody would look for it.
+/// It is kept with the settings anyway rather than only for the life of the
+/// window, because the section most worth folding — a `REMOTES` with four
+/// hundred branches under it — is one somebody folds once and means for good.
+///
+/// A folded section says so with its chevron, so unlike a narrowed history
+/// there is nothing here that can be silently in force and mistaken for
+/// missing data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collapsed {
+    folded: [bool; Section::ALL.len()],
+}
+
+impl Collapsed {
+    pub fn is(self, section: Section) -> bool {
+        self.folded[section.index()]
+    }
+
+    pub fn toggle(&mut self, section: Section) {
+        self.folded[section.index()] = !self.folded[section.index()];
+    }
+
+    /// The folded ones by name, comma-separated. Empty where none are, which
+    /// is the ordinary case and reads better in the file than four `= false`
+    /// lines.
+    fn render(self) -> String {
+        Section::ALL
+            .iter()
+            .filter(|section| self.is(**section))
+            .map(|section| section.key())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Names this build knows, ignoring the rest — a file written by a build
+    /// with a section this one does not have still folds what it can.
+    fn parse(value: &str) -> Self {
+        let mut out = Self::default();
+        for name in value.split(',').map(str::trim) {
+            if let Some(section) = Section::ALL.iter().find(|s| s.key() == name) {
+                out.folded[section.index()] = true;
+            }
+        }
+        out
+    }
+}
+
 /// Everything the Settings screen can change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -99,6 +189,8 @@ pub struct Settings {
     /// a per-directory cost on Linux and a very large working tree can exhaust
     /// what the kernel will allow.
     pub watch_files: bool,
+    /// Which sections of the refs sidebar are folded away.
+    pub collapsed: Collapsed,
     /// The choices the repository layer is read with.
     pub options: Options,
 }
@@ -115,6 +207,7 @@ impl Default for Settings {
             pull_asks: true,
             initial_branch: "main".to_owned(),
             watch_files: true,
+            collapsed: Collapsed::default(),
             options: Options::default(),
         }
     }
@@ -192,6 +285,9 @@ impl Settings {
                 // empty one, which means "let git decide".
                 "initial-branch" => out.initial_branch = value.to_owned(),
                 "watch-files" => set(&mut out.watch_files, value),
+                // Not `set` either: this is a list of names, and an empty one
+                // — nothing folded — is a legal value rather than a failure.
+                "collapsed" => out.collapsed = Collapsed::parse(value),
                 "fetch-prunes" => set(&mut out.options.fetch_prunes, value),
                 "untracked-files-all" => set(&mut out.options.untracked_all, value),
                 "countable-bytes" => set(&mut out.options.countable_bytes, value),
@@ -234,6 +330,7 @@ impl Settings {
              pull-asks = {}\n\
              initial-branch = {}\n\
              watch-files = {}\n\
+             collapsed = {}\n\
              fetch-prunes = {}\n\
              untracked-files-all = {}\n\
              countable-bytes = {}\n\
@@ -244,6 +341,7 @@ impl Settings {
             self.pull_asks,
             self.initial_branch,
             self.watch_files,
+            self.collapsed.render(),
             o.fetch_prunes,
             o.untracked_all,
             o.countable_bytes,
@@ -281,6 +379,7 @@ mod tests {
             pull_asks: false,
             initial_branch: "trunk".to_owned(),
             watch_files: false,
+            collapsed: Collapsed::parse("branches,submodules"),
             options: Options {
                 diff_context: 6,
                 untracked_all: false,
@@ -371,6 +470,41 @@ mod tests {
         let settings = Settings::parse("\n# theme = light\n\n   \ntheme = light\n");
 
         assert_eq!(settings.theme, Theme::Light);
+    }
+
+    #[test]
+    fn every_section_starts_open() {
+        for section in Section::ALL {
+            assert!(!Collapsed::default().is(section));
+        }
+    }
+
+    #[test]
+    fn which_sections_are_folded_survives_the_round_trip() {
+        let mut collapsed = Collapsed::default();
+        collapsed.toggle(Section::Remotes);
+        collapsed.toggle(Section::Tags);
+        let settings = Settings {
+            collapsed,
+            ..Settings::default()
+        };
+
+        let read = Settings::parse(&settings.render());
+
+        assert!(read.collapsed.is(Section::Remotes));
+        assert!(read.collapsed.is(Section::Tags));
+        assert!(!read.collapsed.is(Section::Branches));
+        assert!(!read.collapsed.is(Section::Submodules));
+    }
+
+    /// Written by a build that had a section this one does not, or by a hand.
+    /// The names it does know still have to fold.
+    #[test]
+    fn a_section_name_this_build_does_not_know_is_ignored() {
+        let collapsed = Settings::parse("collapsed = tags, stashes\n").collapsed;
+
+        assert!(collapsed.is(Section::Tags));
+        assert!(!collapsed.is(Section::Branches));
     }
 
     #[test]
