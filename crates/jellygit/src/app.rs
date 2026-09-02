@@ -3731,13 +3731,17 @@ impl App {
         }
 
         let mut pick = None;
-        ui.horizontal_top(|ui| {
+        // Written once and placed twice — beside the diff or over it — because
+        // the two placements differ only in the room the list is given.
+        let list = |ui: &mut egui::Ui, size: egui::Vec2| -> Option<String> {
+            let mut pick = None;
             egui::ScrollArea::vertical()
                 .id_salt("files")
-                .max_width(280.0)
+                .max_width(size.x)
+                .max_height(size.y)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_width(FILE_LIST_W);
+                    ui.set_min_width(FILE_LIST_W.min(size.x));
                     // The enclosing `horizontal_top` would otherwise make the
                     // file rows flow sideways off the edge of the pane.
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -3817,13 +3821,27 @@ impl App {
                         }
                     });
                 });
+            pick
+        };
+        let diff = |ui: &mut egui::Ui| match &self.tab().detail.diff {
+            Some(d) => diff::view(ui, &p, "commit-diff", d),
+            None => diff::spinner(ui, &p, "reading diff…"),
+        };
 
+        if beside(ui.available_width()) {
+            ui.horizontal_top(|ui| {
+                pick = list(ui, vec2(FILE_LIST_MAX_W, f32::INFINITY));
+                ui.separator();
+                diff(ui);
+            });
+        } else {
+            // A third of the pane, within reason: enough rows to be a list,
+            // never so many that the diff under it is a slot.
+            let height = (ui.available_height() / 3.0).clamp(80.0, 200.0);
+            pick = list(ui, vec2(ui.available_width(), height));
             ui.separator();
-            match &self.tab().detail.diff {
-                Some(d) => diff::view(ui, &p, "commit-diff", d),
-                None => diff::spinner(ui, &p, "reading diff…"),
-            }
-        });
+            diff(ui);
+        }
 
         if let Some(path) = pick {
             self.select_file(path);
@@ -3840,6 +3858,21 @@ const AGE_W: f32 = 44.0;
 
 /// The commit detail, at the width `HistoryScreen.jsx` gives it.
 const DETAIL_W: f32 = 380.0;
+
+/// How wide the file list is allowed to get when it stands beside the diff.
+const FILE_LIST_MAX_W: f32 = 280.0;
+
+/// Whether the commit detail puts its file list beside the diff, or above it.
+///
+/// The list asks for 260 and a diff needs its gutter, its padding and room for
+/// a line of code — call it 400. Side by side under the two together, the diff
+/// is left showing line numbers, a stripe and about one character: which is
+/// what the pane docked at the right did at its own default width of 380.
+/// Stacked, the diff gets the whole width of the pane, and the list is a few
+/// rows over it.
+fn beside(width: f32) -> bool {
+    width >= FILE_LIST_MAX_W + 400.0
+}
 
 /// The avatar in front of an author's name, at the design system's size.
 const AVATAR: f32 = 16.0;
@@ -4115,8 +4148,29 @@ fn welcoming(view: View, open: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Diverged, View, acting_on, follow, format_age, format_date, reselect, welcoming};
+    use super::{
+        DETAIL_W, Diverged, View, acting_on, beside, follow, format_age, format_date, reselect,
+        welcoming,
+    };
     use jg_git::{Commit, ObjectId};
+
+    /// The commit detail's file list stands beside its diff only where both
+    /// fit. At the pane's own default width it does not: the list takes 260 of
+    /// 380 and the diff is left showing line numbers, a stripe and about one
+    /// character of code.
+    #[test]
+    fn the_detail_pane_puts_its_list_over_the_diff_when_there_is_no_room_beside_it() {
+        assert!(!beside(DETAIL_W));
+        assert!(!beside(600.0));
+    }
+
+    /// Docked along the bottom it is as wide as the window, and then side by
+    /// side is the better shape — the pane is short, and stacking would leave
+    /// the diff a couple of lines tall.
+    #[test]
+    fn a_pane_across_the_window_keeps_its_list_beside_the_diff() {
+        assert!(beside(1200.0));
+    }
 
     #[test]
     fn a_tab_with_nothing_in_it_gets_the_welcome() {

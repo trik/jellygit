@@ -253,6 +253,13 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Fixed
 
+- **The commit detail's diff column was about 100px wide.** Docked at the right
+  at its own default width of 380, the file list took 260 of it and the diff
+  beside it was left showing line numbers, a stripe and roughly one character of
+  code. The list now stands *over* the diff whenever the pane is too narrow to
+  hold both — under 680px — and beside it when there is room, which is the
+  shape the pane has docked along the bottom of the window.
+
 - **The commit detail pane and the diff had no body padding**, so the title, the
   author line and the message ran into the panel's border on both sides, and the
   diff's line numbers sat against it. The rule the app already had — a list runs
