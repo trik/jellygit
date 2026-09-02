@@ -1689,8 +1689,9 @@ impl App {
             .show(ui, |ui| self.stash_card(ui));
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Branch names get long. Truncating keeps one branch to one row, so
-            // the list stays scannable instead of reflowing as names wrap.
+            // The rows truncate themselves; this is for the plain labels
+            // between them — a submodule's note — which would otherwise wrap
+            // and leave the list reflowing as the sidebar is resized.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
 
             for (kind, section, title, icon) in [
@@ -1735,17 +1736,7 @@ impl App {
                         kind == RefKind::LocalBranch && head.as_deref() == Some(&entry.name);
                     let color = ref_color(&p, kind, is_head);
 
-                    // Mono, and the exact name git prints — a ref is an
-                    // identifier the user will retype, not prose.
-                    let label = RichText::new(&entry.name)
-                        .font(if is_head {
-                            style::mono_bold(text::FS_12)
-                        } else {
-                            style::mono(text::FS_12)
-                        })
-                        .color(color);
-
-                    let response = ui.selectable_label(is_head, label);
+                    let response = widgets::ref_row(ui, &p, &entry.name, color, is_head);
 
                     // A click goes to where the branch points; checking it out
                     // is a write, and writes are never one stray click away.
@@ -1945,12 +1936,7 @@ impl App {
                 (Some(notes.join(" · ")), p.warning)
             };
 
-            let response = ui.selectable_label(
-                false,
-                RichText::new(&entry.path)
-                    .font(style::mono(text::FS_12))
-                    .color(colour),
-            );
+            let response = widgets::ref_row(ui, &p, &entry.path, colour, false);
             if let Some(note) = note {
                 ui.label(
                     RichText::new(format!("   {note}"))

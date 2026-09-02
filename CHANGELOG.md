@@ -253,6 +253,16 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Fixed
 
+- **A branch in the sidebar grew when the pointer crossed it, stepping every
+  section below it down.** The rows were `ui.selectable_label`s, and egui gives
+  a button *without* a frame two pixels less height than the same button with
+  one — a selectable label has no frame until it is selected or pointed at, and
+  this app's style, unlike egui's own, draws a border in the inactive state
+  that the padding is reduced for and then never painted. So `TAGS` and
+  everything under it twitched down two pixels as the pointer moved over
+  `REMOTES`. The refs and submodules are drawn by hand now: one chip, one
+  height in every state, only the fill changing.
+
 - **The refs list ran under the stash card instead of scrolling.** The card was
   drawn after the list, but a `ScrollArea` takes the height available when it is
   created — so the list was given the whole panel and the card laid out on top

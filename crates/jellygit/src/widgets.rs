@@ -274,6 +274,61 @@ pub fn sidebar_row(
     response
 }
 
+/// A ref in one of the sidebar's lists: its name, in the colour of what it is,
+/// on a chip that hugs it.
+///
+/// Drawn by hand rather than with `ui.selectable_label` because that one
+/// changes size: egui gives a button *without* a frame two pixels less than the
+/// same button with one, and a selectable label has no frame until it is
+/// selected or pointed at. So every ref grew as the pointer crossed it and the
+/// sections below it stepped down — reported as the hover highlight "adding
+/// padding". The chip here is allocated at one height in every state and only
+/// its fill changes.
+pub fn ref_row(ui: &mut Ui, p: &Palette, name: &str, color: Color32, head: bool) -> Response {
+    const H: f32 = 24.0;
+    const PAD_X: f32 = space::SP_4;
+
+    // Mono, and the exact name git prints — a ref is an identifier the user
+    // will retype, not prose. Branch names get long, so one name is one row,
+    // truncated: the list stays scannable instead of reflowing as names wrap.
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat {
+            font_id: if head {
+                style::mono_bold(text::FS_12)
+            } else {
+                style::mono(text::FS_12)
+            },
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((ui.available_width() - 2.0 * PAD_X).max(0.0));
+    let galley = ui.painter().layout_job(job);
+
+    // Hugging the name rather than filling the sidebar, because a ref is a
+    // chip: the width says how long the name is, which is worth seeing.
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.rect.width() + 2.0 * PAD_X, H), Sense::click());
+
+    if head {
+        ui.painter().rect_filled(rect, radius::SM, p.bg_selected);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius::SM, p.bg_hover);
+    }
+    ui.painter().galley(
+        pos2(
+            rect.min.x + PAD_X,
+            rect.center().y - galley.rect.height() / 2.0,
+        ),
+        galley,
+        color,
+    );
+
+    response
+}
+
 /// A heading over one of the sidebar's lists: a chevron saying whether it is
 /// folded, the icon for what is in it, and its name. Clicking anywhere on it
 /// folds or unfolds the list.
@@ -710,5 +765,60 @@ mod tests {
         for name in ["Ada", "Grace Hopper", "", "Ólafur"] {
             assert!(author_lane(name) < 8, "{name} fell outside the ramp");
         }
+    }
+
+    /// Runs the row headlessly for a few frames and reports the rectangle it
+    /// took and whether the pointer was on it. Three frames because egui
+    /// resolves hovering against what was laid out on the frame before.
+    fn probe(pointer: Option<egui::Pos2>, head: bool) -> (egui::Rect, bool) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(style::fonts());
+        let p = Palette::new(crate::tokens::Theme::Dark);
+        // Under the app's own style, not egui's: the size of a button here
+        // depends on the border width of the state it is in, and this app
+        // gives its states different borders from the ones egui ships.
+        style::apply(&ctx, &p);
+        let mut seen = (egui::Rect::NOTHING, false);
+
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(280.0, 600.0),
+                )),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            // The output owns a texture delta that panics if it is dropped
+            // unapplied — there is no painter here to hand it to.
+            let mut out = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ref_row(ui, &p, "origin/main", Color32::WHITE, head);
+                    seen = (r.rect, r.hovered());
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        seen
+    }
+
+    /// The list must not move under the pointer. A row that is taller when it
+    /// is hovered steps every section below it down as the pointer crosses it.
+    #[test]
+    fn a_ref_row_is_the_same_height_pointed_at_or_not() {
+        let (cold, cold_hovered) = probe(None, false);
+        let (warm, warm_hovered) = probe(Some(pos2(30.0, 20.0)), false);
+
+        assert!(!cold_hovered);
+        assert!(warm_hovered, "the probe never landed on the row");
+        assert_eq!(cold.height(), warm.height());
+    }
+
+    /// And the branch that happens to be checked out sits at the same height
+    /// as the ones that do not, or the list steps at the head.
+    #[test]
+    fn a_ref_row_is_the_same_height_whether_or_not_it_is_head() {
+        assert_eq!(probe(None, false).0.height(), probe(None, true).0.height());
     }
 }
