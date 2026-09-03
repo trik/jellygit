@@ -64,6 +64,10 @@ pub struct Loaded {
     /// All refs, for the sidebar, including any that fell outside the window.
     pub refs: Vec<RefEntry>,
     pub remotes: Vec<String>,
+    /// Where each of them points, for the dialog that changes it and the
+    /// heading that names it. A remote configured with a push URL and no fetch
+    /// URL has no entry here, which is why this is a lookup and not a pair.
+    pub remote_urls: HashMap<String, String>,
     /// The one to act on when the user has not picked, as git would choose it.
     pub default_remote: Option<String>,
     /// Repositories pinned inside this one. Read with the refs rather than with
@@ -112,6 +116,10 @@ impl Loaded {
             refs_by_row,
             refs,
             remotes,
+            // Filled by the reader below. `build` lays a history out; where a
+            // remote points is a fact about the configuration, and threading it
+            // through here would widen a signature that is already too wide.
+            remote_urls: HashMap::new(),
             default_remote,
             submodules,
         }
@@ -295,6 +303,23 @@ pub enum Write {
     StashDrop {
         index: usize,
     },
+    /// Configure a new remote.
+    RemoteAdd {
+        name: String,
+        url: String,
+    },
+    /// Point one somewhere else.
+    RemoteSetUrl {
+        name: String,
+        url: String,
+    },
+    /// Rename one, taking its branches and any upstreams with it.
+    RemoteRename {
+        from: String,
+        to: String,
+    },
+    /// Drop one, and the remote-tracking branches under it.
+    RemoteRemove(String),
     Checkout(String),
     CreateBranch {
         name: String,
@@ -835,6 +860,23 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             repo.stash_drop(index).map_err(|e| e.to_string())?;
             "Dropped the stash".to_owned()
         }
+        Write::RemoteAdd { name, url } => {
+            repo.remote_add(&name, &url).map_err(|e| e.to_string())?;
+            format!("Added the remote {name}")
+        }
+        Write::RemoteSetUrl { name, url } => {
+            repo.remote_set_url(&name, &url)
+                .map_err(|e| e.to_string())?;
+            format!("{name} now points at {url}")
+        }
+        Write::RemoteRename { from, to } => {
+            repo.remote_rename(&from, &to).map_err(|e| e.to_string())?;
+            format!("Renamed {from} to {to}")
+        }
+        Write::RemoteRemove(name) => {
+            repo.remote_remove(&name).map_err(|e| e.to_string())?;
+            format!("Removed the remote {name}")
+        }
         Write::Checkout(target) => {
             repo.checkout(&target).map_err(|e| e.to_string())?;
             format!("Checked out {}", readable(&target))
@@ -1080,6 +1122,10 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
     let refs = repo.refs().map_err(|e| e.to_string())?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let remotes = repo.remotes().map_err(|e| e.to_string())?;
+    let remote_urls = remotes
+        .iter()
+        .filter_map(|name| Some((name.clone(), repo.remote_url(name)?)))
+        .collect();
     let default_remote = repo.default_remote();
     let git_dir = repo.git_dir().to_path_buf();
     // A malformed `.gitmodules` is not a reason to refuse to open the
@@ -1088,7 +1134,7 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
 
     // Stamped by `History::adopt` on the way out; there is no generation to
     // give it here, and one that was never adopted must not look current.
-    Ok(Loaded::build(
+    let mut loaded = Loaded::build(
         path,
         git_dir,
         commits,
@@ -1098,7 +1144,9 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
         default_remote,
         submodules,
         0,
-    ))
+    );
+    loaded.remote_urls = remote_urls;
+    Ok(loaded)
 }
 
 #[cfg(test)]

@@ -342,15 +342,27 @@ pub fn ref_row(ui: &mut Ui, p: &Palette, name: &str, color: Color32, head: bool)
 /// every frame until it had swallowed the window. One widget owning the row
 /// cannot overflow it.
 ///
-/// Returns whether the heading was clicked, and whether the action was.
+/// What a heading was asked to do.
+pub struct Heading {
+    /// The heading itself was clicked: fold the list away, or bring it back.
+    pub folded: bool,
+    /// Its trailing action was clicked.
+    pub acted: bool,
+    /// The heading's own rectangle, for a context menu on it — which is where
+    /// what can be done to a *remote* lives, there being nothing else on
+    /// screen that stands for one.
+    pub response: Response,
+}
+
+/// Returns what the heading was asked to do.
 pub fn section_header(
     ui: &mut Ui,
     p: &Palette,
     icon: Icon,
-    title: &str,
+    title: Title<'_>,
     open: bool,
     action: Option<(Icon, &str)>,
-) -> (bool, bool) {
+) -> Heading {
     const H: f32 = 22.0;
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
 
@@ -413,12 +425,16 @@ pub fn section_header(
     ui.painter().with_clip_rect(rect).text(
         pos2(x, rect.center().y),
         Align2::LEFT_CENTER,
-        title.to_uppercase(),
+        title.shown(),
         style::medium(text::FS_11),
         fg,
     );
 
-    (response.clicked() && !over_action, acted)
+    Heading {
+        folded: response.clicked() && !over_action,
+        acted,
+        response,
+    }
 }
 
 /// One repository in a recent list: a folder at the head, its name, where it
@@ -592,7 +608,8 @@ pub fn padded<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
 pub enum Title<'a> {
     /// A name for a region: capsed, as the design system draws it.
     Label(&'a str),
-    /// A file path, shown as it is.
+    /// Something the user typed and may have to retype — a file path, the name
+    /// of a remote — shown exactly as it is written.
     Path(&'a str),
 }
 

@@ -11,6 +11,7 @@
 //! this screen that the rest of the code does not read — a switch wired to a
 //! preference nobody consults is worse than an absent one.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use jg_git::Options;
@@ -70,7 +71,6 @@ impl DetailSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Branches,
-    Remotes,
     Tags,
     Submodules,
 }
@@ -78,30 +78,15 @@ pub enum Section {
 impl Section {
     /// In the order the sidebar draws them, which is also the order they are
     /// written to the settings file.
-    pub const ALL: [Section; 4] = [
-        Section::Branches,
-        Section::Remotes,
-        Section::Tags,
-        Section::Submodules,
-    ];
+    pub const ALL: [Section; 3] = [Section::Branches, Section::Tags, Section::Submodules];
 
     /// What it is called in the settings file. Lower case and stable: this is
     /// a name a hand may well type, and it is not the heading on screen.
     fn key(self) -> &'static str {
         match self {
             Section::Branches => "branches",
-            Section::Remotes => "remotes",
             Section::Tags => "tags",
             Section::Submodules => "submodules",
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Section::Branches => 0,
-            Section::Remotes => 1,
-            Section::Tags => 2,
-            Section::Submodules => 3,
         }
     }
 }
@@ -117,39 +102,64 @@ impl Section {
 /// A folded section says so with its chevron, so unlike a narrowed history
 /// there is nothing here that can be silently in force and mistaken for
 /// missing data.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collapsed {
-    folded: [bool; Section::ALL.len()],
+    /// A section's own key, or `remote/<name>` for the branches of one remote.
+    /// A set rather than a flag each, because the remotes are not known until
+    /// a repository is open and there may be any number of them.
+    folded: BTreeSet<String>,
 }
 
 impl Collapsed {
-    pub fn is(self, section: Section) -> bool {
-        self.folded[section.index()]
+    pub fn is(&self, section: Section) -> bool {
+        self.folded.contains(section.key())
     }
 
     pub fn toggle(&mut self, section: Section) {
-        self.folded[section.index()] = !self.folded[section.index()];
+        Self::flip(&mut self.folded, section.key().to_owned());
+    }
+
+    /// Whether one remote's branches are folded away.
+    ///
+    /// By name, not by position: remotes come and go, and folding `upstream`
+    /// must not turn into folding whatever takes its place in the list.
+    pub fn is_remote(&self, name: &str) -> bool {
+        self.folded.contains(&Self::remote_key(name))
+    }
+
+    pub fn toggle_remote(&mut self, name: &str) {
+        Self::flip(&mut self.folded, Self::remote_key(name));
+    }
+
+    /// Prefixed, so that a remote called `tags` is not the `TAGS` section.
+    fn remote_key(name: &str) -> String {
+        format!("remote/{name}")
+    }
+
+    fn flip(set: &mut BTreeSet<String>, key: String) {
+        if !set.remove(&key) {
+            set.insert(key);
+        }
     }
 
     /// The folded ones by name, comma-separated. Empty where none are, which
-    /// is the ordinary case and reads better in the file than four `= false`
-    /// lines.
-    fn render(self) -> String {
-        Section::ALL
-            .iter()
-            .filter(|section| self.is(**section))
-            .map(|section| section.key())
-            .collect::<Vec<_>>()
-            .join(",")
+    /// is the ordinary case and reads better in the file than a list of
+    /// `= false` lines.
+    fn render(&self) -> String {
+        self.folded.iter().cloned().collect::<Vec<_>>().join(",")
     }
 
     /// Names this build knows, ignoring the rest — a file written by a build
-    /// with a section this one does not have still folds what it can.
+    /// with a section this one does not have still folds what it can. A
+    /// `remote/…` key is kept whatever it names, because the remote it belongs
+    /// to may simply not be configured in *this* repository.
     fn parse(value: &str) -> Self {
         let mut out = Self::default();
         for name in value.split(',').map(str::trim) {
-            if let Some(section) = Section::ALL.iter().find(|s| s.key() == name) {
-                out.folded[section.index()] = true;
+            let known = Section::ALL.iter().any(|s| s.key() == name)
+                || name.starts_with("remote/") && name.len() > "remote/".len();
+            if known {
+                out.folded.insert(name.to_owned());
             }
         }
         out
@@ -479,11 +489,41 @@ mod tests {
         }
     }
 
+    /// Remotes are folded by name, one section each. Position would be the
+    /// wrong key: remotes come and go, and folding `upstream` must not become
+    /// folding whatever takes its place in the list.
+    #[test]
+    fn a_folded_remote_survives_the_round_trip_under_its_own_name() {
+        let mut collapsed = Collapsed::default();
+        collapsed.toggle_remote("upstream");
+        let settings = Settings {
+            collapsed: collapsed.clone(),
+            ..Settings::default()
+        };
+
+        let read = Settings::parse(&settings.render()).collapsed;
+
+        assert!(read.is_remote("upstream"));
+        assert!(!read.is_remote("origin"));
+        assert!(!read.is(Section::Branches));
+    }
+
+    /// A remote may be called anything a branch may be called, including the
+    /// name of a section — so the two live in one file without colliding.
+    #[test]
+    fn a_remote_named_after_a_section_is_not_that_section() {
+        let mut collapsed = Collapsed::default();
+        collapsed.toggle_remote("tags");
+
+        assert!(collapsed.is_remote("tags"));
+        assert!(!collapsed.is(Section::Tags));
+    }
+
     #[test]
     fn which_sections_are_folded_survives_the_round_trip() {
         let mut collapsed = Collapsed::default();
-        collapsed.toggle(Section::Remotes);
         collapsed.toggle(Section::Tags);
+        collapsed.toggle(Section::Submodules);
         let settings = Settings {
             collapsed,
             ..Settings::default()
@@ -491,10 +531,9 @@ mod tests {
 
         let read = Settings::parse(&settings.render());
 
-        assert!(read.collapsed.is(Section::Remotes));
         assert!(read.collapsed.is(Section::Tags));
+        assert!(read.collapsed.is(Section::Submodules));
         assert!(!read.collapsed.is(Section::Branches));
-        assert!(!read.collapsed.is(Section::Submodules));
     }
 
     /// Written by a build that had a section this one does not, or by a hand.

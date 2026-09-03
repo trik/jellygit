@@ -1,12 +1,12 @@
 //! The application: sidebar, commit graph, commit detail.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{
-    ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefKind, Reset,
-    Scope, Stash, Status,
+    ChangeKind, Commit, FileChange, FileDiff, InProgress, Integrate, ObjectId, RefEntry, RefKind,
+    Reset, Scope, Stash, Status,
 };
 
 use crate::clone::{self, CloneScreen};
@@ -91,6 +91,52 @@ fn acting_on<'a>(
 /// design system gives a file row.
 const FILE_LIST_W: f32 = 260.0;
 const FILE_ROW_H: f32 = 22.0;
+
+/// What is being done to a remote, and what has been typed about it so far.
+///
+/// One state for the four, because they are one dialog: the same box, with a
+/// different question in it. Holding the text here rather than reading it out
+/// of the repository each frame is what lets a half-typed URL survive a
+/// refresh landing underneath it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteEdit {
+    Add { name: String, url: String },
+    Url { remote: String, url: String },
+    Rename { remote: String, to: String },
+    Remove { remote: String },
+}
+
+impl RemoteEdit {
+    fn add() -> Self {
+        RemoteEdit::Add {
+            name: String::new(),
+            url: String::new(),
+        }
+    }
+
+    /// Started from the URL in force rather than from an empty box: this is an
+    /// edit, and most of them change a word in a URL rather than replace it.
+    fn url(remote: &str, current: Option<&str>) -> Self {
+        RemoteEdit::Url {
+            remote: remote.to_owned(),
+            url: current.unwrap_or_default().to_owned(),
+        }
+    }
+
+    /// Likewise a rename, which is usually a correction to the name.
+    fn rename(remote: &str) -> Self {
+        RemoteEdit::Rename {
+            remote: remote.to_owned(),
+            to: remote.to_owned(),
+        }
+    }
+
+    fn remove(remote: &str) -> Self {
+        RemoteEdit::Remove {
+            remote: remote.to_owned(),
+        }
+    }
+}
 
 /// A pull that found both sides had moved, waiting on the user to say how to
 /// reconcile them.
@@ -224,6 +270,11 @@ struct Tab {
     conflicts: Conflicts,
     /// Name being typed into the new-branch dialog, when it is open.
     naming_branch: Option<String>,
+    /// The remote being added or changed, and what is being typed about it.
+    editing_remote: Option<RemoteEdit>,
+    /// Set with `editing_remote`, cleared on the first frame the dialog draws:
+    /// which is when its first field asks for focus, and the only time it may.
+    remote_dialog_opening: bool,
     /// A tag being named, and the commit it will point at.
     tagging: Option<Tagging>,
     /// A commit the branch is being moved to, once how much to take with it
@@ -291,6 +342,8 @@ impl Tab {
             changes: Changes::default(),
             conflicts: Conflicts::default(),
             naming_branch: None,
+            editing_remote: None,
+            remote_dialog_opening: false,
             tagging: None,
             resetting: None,
             diverged: None,
@@ -1567,6 +1620,7 @@ impl eframe::App for App {
         }
         self.command_palette(ui);
         self.new_branch_dialog(ui);
+        self.remote_dialog(ui);
         self.tag_dialog(ui);
         self.reset_dialog(ui);
         self.diverged_dialog(ui);
@@ -1657,6 +1711,9 @@ impl App {
 
         // Cloned so that the click handler below can borrow `self` mutably.
         let refs = repo.refs.clone();
+        // The remotes as configured, which is what says where a remote-tracking
+        // ref's remote name ends — see `jg_git::remote_of`.
+        let remotes = repo.remotes.clone();
         let head = repo.head.branch.clone();
         let submodules = repo.submodules.clone();
         let root = repo.path.clone();
@@ -1701,16 +1758,16 @@ impl App {
                     "Branches",
                     Icon::Branch,
                 ),
-                (
-                    RefKind::RemoteBranch,
-                    Section::Remotes,
-                    "Remotes",
-                    Icon::Cloud,
-                ),
                 (RefKind::Tag, Section::Tags, "Tags", Icon::Tag),
             ] {
                 let group: Vec<_> = refs.iter().filter(|r| r.kind == kind).collect();
                 if group.is_empty() {
+                    // The remotes go between the two, and they are drawn
+                    // whether or not there are branches on them — so this
+                    // cannot be a `continue` that skips them as well.
+                    if kind == RefKind::LocalBranch {
+                        self.remote_sections(ui, &refs, &remotes, &rows);
+                    }
                     continue;
                 }
 
@@ -1719,76 +1776,212 @@ impl App {
                 // Only Branches has a control of its own; the rest give the
                 // whole row to the heading.
                 let action = (kind == RefKind::LocalBranch).then_some((Icon::Plus, "New branch"));
-                let (fold, new_branch) = widgets::section_header(ui, &p, icon, title, open, action);
-                if new_branch {
+                let heading = widgets::section_header(
+                    ui,
+                    &p,
+                    icon,
+                    widgets::Title::Label(title),
+                    open,
+                    action,
+                );
+                if heading.acted {
                     self.tab_mut().naming_branch = Some(String::new());
                 }
-                if fold {
+                if heading.folded {
                     self.fold(section);
                 }
-                if !open {
-                    continue;
-                }
-                ui.add_space(space::SP_1);
-
-                for entry in group {
-                    let is_head =
-                        kind == RefKind::LocalBranch && head.as_deref() == Some(&entry.name);
-                    let color = ref_color(&p, kind, is_head);
-
-                    let response = widgets::ref_row(ui, &p, &entry.name, color, is_head);
-
-                    // A click goes to where the branch points; checking it out
-                    // is a write, and writes are never one stray click away.
-                    if response.clicked()
-                        && let Some(&row) = rows.get(&entry.target)
-                    {
-                        self.select(row);
+                if open {
+                    ui.add_space(space::SP_1);
+                    for entry in group {
+                        let is_head =
+                            kind == RefKind::LocalBranch && head.as_deref() == Some(&entry.name);
+                        self.ref_entry(ui, &p, entry, &entry.name, is_head, &rows);
                     }
+                }
 
-                    let name = entry.name.clone();
-                    response.context_menu(|ui| {
-                        if !is_head && ui.button("Check out").clicked() {
-                            self.write(Write::Checkout(name.clone()));
-                            ui.close();
-                        }
-                        if kind == RefKind::Tag
-                            && ui
-                                .button("Delete tag")
-                                .on_hover_text(
-                                    "Removes the name here. A tag already pushed stays on the \
-                                     remote until it is deleted there too.",
-                                )
-                                .clicked()
-                        {
-                            self.write(Write::DeleteTag(name.clone()));
-                            ui.close();
-                        }
-                        if kind == RefKind::LocalBranch && !is_head {
-                            if ui.button("Delete").clicked() {
-                                self.write(Write::DeleteBranch {
-                                    name: name.clone(),
-                                    force: false,
-                                });
-                                ui.close();
-                            }
-                            if ui
-                                .button("Delete even if unmerged")
-                                .on_hover_text("Throws away commits that are on no other branch")
-                                .clicked()
-                            {
-                                self.write(Write::DeleteBranch {
-                                    name: name.clone(),
-                                    force: true,
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+                if kind == RefKind::LocalBranch {
+                    self.remote_sections(ui, &refs, &remotes, &rows);
                 }
             }
 
             self.submodule_list(ui, &submodules, &inside, &root);
+        });
+    }
+
+    /// One section per remote, in place of the single `REMOTES` list.
+    ///
+    /// A remote's own name is the heading, so every branch under it can drop
+    /// the prefix it shares with all the others — `feature/x` rather than
+    /// `origin/feature/x`, which is a third of a narrow sidebar spent saying
+    /// the same word down the column.
+    ///
+    /// Configured remotes are drawn whether or not anything has been fetched
+    /// from them, because the heading is where what can be *done* to a remote
+    /// lives: a remote just added has no branches and is exactly the one
+    /// somebody wants to correct the URL of.
+    fn remote_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        refs: &[RefEntry],
+        remotes: &[String],
+        rows: &HashMap<ObjectId, usize>,
+    ) {
+        let p = self.palette;
+
+        // Configured first, so one with nothing fetched yet still appears;
+        // a `BTreeMap` then keeps the order stable as branches arrive.
+        let mut groups: BTreeMap<&str, Vec<(&RefEntry, &str)>> =
+            remotes.iter().map(|r| (r.as_str(), Vec::new())).collect();
+        for entry in refs.iter().filter(|r| r.kind == RefKind::RemoteBranch) {
+            let (remote, branch) = jg_git::remote_of(&entry.name, remotes);
+            // `origin/HEAD` is the remote's idea of its own default branch, and
+            // under its own heading it reads as a branch called HEAD sitting
+            // above the real ones — twice over, with two remotes. Whatever it
+            // points at is already in the list under its own name. (No branch
+            // can be called HEAD, so nothing else is caught by this.)
+            if branch == "HEAD" {
+                continue;
+            }
+            groups.entry(remote).or_default().push((entry, branch));
+        }
+
+        for (remote, branches) in groups {
+            ui.add_space(space::SP_5);
+            let open = !self.settings.collapsed.is_remote(remote);
+            let heading = widgets::section_header(
+                ui,
+                &p,
+                Icon::Cloud,
+                // As written: a remote's name is an identifier, and this is
+                // the one heading on the screen somebody may have to retype.
+                widgets::Title::Path(remote),
+                open,
+                None,
+            );
+            if heading.folded {
+                self.settings.collapsed.toggle_remote(remote);
+                self.settings.save();
+            }
+            let remote = remote.to_owned();
+            heading.response.context_menu(|ui| {
+                if ui.button("Change URL…").clicked() {
+                    let current = self
+                        .tab()
+                        .repo
+                        .as_ref()
+                        .and_then(|r| r.remote_urls.get(&remote))
+                        .cloned();
+                    self.edit_remote(RemoteEdit::url(&remote, current.as_deref()));
+                    ui.close();
+                }
+                if ui.button("Rename…").clicked() {
+                    self.edit_remote(RemoteEdit::rename(&remote));
+                    ui.close();
+                }
+                if ui
+                    .button("Remove")
+                    .on_hover_text("Drops the remote and the branches under it. Nothing is pushed.")
+                    .clicked()
+                {
+                    self.edit_remote(RemoteEdit::remove(&remote));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Add a remote…").clicked() {
+                    self.edit_remote(RemoteEdit::add());
+                    ui.close();
+                }
+            });
+
+            if !open {
+                continue;
+            }
+            ui.add_space(space::SP_1);
+            for (entry, branch) in branches {
+                self.ref_entry(ui, &p, entry, branch, false, rows);
+            }
+        }
+
+        // Drawn whatever the list holds, because with no remotes at all there
+        // is no heading to right-click and nothing else that offers one.
+        ui.add_space(space::SP_2);
+        if widgets::sidebar_row(ui, &p, Some(Icon::Plus), "Add a remote…", None, false).clicked()
+        {
+            self.edit_remote(RemoteEdit::add());
+        }
+    }
+
+    /// Open the remote dialog on `edit`, and mark it as opening — the frame its
+    /// first field is allowed to take focus on.
+    fn edit_remote(&mut self, edit: RemoteEdit) {
+        self.tab_mut().editing_remote = Some(edit);
+        self.tab_mut().remote_dialog_opening = true;
+    }
+
+    /// One ref in the sidebar: the row, where clicking it goes, and what can be
+    /// done to it.
+    ///
+    /// `label` is what the row says, which is not always the ref's name — a
+    /// remote's branches are drawn under its own heading and drop the prefix.
+    /// Everything acted on here uses `entry.name`, which is the name git knows.
+    fn ref_entry(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        entry: &RefEntry,
+        label: &str,
+        is_head: bool,
+        rows: &HashMap<ObjectId, usize>,
+    ) {
+        let kind = entry.kind;
+        let response = widgets::ref_row(ui, p, label, ref_color(p, kind, is_head), is_head);
+
+        // A click goes to where the branch points; checking it out is a write,
+        // and writes are never one stray click away.
+        if response.clicked()
+            && let Some(&row) = rows.get(&entry.target)
+        {
+            self.select(row);
+        }
+
+        let name = entry.name.clone();
+        response.context_menu(|ui| {
+            if !is_head && ui.button("Check out").clicked() {
+                self.write(Write::Checkout(name.clone()));
+                ui.close();
+            }
+            if kind == RefKind::Tag
+                && ui
+                    .button("Delete tag")
+                    .on_hover_text(
+                        "Removes the name here. A tag already pushed stays on the \
+                         remote until it is deleted there too.",
+                    )
+                    .clicked()
+            {
+                self.write(Write::DeleteTag(name.clone()));
+                ui.close();
+            }
+            if kind == RefKind::LocalBranch && !is_head {
+                if ui.button("Delete").clicked() {
+                    self.write(Write::DeleteBranch {
+                        name: name.clone(),
+                        force: false,
+                    });
+                    ui.close();
+                }
+                if ui
+                    .button("Delete even if unmerged")
+                    .on_hover_text("Throws away commits that are on no other branch")
+                    .clicked()
+                {
+                    self.write(Write::DeleteBranch {
+                        name: name.clone(),
+                        force: true,
+                    });
+                    ui.close();
+                }
+            }
         });
     }
 
@@ -1904,7 +2097,16 @@ impl App {
 
         ui.add_space(space::SP_5);
         let open = !self.settings.collapsed.is(Section::Submodules);
-        if widgets::section_header(ui, &p, Icon::GitPr, "Submodules", open, None).0 {
+        if widgets::section_header(
+            ui,
+            &p,
+            Icon::GitPr,
+            widgets::Title::Label("Submodules"),
+            open,
+            None,
+        )
+        .folded
+        {
             self.fold(Section::Submodules);
         }
         if !open {
@@ -2778,6 +2980,142 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The one dialog for the four things that can be done to a remote.
+    ///
+    /// Two fields on the Add, which is why focus is asked for on the frame it
+    /// opens and not on every frame: a field that asks every frame takes it
+    /// straight back from the one clicked into, and the URL gets typed into
+    /// the name. A one-field dialog gets away with it; this one does not.
+    fn remote_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(mut edit) = self.tab().editing_remote.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let opening = self.tab().remote_dialog_opening;
+        self.tab_mut().remote_dialog_opening = false;
+
+        let (title, note) = match &edit {
+            RemoteEdit::Add { .. } => ("Add a remote", String::new()),
+            RemoteEdit::Url { remote, .. } => ("Change the URL", format!("of {remote}")),
+            RemoteEdit::Rename { remote, .. } => ("Rename a remote", format!("{remote} becomes")),
+            RemoteEdit::Remove { remote } => ("Remove a remote", remote.clone()),
+        };
+
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("remote")).show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new(title)
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            if !note.is_empty() {
+                ui.add_space(space::SP_2);
+                ui.label(
+                    RichText::new(&note)
+                        .font(style::mono(text::FS_12))
+                        .color(p.fg_muted),
+                );
+            }
+            ui.add_space(space::SP_4);
+
+            let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, first: bool| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .desired_width(f32::INFINITY)
+                        .font(style::mono(text::FS_13))
+                        .hint_text(hint),
+                );
+                if opening && first {
+                    response.request_focus();
+                }
+                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            };
+
+            let (confirmed, ready) = match &mut edit {
+                RemoteEdit::Add { name, url } => {
+                    let a = field(ui, name, "name — origin, upstream", true);
+                    ui.add_space(space::SP_3);
+                    let b = field(ui, url, "https://… or git@…", false);
+                    (a || b, !name.trim().is_empty() && !url.trim().is_empty())
+                }
+                RemoteEdit::Url { url, .. } => {
+                    let done = field(ui, url, "https://… or git@…", true);
+                    (done, !url.trim().is_empty())
+                }
+                RemoteEdit::Rename { to, .. } => {
+                    let done = field(ui, to, "name", true);
+                    (done, !to.trim().is_empty())
+                }
+                RemoteEdit::Remove { .. } => {
+                    ui.label(
+                        RichText::new(
+                            "The remote and its remote-tracking branches go. Nothing is \
+                             pushed, and nothing on the server is touched.",
+                        )
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_secondary),
+                    );
+                    (false, true)
+                }
+            };
+
+            ui.add_space(space::SP_5);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (verb, variant) = match &edit {
+                        RemoteEdit::Add { .. } => ("Add", widgets::Variant::Primary),
+                        RemoteEdit::Url { .. } => ("Change", widgets::Variant::Primary),
+                        RemoteEdit::Rename { .. } => ("Rename", widgets::Variant::Primary),
+                        RemoteEdit::Remove { .. } => ("Remove", widgets::Variant::Danger),
+                    };
+                    let go =
+                        widgets::button(ui, &p, variant, widgets::Size::Medium, None, verb, ready)
+                            .clicked();
+
+                    if (go || confirmed) && ready {
+                        let write = match &edit {
+                            RemoteEdit::Add { name, url } => Write::RemoteAdd {
+                                name: name.trim().to_owned(),
+                                url: url.trim().to_owned(),
+                            },
+                            RemoteEdit::Url { remote, url } => Write::RemoteSetUrl {
+                                name: remote.clone(),
+                                url: url.trim().to_owned(),
+                            },
+                            RemoteEdit::Rename { remote, to } => Write::RemoteRename {
+                                from: remote.clone(),
+                                to: to.trim().to_owned(),
+                            },
+                            RemoteEdit::Remove { remote } => Write::RemoteRemove(remote.clone()),
+                        };
+                        self.write(write);
+                        close = true;
+                    }
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if close || modal.should_close() {
+            self.tab_mut().editing_remote = None;
+        } else {
+            self.tab_mut().editing_remote = Some(edit);
+        }
     }
 
     fn new_branch_dialog(&mut self, ui: &mut egui::Ui) {

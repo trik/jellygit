@@ -335,6 +335,37 @@ pub struct RefEntry {
     pub target: ObjectId,
 }
 
+/// Which remote a remote-tracking ref belongs to, and what it is called there:
+/// `origin/feature/x` under the remote `origin` is `feature/x`.
+///
+/// The list of remotes is what says where the name ends, because a slash is
+/// legal in both halves: a remote may be called `origin` or `origin/mirror`,
+/// and a branch may be called `feature/x`. The longest configured name that
+/// prefixes the ref wins.
+///
+/// A ref belonging to no configured remote — a tracking branch left behind by a
+/// remote removed without pruning — is grouped under its first segment, so it
+/// is still shown somewhere rather than quietly dropped. One with no slash at
+/// all is its own group and its own name; `refs/remotes/foo` is pathological,
+/// but losing it would be worse than showing it.
+pub fn remote_of<'a>(name: &'a str, remotes: &'a [String]) -> (&'a str, &'a str) {
+    let known = remotes
+        .iter()
+        .filter(|remote| {
+            name.strip_prefix(remote.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|remote| remote.len());
+
+    match known {
+        Some(remote) => (&name[..remote.len()], &name[remote.len() + 1..]),
+        None => match name.split_once('/') {
+            Some((remote, branch)) => (remote, branch),
+            None => (name, name),
+        },
+    }
+}
+
 /// Where HEAD is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
@@ -858,6 +889,67 @@ fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod remote_names {
+    use super::remote_of;
+
+    fn remotes(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_branch_is_named_without_the_remote_it_is_on() {
+        assert_eq!(
+            remote_of("origin/main", &remotes(&["origin"])),
+            ("origin", "main")
+        );
+    }
+
+    /// Only the remote's name comes off. A branch with slashes in it keeps
+    /// every one of them — `feature/x` is the name someone will retype.
+    #[test]
+    fn only_the_remotes_own_name_is_stripped() {
+        assert_eq!(
+            remote_of("origin/feature/x", &remotes(&["origin"])),
+            ("origin", "feature/x")
+        );
+    }
+
+    /// A slash is legal in a remote's name too, so the longest one that fits
+    /// is the one that meant it.
+    #[test]
+    fn the_longest_remote_that_fits_is_the_one_it_belongs_to() {
+        assert_eq!(
+            remote_of("origin/mirror/main", &remotes(&["origin", "origin/mirror"])),
+            ("origin/mirror", "main")
+        );
+    }
+
+    /// A remote removed in a terminal without pruning leaves its branches
+    /// behind. They are still shown, under the name they carry.
+    #[test]
+    fn a_ref_from_a_remote_that_is_gone_is_grouped_by_what_it_says() {
+        assert_eq!(
+            remote_of("gone/main", &remotes(&["origin"])),
+            ("gone", "main")
+        );
+    }
+
+    #[test]
+    fn a_ref_with_no_remote_in_it_is_its_own_group() {
+        assert_eq!(remote_of("odd", &remotes(&["origin"])), ("odd", "odd"));
+    }
+
+    /// The prefix has to end at a slash: `originals/main` is not `origin`'s.
+    #[test]
+    fn a_remote_that_merely_starts_the_name_is_not_a_match() {
+        assert_eq!(
+            remote_of("originals/main", &remotes(&["origin"])),
+            ("originals", "main")
+        );
+    }
 }
 
 #[cfg(test)]

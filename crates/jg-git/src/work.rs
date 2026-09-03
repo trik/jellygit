@@ -694,6 +694,52 @@ impl Repo {
             .collect())
     }
 
+    /// A remote's fetch URL, or `None` where there is no such remote.
+    ///
+    /// Read for the dialog that changes it, so that editing a URL starts from
+    /// the one in force rather than from an empty box.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        let remote = self.inner.find_remote(name).ok()?;
+        Some(
+            remote
+                .url(gix::remote::Direction::Fetch)?
+                .to_bstring()
+                .to_string(),
+        )
+    }
+
+    /// Add a remote. git refuses a name already taken, which is the answer:
+    /// changing where an existing remote points is [`Repo::remote_set_url`],
+    /// and the two must not be confused for each other.
+    ///
+    /// Every one of these goes through the `git` binary rather than writing the
+    /// config here, because none of them is only a config edit — a rename
+    /// carries the remote-tracking branches and the branch upstreams with it,
+    /// and a removal deletes refs.
+    pub fn remote_add(&self, name: &str, url: &str) -> Result<(), Error> {
+        self.git(&["remote", "add", name, url])?;
+        Ok(())
+    }
+
+    /// Point a remote somewhere else.
+    pub fn remote_set_url(&self, name: &str, url: &str) -> Result<(), Error> {
+        self.git(&["remote", "set-url", name, url])?;
+        Ok(())
+    }
+
+    /// Rename a remote, and with it every `refs/remotes/<name>/…` and every
+    /// branch configured to track it.
+    pub fn remote_rename(&self, from: &str, to: &str) -> Result<(), Error> {
+        self.git(&["remote", "rename", from, to])?;
+        Ok(())
+    }
+
+    /// Drop a remote and the remote-tracking branches under it.
+    pub fn remote_remove(&self, name: &str) -> Result<(), Error> {
+        self.git(&["remote", "remove", name])?;
+        Ok(())
+    }
+
     /// The remote to act on when the user has not said, chosen as git does.
     ///
     /// That is the checked-out branch's own upstream first — a branch tracking

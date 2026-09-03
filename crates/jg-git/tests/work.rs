@@ -694,6 +694,125 @@ fn a_reload_notices_a_remote_that_has_gone() {
 }
 
 #[test]
+fn a_remote_can_be_added() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let mut repo = f.repo();
+
+    repo.remote_add("fork", "https://example.invalid/fork.git")
+        .expect("add");
+    repo.reload().expect("reload");
+
+    assert_eq!(repo.remotes().expect("remotes"), ["fork"]);
+    assert_eq!(
+        f.git(&["remote", "get-url", "fork"]),
+        "https://example.invalid/fork.git"
+    );
+}
+
+/// git refuses, and the refusal is the answer — a name already taken must not
+/// quietly become a change of URL.
+#[test]
+fn adding_a_remote_that_is_already_there_fails() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let repo = f.repo();
+
+    let err = repo
+        .remote_add("origin", "https://example.invalid/other.git")
+        .expect_err("must refuse");
+
+    assert!(matches!(err, jg_git::Error::Command { .. }), "{err:?}");
+}
+
+#[test]
+fn a_remotes_url_can_be_changed() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let repo = f.repo();
+
+    repo.remote_set_url("origin", "https://example.invalid/moved.git")
+        .expect("set-url");
+
+    assert_eq!(
+        f.git(&["remote", "get-url", "origin"]),
+        "https://example.invalid/moved.git"
+    );
+}
+
+/// What the dialog puts in the box before it is edited.
+#[test]
+fn a_remotes_url_is_read_back() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    let repo = f.repo();
+
+    let url = repo.remote_url("origin").expect("a url");
+
+    assert!(url.ends_with(char::is_alphanumeric), "{url}");
+    assert_eq!(repo.remote_url("nowhere"), None);
+}
+
+/// Renaming takes the remote-tracking branches with it, which is the reason to
+/// go through git rather than rewrite the config.
+#[test]
+fn a_remote_can_be_renamed_and_its_branches_follow() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    f.git(&["push", "--quiet", "-u", "origin", "main"]);
+    let mut repo = f.repo();
+
+    repo.remote_rename("origin", "upstream").expect("rename");
+    repo.reload().expect("reload");
+
+    assert_eq!(repo.remotes().expect("remotes"), ["upstream"]);
+    let names: Vec<String> = repo
+        .refs()
+        .expect("refs")
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert!(names.contains(&"upstream/main".to_owned()), "{names:?}");
+    assert!(!names.contains(&"origin/main".to_owned()), "{names:?}");
+}
+
+#[test]
+fn removing_a_remote_takes_its_branches_with_it() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let _origin = f.add_remote("origin");
+    f.git(&["push", "--quiet", "-u", "origin", "main"]);
+    let mut repo = f.repo();
+
+    repo.remote_remove("origin").expect("remove");
+    repo.reload().expect("reload");
+
+    assert!(repo.remotes().expect("remotes").is_empty());
+    let names: Vec<String> = repo
+        .refs()
+        .expect("refs")
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert!(!names.contains(&"origin/main".to_owned()), "{names:?}");
+}
+
+#[test]
+fn removing_a_remote_that_is_not_there_fails() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let repo = f.repo();
+
+    let err = repo.remote_remove("nowhere").expect_err("must refuse");
+
+    assert!(matches!(err, jg_git::Error::Command { .. }), "{err:?}");
+}
+
+#[test]
 fn a_repository_without_remotes_has_no_default() {
     let f = Fixture::empty();
     f.commit("one");
