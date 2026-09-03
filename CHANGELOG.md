@@ -253,6 +253,16 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Fixed
 
+- **The Settings screen's rows were padded down the page and not at all across
+  it, in a column that stopped short of the panel.** A row took 77px to say 35px
+  of text — the design's `--sp-5` above *and* below it, with egui's own vertical
+  gap added on top three times over — so four settings filled a screen. The
+  content sat against the panel's left border with the column capped at 660px,
+  which left every control stranded mid-panel with a hand's width of empty
+  surface beside it. Rows take 57px now, the body is inset like every other
+  form in the app, and a row runs the width of the panel: title at one edge,
+  control at the other.
+
 - **The commit detail's diff column was about 100px wide.** Docked at the right
   at its own default width of 380, the file list took 260 of it and the diff
   beside it was left showing line numbers, a stripe and roughly one character of

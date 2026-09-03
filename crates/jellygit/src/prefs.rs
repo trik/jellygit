@@ -16,10 +16,8 @@ use crate::style;
 use crate::tokens::{Palette, Theme, radius, space, text};
 use crate::widgets;
 
-/// The width the design system gives the tab list, and the width it caps the
-/// settings column at so a hint never runs the width of a wide window.
+/// The width the design system gives the tab list.
 const TABS_W: f32 = 200.0;
-const CONTENT_W: f32 = 660.0;
 
 /// Which group of settings is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,10 +116,14 @@ impl Prefs {
                 |_| {},
                 |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_space(space::SP_6);
-                        ui.allocate_ui(egui::vec2(CONTENT_W, ui.available_height()), |ui| {
+                        // Inset rather than flush, because a form is not a
+                        // list — and across the panel rather than in a column
+                        // of its own: a settings row is a title at one edge
+                        // and its control at the other, and a fixed column
+                        // left the controls stranded mid-panel with a hand's
+                        // width of empty surface beside them.
+                        widgets::padded(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.add_space(space::SP_8);
                                 changed = match tab {
                                     Tab::General => self.general(ui, p, settings),
                                     Tab::Appearance => self.appearance(ui, p, settings),
@@ -416,7 +418,10 @@ fn row(
 ) -> bool {
     let mut changed = false;
 
-    ui.add_space(space::SP_5);
+    // The row spaces itself, so egui's own gap between the three pieces —
+    // the space, the row, the rule — is not added on top of it three times.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.add_space(space::SP_4);
     ui.horizontal_top(|ui| {
         // The control first and laid out from the right, so the title column
         // takes what is left instead of pushing the control off the edge.
@@ -440,7 +445,7 @@ fn row(
             });
         });
     });
-    ui.add_space(space::SP_5);
+    ui.add_space(space::SP_4);
     ui.separator();
 
     changed
@@ -501,4 +506,75 @@ fn megabytes(ui: &mut egui::Ui, typed: &mut String, value: &mut u64) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Renders one row in a window of `width` and reports how much height it
+    /// took, and where the control landed.
+    fn probe(width: f32) -> (f32, egui::Rect) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(style::fonts());
+        let p = Palette::new(Theme::Dark);
+        style::apply(&ctx, &p);
+        let (mut pitch, mut control) = (0.0, egui::Rect::NOTHING);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().min.y;
+                    row(
+                        ui,
+                        &p,
+                        "Prune on fetch",
+                        "Also drop remote branches.",
+                        |ui| {
+                            control = ui.cursor();
+                            false
+                        },
+                    );
+                    pitch = ui.cursor().min.y - before;
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        (pitch, control)
+    }
+
+    /// A row is a title, a hint under it and a rule — 35px of text. It was
+    /// taking **77**: `--sp-5` above *and* below, and egui's own vertical gap
+    /// added on top of that three times over, between the space, the row and
+    /// the rule. It takes 57 now, and this holds it there.
+    #[test]
+    fn a_settings_row_does_not_pad_itself_out_of_the_window() {
+        let (pitch, _) = probe(600.0);
+
+        assert!(pitch <= 60.0, "a row takes {pitch}px");
+        assert!(pitch >= 40.0, "a row has collapsed to {pitch}px");
+    }
+
+    /// A row puts its control at the right of whatever room it is given, at
+    /// any width — so nothing inside it may go back to a fixed column. What
+    /// used to cap the column at 660 was the screen around it, not this.
+    #[test]
+    fn a_settings_control_is_at_the_right_of_the_room_there_is() {
+        for width in [500.0, 900.0, 1400.0] {
+            let (_, control) = probe(width);
+            assert!(
+                control.max.x >= width - 40.0,
+                "at {width}px the control stopped at {}",
+                control.max.x
+            );
+        }
+    }
 }
