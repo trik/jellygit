@@ -7,6 +7,14 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-09-24
+
+Mostly about living in the app rather than visiting it: several repositories
+open at once in tabs, a repository that notices its own changes instead of
+waiting to be refreshed, a welcome screen to start from, a command palette, and
+a refs sidebar that holds a real number of branches. A large repository opens
+about eight times faster than it did.
+
 ### Added
 
 - **The refs sidebar scrolls, and its sections fold.** In a repository with a
@@ -187,6 +195,32 @@ The format follows [Keep a Changelog], and the project adheres to
   - Not saved between runs, like the remote picker. A view narrowed three days
     ago and forgotten is a repository that looks like it has lost commits.
 
+- **The sidebar has a section per remote, and remotes can be managed from it.**
+  - **One heading per remote, named after it**, in place of the single
+    `REMOTES` list — and every branch under it drops the prefix it shared with
+    all the others: `feature/x`, not `origin/feature/x`, which was a third of a
+    narrow sidebar spent saying the same word down the column. A heading is
+    shown as the remote is written rather than capsed like a section label,
+    because it is a name someone may have to retype.
+  - **What the name means is decided by the remotes git has**, not by the first
+    slash: both `origin` and a remote called `origin/mirror` are legal, so the
+    longest configured name that fits wins. A tracking branch left behind by a
+    remote that was removed without pruning still appears, under the name it
+    carries.
+  - **Add, change the URL, rename and remove**, from the heading's own context
+    menu — and an **Add a remote…** row under the last of them, which is the way
+    in when there are no remotes at all and so no heading to right-click. The
+    URL dialog opens on the URL in force, and a rename on the name, because
+    most of both are corrections rather than replacements. Removing asks first.
+  - **A remote that has had nothing fetched from it is still drawn**, so a
+    remote just added is somewhere to be seen and corrected.
+  - **Which remotes are folded is remembered by name**, as the fixed sections
+    already were. The old `remotes` key in the settings file is ignored — that
+    one heading no longer exists.
+  - **`origin/HEAD` is no longer listed.** It is the remote's idea of its own
+    default branch, and under the remote's own heading it read as a branch
+    called `HEAD` above the real ones, once per remote.
+
 ### Changed
 
 - **Started with no argument, jellygit no longer opens the current
@@ -250,34 +284,6 @@ The format follows [Keep a Changelog], and the project adheres to
     renders `Remote | Local | All`. The Settings screen had been working around
     exactly this by reversing its options before drawing them; that workaround
     is gone.
-
-### Added
-
-- **The sidebar has a section per remote, and remotes can be managed from it.**
-  - **One heading per remote, named after it**, in place of the single
-    `REMOTES` list — and every branch under it drops the prefix it shared with
-    all the others: `feature/x`, not `origin/feature/x`, which was a third of a
-    narrow sidebar spent saying the same word down the column. A heading is
-    shown as the remote is written rather than capsed like a section label,
-    because it is a name someone may have to retype.
-  - **What the name means is decided by the remotes git has**, not by the first
-    slash: both `origin` and a remote called `origin/mirror` are legal, so the
-    longest configured name that fits wins. A tracking branch left behind by a
-    remote that was removed without pruning still appears, under the name it
-    carries.
-  - **Add, change the URL, rename and remove**, from the heading's own context
-    menu — and an **Add a remote…** row under the last of them, which is the way
-    in when there are no remotes at all and so no heading to right-click. The
-    URL dialog opens on the URL in force, and a rename on the name, because
-    most of both are corrections rather than replacements. Removing asks first.
-  - **A remote that has had nothing fetched from it is still drawn**, so a
-    remote just added is somewhere to be seen and corrected.
-  - **Which remotes are folded is remembered by name**, as the fixed sections
-    already were. The old `remotes` key in the settings file is ignored — that
-    one heading no longer exists.
-  - **`origin/HEAD` is no longer listed.** It is the remote's idea of its own
-    default branch, and under the remote's own heading it read as a branch
-    called `HEAD` above the real ones, once per remote.
 
 ### Fixed
 
@@ -647,5 +653,6 @@ repository: only the rows on screen are painted.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
-[Unreleased]: https://github.com/trik/jellygit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/trik/jellygit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/trik/jellygit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/trik/jellygit/releases/tag/v0.1.0

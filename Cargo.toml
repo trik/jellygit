@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/jg-git", "crates/jg-graph", "crates/jellygit"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -11,8 +11,8 @@ repository = "https://github.com/trik/jellygit"
 authors = ["Marco <marco.marche.tdev@gmail.com>"]
 
 [workspace.dependencies]
-jg-git = { path = "crates/jg-git", version = "0.1.0" }
-jg-graph = { path = "crates/jg-graph", version = "0.1.0" }
+jg-git = { path = "crates/jg-git", version = "0.2.0" }
+jg-graph = { path = "crates/jg-graph", version = "0.2.0" }
 
 anyhow = "1"
 thiserror = "2"
