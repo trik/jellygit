@@ -65,6 +65,8 @@ icons! {
     Cloud => "cloud.svg",
     Commit => "commit.svg",
     Down => "down.svg",
+    Eye => "eye.svg",
+    EyeOff => "eye-off.svg",
     File => "file.svg",
     Folder => "folder.svg",
     Gauge => "gauge.svg",

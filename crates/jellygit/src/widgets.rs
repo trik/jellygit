@@ -424,6 +424,189 @@ pub fn ref_row(ui: &mut Ui, p: &Palette, name: &str, color: Color32, head: bool)
     response
 }
 
+/// How far each level of a ref folder steps in.
+pub const INDENT: f32 = space::SP_5;
+
+/// Height of a row in the refs lists, folder or ref.
+const LINE_H: f32 = 24.0;
+
+/// What a row in the refs lists was asked to do, besides its own click.
+pub struct RefLine {
+    /// The ref's chip: a click selects, a right-click opens what can be done.
+    pub response: Response,
+    /// The eye at the end of the row was clicked.
+    pub toggled: bool,
+}
+
+/// A ref in the refs lists: [`ref_row`]'s chip, `indent` in from the left, and
+/// an eye at the end that hides it from the history or brings it back.
+///
+/// `hidden` is `None` for a ref that cannot be hidden — the checked-out
+/// branch, whose commits are drawn whatever is hidden. A hidden ref is faded
+/// and keeps its eye showing, so what is missing from the graph is never
+/// missing from the sidebar too; a shown one offers its eye only under the
+/// pointer.
+pub fn ref_line(
+    ui: &mut Ui,
+    p: &Palette,
+    name: &str,
+    color: Color32,
+    head: bool,
+    indent: f32,
+    hidden: Option<bool>,
+) -> RefLine {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_H), Sense::hover());
+    let chip = egui::Rect::from_min_max(
+        pos2(row.min.x + indent, row.min.y),
+        pos2(row.max.x - LINE_H - eye_gap(ui), row.max.y),
+    );
+    let color = if hidden == Some(true) {
+        color.gamma_multiply(0.4)
+    } else {
+        color
+    };
+    let response = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(chip)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| ref_row(ui, p, name, color, head),
+        )
+        .inner;
+    let (toggled, _) = eye(ui, p, row, response.id.with("eye"), hidden);
+
+    RefLine { response, toggled }
+}
+
+/// What a folder row was asked to do.
+pub struct FolderLine {
+    /// The row was clicked: fold it away, or bring it back.
+    pub folded: bool,
+    /// The eye was clicked: hide everything in it, or show it all again.
+    pub toggled: bool,
+}
+
+/// A folder of refs sharing a prefix: a chevron, a folder, the prefix's last
+/// segment, and an eye for everything under it. `hidden` is whether all of it
+/// is hidden — anything less offers to hide the rest.
+pub fn folder_line(
+    ui: &mut Ui,
+    p: &Palette,
+    name: &str,
+    indent: f32,
+    open: bool,
+    hidden: bool,
+) -> FolderLine {
+    let (row, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), LINE_H), Sense::click());
+
+    // Resolved before the row is drawn, so a click on the eye is not also a
+    // click that folds the row under it.
+    let (toggled, over_eye) = eye(ui, p, row, response.id.with("eye"), Some(hidden));
+
+    let hovered = response.hovered() && !over_eye;
+    if hovered {
+        ui.painter().rect_filled(row, radius::SM, p.bg_hover);
+    }
+    let mut fg = if hovered {
+        p.fg_primary
+    } else {
+        p.fg_secondary
+    };
+    if hidden {
+        fg = fg.gamma_multiply(0.4);
+    }
+
+    let glyph = icons::size::ROW;
+    let mut x = row.min.x + indent + space::SP_2;
+    for icon in [
+        if open {
+            Icon::ChevronDown
+        } else {
+            Icon::Chevron
+        },
+        Icon::Folder,
+    ] {
+        let at =
+            egui::Rect::from_center_size(pos2(x + glyph / 2.0, row.center().y), Vec2::splat(glyph));
+        icons::image(icon, glyph, fg).paint_at(ui, at);
+        x += glyph + space::SP_2;
+    }
+    // Mono, as the refs under it are: it is the first part of their names.
+    ui.painter()
+        .with_clip_rect(egui::Rect::from_min_max(
+            row.min,
+            pos2(row.max.x - LINE_H - eye_gap(ui), row.max.y),
+        ))
+        .text(
+            pos2(x, row.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            style::mono(text::FS_12),
+            fg,
+        );
+
+    FolderLine {
+        folded: response.clicked() && !over_eye,
+        toggled,
+    }
+}
+
+/// How far the eye stands in from the end of its row.
+///
+/// The sidebar's scroll bar floats over the right edge of the list rather than
+/// taking room beside it, so an eye drawn at the very end sat under the bar,
+/// and a click meant for it could land on the bar and scroll the list instead.
+fn eye_gap(ui: &Ui) -> f32 {
+    let scroll = &ui.spacing().scroll;
+    scroll.bar_width + scroll.bar_outer_margin + space::SP_2
+}
+
+/// The eye at the end of a refs row: open while what it stands for is in the
+/// history, struck through while it is hidden. Returns whether it was clicked,
+/// and whether the pointer is on it.
+fn eye(
+    ui: &mut Ui,
+    p: &Palette,
+    row: egui::Rect,
+    id: egui::Id,
+    hidden: Option<bool>,
+) -> (bool, bool) {
+    let Some(hidden) = hidden else {
+        return (false, false);
+    };
+    if !hidden && !ui.rect_contains_pointer(row) {
+        return (false, false);
+    }
+
+    let at = egui::Rect::from_center_size(
+        pos2(row.right() - eye_gap(ui) - LINE_H / 2.0, row.center().y),
+        Vec2::splat(LINE_H - 4.0),
+    );
+    let hit = ui
+        .interact(at, id, Sense::click())
+        .on_hover_text(if hidden {
+            "Show in the history"
+        } else {
+            "Hide from the history"
+        });
+    if hit.hovered() {
+        ui.painter().rect_filled(at, radius::XS, p.bg_hover);
+    }
+    let tint = if hit.hovered() {
+        p.fg_primary
+    } else {
+        p.fg_muted
+    };
+    let glyph = icons::size::ROW;
+    icons::image(if hidden { Icon::EyeOff } else { Icon::Eye }, glyph, tint).paint_at(
+        ui,
+        egui::Rect::from_center_size(at.center(), Vec2::splat(glyph)),
+    );
+
+    (hit.clicked(), hit.hovered())
+}
+
 /// A heading over one of the sidebar's lists: a chevron saying whether it is
 /// folded, the icon for what is in it, and its name. Clicking anywhere on it
 /// folds or unfolds the list.
@@ -437,12 +620,18 @@ pub fn ref_row(ui: &mut Ui, p: &Palette, name: &str, color: Color32, head: bool)
 /// every frame until it had swallowed the window. One widget owning the row
 /// cannot overflow it.
 ///
+/// `hidden` puts the refs lists' eye on the heading, for everything in the
+/// section at once; `None` leaves it off. Where both are given the eye sits
+/// to the left of the action.
+///
 /// What a heading was asked to do.
 pub struct Heading {
     /// The heading itself was clicked: fold the list away, or bring it back.
     pub folded: bool,
     /// Its trailing action was clicked.
     pub acted: bool,
+    /// Its eye was clicked: hide everything in the section, or show it again.
+    pub toggled: bool,
     /// The heading's own rectangle, for a context menu on it — which is where
     /// what can be done to a *remote* lives, there being nothing else on
     /// screen that stands for one.
@@ -457,6 +646,7 @@ pub fn section_header(
     title: Title<'_>,
     open: bool,
     action: Option<(Icon, &str)>,
+    hidden: Option<bool>,
 ) -> Heading {
     const H: f32 = 22.0;
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
@@ -488,6 +678,14 @@ pub fn section_header(
             (hit.clicked(), hit.hovered())
         }
     };
+
+    let eye_row = if action.is_some() {
+        egui::Rect::from_min_max(rect.min, pos2(rect.max.x - space::SP_2 - H, rect.max.y))
+    } else {
+        rect
+    };
+    let (toggled, over_eye) = eye(ui, p, eye_row, response.id.with("eye"), hidden);
+    let over_action = over_action || over_eye;
 
     let hovered = response.hovered() && !over_action;
     if hovered {
@@ -528,6 +726,7 @@ pub fn section_header(
     Heading {
         folded: response.clicked() && !over_action,
         acted,
+        toggled,
         response,
     }
 }

@@ -131,6 +131,24 @@ impl Collapsed {
         Self::flip(&mut self.folded, Self::remote_key(name));
     }
 
+    /// Whether a folder of refs is folded away. `key` names the list it is in
+    /// and its path there — `branches/feature`, `remote/origin/feature` — so
+    /// a `feature` folder of tags folds apart from one of branches.
+    ///
+    /// Open unless folded, as the sections are: a folder nobody has touched
+    /// shows what is in it.
+    pub fn is_folder(&self, key: &str) -> bool {
+        self.folded.contains(&Self::folder_key(key))
+    }
+
+    pub fn toggle_folder(&mut self, key: &str) {
+        Self::flip(&mut self.folded, Self::folder_key(key));
+    }
+
+    fn folder_key(key: &str) -> String {
+        format!("folder/{key}")
+    }
+
     /// Prefixed, so that a remote called `tags` is not the `TAGS` section.
     fn remote_key(name: &str) -> String {
         format!("remote/{name}")
@@ -157,7 +175,8 @@ impl Collapsed {
         let mut out = Self::default();
         for name in value.split(',').map(str::trim) {
             let known = Section::ALL.iter().any(|s| s.key() == name)
-                || name.starts_with("remote/") && name.len() > "remote/".len();
+                || name.starts_with("remote/") && name.len() > "remote/".len()
+                || name.starts_with("folder/") && name.len() > "folder/".len();
             if known {
                 out.folded.insert(name.to_owned());
             }
@@ -506,6 +525,26 @@ mod tests {
         assert!(read.is_remote("upstream"));
         assert!(!read.is_remote("origin"));
         assert!(!read.is(Section::Branches));
+    }
+
+    /// A folder of refs is folded by the list it is in and its path there, so
+    /// a `feature` folder of tags is not the `feature` folder of branches.
+    #[test]
+    fn a_folded_folder_survives_the_round_trip_in_its_own_list() {
+        let mut collapsed = Collapsed::default();
+        collapsed.toggle_folder("branches/feature");
+        collapsed.toggle_folder("remote/origin/feature/ui");
+        let settings = Settings {
+            collapsed: collapsed.clone(),
+            ..Settings::default()
+        };
+
+        let read = Settings::parse(&settings.render()).collapsed;
+
+        assert!(read.is_folder("branches/feature"));
+        assert!(read.is_folder("remote/origin/feature/ui"));
+        assert!(!read.is_folder("tags/feature"));
+        assert!(!read.is_remote("origin"));
     }
 
     /// A remote may be called anything a branch may be called, including the

@@ -15,6 +15,7 @@ use crate::commit::{self, Action, Changes, Side};
 use crate::conflicts::{self, Conflicts};
 use crate::diff;
 use crate::graph::{self, Metrics, Node};
+use crate::hidden;
 use crate::icons::{self, Icon};
 use crate::prefs::Prefs;
 use crate::recent::Recent;
@@ -23,6 +24,7 @@ use crate::session::{self, Session};
 use crate::settings::{DetailSide, Section, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
+use crate::tree;
 use crate::watch::{Change, Watch};
 use crate::welcome;
 use crate::widgets;
@@ -1800,6 +1802,10 @@ impl App {
                 // Only Branches has a control of its own; the rest give the
                 // whole row to the heading.
                 let action = (kind == RefKind::LocalBranch).then_some((Icon::Plus, "New branch"));
+                // Every tag at once, as there is for a remote: tags pile up,
+                // and a release history's worth of labels is often noise.
+                let tags: Vec<String> = group.iter().map(|e| e.full_name()).collect();
+                let all_hidden = tags.iter().all(|n| self.is_hidden(n));
                 let heading = widgets::section_header(
                     ui,
                     &p,
@@ -1807,20 +1813,25 @@ impl App {
                     widgets::Title::Label(title),
                     open,
                     action,
+                    (kind == RefKind::Tag).then_some(all_hidden),
                 );
                 if heading.acted {
                     self.tab_mut().naming_branch = Some(String::new());
+                }
+                if heading.toggled {
+                    self.set_hidden(tags, !all_hidden);
                 }
                 if heading.folded {
                     self.fold(section);
                 }
                 if open {
                     ui.add_space(space::SP_1);
-                    for entry in group {
-                        let is_head =
-                            kind == RefKind::LocalBranch && head.as_deref() == Some(&entry.name);
-                        self.ref_entry(ui, &p, entry, &entry.name, is_head, &rows);
-                    }
+                    let nodes = tree::build(group.into_iter().map(|e| (e.name.clone(), e.clone())));
+                    let key = match kind {
+                        RefKind::Tag => "tags",
+                        _ => "branches",
+                    };
+                    self.ref_tree(ui, &p, &nodes, key, 0, head.as_deref(), &rows);
                 }
 
                 if kind == RefKind::LocalBranch {
@@ -1872,6 +1883,11 @@ impl App {
         for (remote, branches) in groups {
             ui.add_space(space::SP_5);
             let open = !self.settings.collapsed.is_remote(remote);
+            // The whole remote at once: a fork or a colleague's remote is
+            // often only wanted out of the way. Its `HEAD` goes with the
+            // branch it points at — see `jg_git::visible`.
+            let names: Vec<String> = branches.iter().map(|(e, _)| e.full_name()).collect();
+            let all_hidden = !names.is_empty() && names.iter().all(|n| self.is_hidden(n));
             let heading = widgets::section_header(
                 ui,
                 &p,
@@ -1881,10 +1897,14 @@ impl App {
                 widgets::Title::Path(remote),
                 open,
                 None,
+                (!names.is_empty()).then_some(all_hidden),
             );
             if heading.folded {
                 self.settings.collapsed.toggle_remote(remote);
                 self.settings.save();
+            }
+            if heading.toggled {
+                self.set_hidden(names, !all_hidden);
             }
             let remote = remote.to_owned();
             heading.response.context_menu(|ui| {
@@ -1921,9 +1941,12 @@ impl App {
                 continue;
             }
             ui.add_space(space::SP_1);
-            for (entry, branch) in branches {
-                self.ref_entry(ui, &p, entry, branch, false, rows);
-            }
+            let nodes = tree::build(
+                branches
+                    .into_iter()
+                    .map(|(entry, branch)| (branch.to_owned(), entry.clone())),
+            );
+            self.ref_tree(ui, &p, &nodes, &format!("remote/{remote}"), 0, None, rows);
         }
 
         // Drawn whatever the list holds, because with no remotes at all there
@@ -1942,12 +1965,106 @@ impl App {
         self.tab_mut().remote_dialog_opening = true;
     }
 
+    /// One level of a refs list grouped by prefix, folders first, and every
+    /// level under the folders that are open.
+    ///
+    /// `key` names the list, for remembering which folders are folded; `head`
+    /// is the checked-out branch, where the list is the local branches.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        nodes: &[tree::Node<RefEntry>],
+        key: &str,
+        depth: usize,
+        head: Option<&str>,
+        rows: &HashMap<ObjectId, usize>,
+    ) {
+        let indent = depth as f32 * widgets::INDENT;
+        let is_head =
+            |e: &RefEntry| e.kind == RefKind::LocalBranch && head == Some(e.name.as_str());
+
+        for node in nodes {
+            match node {
+                tree::Node::Leaf { name, item } => {
+                    self.ref_entry(ui, p, item, name, is_head(item), indent, rows);
+                }
+                tree::Node::Folder {
+                    name,
+                    path,
+                    children,
+                } => {
+                    let folder = format!("{key}/{path}");
+                    let open = !self.settings.collapsed.is_folder(&folder);
+                    // The checked-out branch is never hidden, so it neither
+                    // counts against "all hidden" nor is hidden with the rest.
+                    let names: Vec<String> = node
+                        .leaves()
+                        .into_iter()
+                        .filter(|e| !is_head(e))
+                        .map(RefEntry::full_name)
+                        .collect();
+                    let hidden = !names.is_empty() && names.iter().all(|n| self.is_hidden(n));
+
+                    let line = widgets::folder_line(ui, p, name, indent, open, hidden);
+                    if line.folded {
+                        self.settings.collapsed.toggle_folder(&folder);
+                        self.settings.save();
+                    }
+                    if line.toggled {
+                        self.set_hidden(names, !hidden);
+                    }
+                    if open {
+                        self.ref_tree(ui, p, children, key, depth + 1, head, rows);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the ref git calls `full_name` is kept out of the history.
+    fn is_hidden(&self, full_name: &str) -> bool {
+        self.tab()
+            .repo
+            .as_ref()
+            .is_some_and(|repo| repo.hidden.contains(full_name))
+    }
+
+    /// Hide `names` from the history, or show them again, and remember it for
+    /// this repository.
+    ///
+    /// The selection and the search go, as they do when the scope changes:
+    /// both are row numbers in a history that is about to be walked again.
+    fn set_hidden(&mut self, names: Vec<String>, hide: bool) {
+        let Some(repo) = self.tab_mut().repo.as_mut() else {
+            return;
+        };
+        for name in names {
+            if hide {
+                repo.hidden.insert(name);
+            } else {
+                repo.hidden.remove(&name);
+            }
+        }
+        let (path, set) = (repo.path.clone(), repo.hidden.clone());
+        hidden::save(&path, &set);
+
+        let tab = self.tab_mut();
+        tab.selected = None;
+        tab.search.clear();
+        tab.scroll_to = None;
+        tab.worker.send(Request::Hidden(set));
+    }
+
     /// One ref in the sidebar: the row, where clicking it goes, and what can be
     /// done to it.
     ///
     /// `label` is what the row says, which is not always the ref's name — a
-    /// remote's branches are drawn under its own heading and drop the prefix.
-    /// Everything acted on here uses `entry.name`, which is the name git knows.
+    /// ref inside a folder drops the prefix the folder already says, and a
+    /// remote's branches drop the remote's name. Everything acted on here uses
+    /// `entry.name`, which is the name git knows.
+    #[allow(clippy::too_many_arguments)]
     fn ref_entry(
         &mut self,
         ui: &mut egui::Ui,
@@ -1955,10 +2072,25 @@ impl App {
         entry: &RefEntry,
         label: &str,
         is_head: bool,
+        indent: f32,
         rows: &HashMap<ObjectId, usize>,
     ) {
         let kind = entry.kind;
-        let response = widgets::ref_row(ui, p, label, ref_color(p, kind, is_head), is_head);
+        let full_name = entry.full_name();
+        let hidden = self.is_hidden(&full_name);
+        let line = widgets::ref_line(
+            ui,
+            p,
+            label,
+            ref_color(p, kind, is_head),
+            is_head,
+            indent,
+            (!is_head).then_some(hidden),
+        );
+        if line.toggled {
+            self.set_hidden(vec![full_name], !hidden);
+        }
+        let response = line.response;
 
         // A click goes to where the branch points; checking it out is a write,
         // and writes are never one stray click away.
@@ -2140,6 +2272,7 @@ impl App {
             Icon::GitPr,
             widgets::Title::Label("Submodules"),
             open,
+            None,
             None,
         )
         .folded

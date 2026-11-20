@@ -560,3 +560,44 @@ fn a_blank_branch_name_is_the_same_as_none() {
 
     assert!(Repo::open(&at).unwrap().head().unwrap().branch.is_some());
 }
+
+/// Hiding a branch takes away what only it reaches, and nothing else.
+#[test]
+fn a_hidden_branch_takes_only_its_own_commits_with_it() {
+    let f = Fixture::empty();
+    f.commit("shared");
+    f.git(&["checkout", "--quiet", "-b", "side"]);
+    f.commit("only on side");
+    f.git(&["checkout", "--quiet", "main"]);
+    f.commit("on main");
+
+    let repo = Repo::open(f.path()).unwrap();
+    let hidden = ["refs/heads/side".to_owned()].into_iter().collect();
+    let log = repo
+        .walk_hiding(usize::MAX, Scope::All, &hidden)
+        .expect("walk");
+    let ids: Vec<_> = log.iter().map(|c| c.id).collect();
+    let summaries: Vec<String> = repo
+        .details(&ids)
+        .expect("details")
+        .into_iter()
+        .map(|d| d.summary)
+        .collect();
+
+    assert_eq!(summaries, ["on main", "shared"]);
+}
+
+/// What is checked out is drawn even if it was hidden before it was.
+#[test]
+fn hiding_the_checked_out_branch_keeps_it() {
+    let f = Fixture::empty();
+    f.commit("one");
+
+    let repo = Repo::open(f.path()).unwrap();
+    let hidden = ["refs/heads/main".to_owned()].into_iter().collect();
+    let log = repo
+        .walk_hiding(usize::MAX, Scope::All, &hidden)
+        .expect("walk");
+
+    assert_eq!(log.len(), 1);
+}

@@ -5,7 +5,7 @@
 //! a large diff costs latency in the pane that asked for it and nothing else —
 //! the window keeps redrawing and scrolling throughout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, Details, FileChange, FileDiff, Head, InProgress,
-    Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, Pushed, RefEntry, Repo,
-    Reset, Scope, Stash, Status, SubmoduleEntry, Take,
+    Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, Pushed, RefEntry, RefKind,
+    Repo, Reset, Scope, Stash, Status, SubmoduleEntry, Take,
 };
 use jg_graph::Layout;
 
@@ -75,6 +75,17 @@ pub struct Loaded {
     /// history does, and what is going on inside each one travels with the
     /// status instead.
     pub submodules: Vec<SubmoduleEntry>,
+    /// Refs kept out of this history, by full name. Still in `refs`, so the
+    /// sidebar can offer them back; never in `refs_by_row`.
+    pub hidden: BTreeSet<String>,
+}
+
+/// What the history is walked from: the scope picked over it, and the refs
+/// hidden in this repository.
+#[derive(Clone, Debug, Default)]
+struct View {
+    scope: Scope,
+    hidden: BTreeSet<String>,
 }
 
 impl Loaded {
@@ -122,7 +133,22 @@ impl Loaded {
             remote_urls: HashMap::new(),
             default_remote,
             submodules,
+            hidden: BTreeSet::new(),
         }
+    }
+
+    /// Keep `hidden` out of the graph's labels. The checked-out branch keeps
+    /// its label whatever is hidden, as it keeps its commits.
+    fn hide(&mut self, hidden: BTreeSet<String>) {
+        let head = self.head.branch.clone();
+        for refs in self.refs_by_row.values_mut() {
+            refs.retain(|r| {
+                !hidden.contains(&r.full_name())
+                    || r.kind == RefKind::LocalBranch && head.as_deref() == Some(&r.name)
+            });
+        }
+        self.refs_by_row.retain(|_, refs| !refs.is_empty());
+        self.hidden = hidden;
     }
 
     /// How many rows at the top already have their text.
@@ -246,6 +272,9 @@ pub enum Request {
     /// view the user just clicked, so it re-reads at once rather than waiting
     /// for the next refresh.
     Scope(Scope),
+    /// Keep these refs (by full name) out of the history. Re-reads at once,
+    /// as a change of scope does.
+    Hidden(BTreeSet<String>),
     /// The user is looking at row `from`; read the text there next.
     ///
     /// A nudge rather than an order: it moves where the background read is
@@ -474,7 +503,7 @@ impl Worker {
                     // opened later must be read with the same choices.
                     let mut options = Options::default();
                     let mut limit = HISTORY_LIMIT;
-                    let mut scope = Scope::default();
+                    let mut view = View::default();
                     // The text the walk left out, and how far through reading
                     // it we are.
                     let mut history = History::default();
@@ -543,7 +572,11 @@ impl Worker {
                                 continue;
                             }
                             Request::Scope(changed) => {
-                                scope = changed;
+                                view.scope = changed;
+                                Request::Reload
+                            }
+                            Request::Hidden(changed) => {
+                                view.hidden = changed;
                                 Request::Reload
                             }
                             Request::Fill { from } => {
@@ -560,7 +593,7 @@ impl Worker {
                             &mut history,
                             options,
                             limit,
-                            scope,
+                            &mut view,
                             &mut out,
                         );
 
@@ -613,7 +646,7 @@ fn handle(
     history: &mut History,
     options: Options,
     limit: usize,
-    scope: Scope,
+    view: &mut View,
     out: &mut Vec<Reply>,
 ) {
     // Making one and opening it are the same request with a step in front:
@@ -631,7 +664,7 @@ fn handle(
     };
 
     if let Request::Open(path) = request {
-        match load(&path, options, limit, scope) {
+        match load(&path, options, limit, view) {
             Ok((repo, mut loaded)) => {
                 let mut refreshed = Vec::new();
                 refresh(&repo, &mut refreshed);
@@ -662,10 +695,11 @@ fn handle(
         Request::Options(_)
         | Request::HistoryLimit(_)
         | Request::Scope(_)
+        | Request::Hidden(_)
         | Request::Fill { .. } => {
             unreachable!("held by the loop, not served here")
         }
-        Request::Reload => match reload(repo, path.clone(), limit, scope) {
+        Request::Reload => match reload(repo, path.clone(), limit, view) {
             Ok(mut loaded) => {
                 history.adopt(&mut loaded);
                 out.push(Reply::Opened(Box::new(loaded)));
@@ -714,7 +748,7 @@ fn handle(
 
             refresh(repo, out);
             if moves_a_ref {
-                match reload(repo, path.clone(), limit, scope) {
+                match reload(repo, path.clone(), limit, view) {
                     Ok(mut loaded) => {
                         history.adopt(&mut loaded);
                         out.push(Reply::Opened(Box::new(loaded)));
@@ -1083,7 +1117,7 @@ fn load(
     path: &Path,
     options: Options,
     limit: usize,
-    scope: Scope,
+    view: &mut View,
 ) -> Result<(Repo, Loaded), NotOpened> {
     let mut repo = match Repo::open(path) {
         Ok(repo) => repo,
@@ -1092,7 +1126,10 @@ fn load(
     };
     repo.set_options(options);
     let at = repo.workdir().unwrap_or(path).to_path_buf();
-    let loaded = reload(&mut repo, at, limit, scope).map_err(NotOpened::Failed)?;
+    // What was hidden here belongs to this repository, not to whichever one
+    // the tab had open before.
+    view.hidden = crate::hidden::load(&at);
+    let loaded = reload(&mut repo, at, limit, view).map_err(NotOpened::Failed)?;
 
     Ok((repo, loaded))
 }
@@ -1140,10 +1177,12 @@ fn run_clone(
 /// repository small enough to fit in one chunk therefore arrives whole, with no
 /// intermediate state to have got wrong, and a large one shows its graph in the
 /// time the walk alone takes.
-fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<Loaded, String> {
+fn reload(repo: &mut Repo, path: PathBuf, limit: usize, view: &View) -> Result<Loaded, String> {
     repo.reload().map_err(|e| e.to_string())?;
 
-    let mut commits = repo.walk(limit, scope).map_err(|e| e.to_string())?;
+    let mut commits = repo
+        .walk_hiding(limit, view.scope, &view.hidden)
+        .map_err(|e| e.to_string())?;
     let head_rows = commits.len().min(EAGER);
     let ids: Vec<ObjectId> = commits[..head_rows].iter().map(|c| c.id).collect();
     for (commit, details) in commits
@@ -1180,13 +1219,13 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, scope: Scope) -> Result<
         0,
     );
     loaded.remote_urls = remote_urls;
+    loaded.hide(view.hidden.clone());
     Ok(loaded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jg_git::RefKind;
 
     fn commit(byte: u8, parents: Vec<ObjectId>) -> Commit {
         Commit {
@@ -1253,7 +1292,7 @@ mod tests {
                 &mut history,
                 Options::default(),
                 HISTORY_LIMIT,
-                Scope::default(),
+                &mut View::default(),
                 out,
             );
         };

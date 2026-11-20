@@ -6,6 +6,7 @@
 //!
 //! [gitoxide]: https://github.com/GitoxideLabs/gitoxide
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub use gix::ObjectId;
@@ -335,6 +336,50 @@ pub struct RefEntry {
     pub target: ObjectId,
 }
 
+impl RefEntry {
+    /// The name git keeps it under: `refs/heads/main`, `refs/tags/v1.0.0`.
+    ///
+    /// What to remember a ref by. The short name is ambiguous — a branch and a
+    /// tag may both be called `v2` — and this one never is.
+    pub fn full_name(&self) -> String {
+        let space = match self.kind {
+            RefKind::LocalBranch => "heads",
+            RefKind::RemoteBranch => "remotes",
+            RefKind::Tag => "tags",
+        };
+        format!("refs/{space}/{}", self.name)
+    }
+}
+
+/// The refs a walk may start from once `hidden` is taken out of `refs`.
+///
+/// A remote's `HEAD` is never in the sidebar to be hidden itself, but it points
+/// at one of that remote's branches, and left alone it would keep that
+/// branch's history in the graph after the branch was hidden. So it goes with
+/// any hidden branch of the same remote that it points at.
+pub fn visible(refs: &[RefEntry], hidden: &BTreeSet<String>) -> Vec<RefEntry> {
+    let gone = |r: &RefEntry| hidden.contains(&r.full_name());
+    refs.iter()
+        .filter(|r| !gone(r))
+        .filter(|r| {
+            let Some(remote) = r
+                .name
+                .strip_suffix("/HEAD")
+                .filter(|_| r.kind == RefKind::RemoteBranch)
+            else {
+                return true;
+            };
+            !refs.iter().any(|other| {
+                other.kind == RefKind::RemoteBranch
+                    && other.target == r.target
+                    && other.name.starts_with(&format!("{remote}/"))
+                    && gone(other)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Which remote a remote-tracking ref belongs to, and what it is called there:
 /// `origin/feature/x` under the remote `origin` is `feature/x`.
 ///
@@ -577,7 +622,24 @@ impl Repo {
     /// waits on before it can draw anything, and it is two orders of magnitude
     /// cheaper than the same walk with the text. See [`Repo::details`].
     pub fn walk(&self, limit: usize, scope: Scope) -> Result<Vec<Commit>, Error> {
-        let tips = tips(&self.refs()?, self.head()?.target, scope);
+        self.walk_hiding(limit, scope, &BTreeSet::new())
+    }
+
+    /// [`Repo::walk`], without starting from any ref in `hidden` (by
+    /// [`RefEntry::full_name`]).
+    ///
+    /// Like a [`Scope`], this takes roots away rather than commits: a hidden
+    /// branch's commits that another branch also reaches are still drawn, and
+    /// only what nothing else reaches goes. HEAD is a root whatever is hidden —
+    /// what is checked out is never missing from the graph.
+    pub fn walk_hiding(
+        &self,
+        limit: usize,
+        scope: Scope,
+        hidden: &BTreeSet<String>,
+    ) -> Result<Vec<Commit>, Error> {
+        let refs = visible(&self.refs()?, hidden);
+        let tips = tips(&refs, self.head()?.target, scope);
 
         if tips.is_empty() {
             return Ok(Vec::new());
@@ -1044,5 +1106,53 @@ mod tests {
         let refs = vec![entry("main", RefKind::LocalBranch, oid(1))];
 
         assert!(tips(&refs, Some(oid(1)), Scope::Remote).is_empty());
+    }
+
+    fn hiding(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_ref_is_remembered_by_its_full_name() {
+        assert_eq!(repo()[0].full_name(), "refs/heads/main");
+        assert_eq!(repo()[2].full_name(), "refs/remotes/origin/main");
+        assert_eq!(repo()[3].full_name(), "refs/tags/v1.0.0");
+    }
+
+    #[test]
+    fn a_hidden_ref_is_not_a_root() {
+        let shown = visible(&repo(), &hiding(&["refs/heads/feature"]));
+        let names: Vec<&str> = shown.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["main", "origin/main", "v1.0.0"]);
+    }
+
+    #[test]
+    fn a_branch_and_a_tag_of_one_name_are_hidden_apart() {
+        let refs = vec![
+            entry("v2", RefKind::LocalBranch, oid(1)),
+            entry("v2", RefKind::Tag, oid(2)),
+        ];
+        let shown = visible(&refs, &hiding(&["refs/tags/v2"]));
+        assert_eq!(shown, vec![entry("v2", RefKind::LocalBranch, oid(1))]);
+    }
+
+    /// `origin/HEAD` would otherwise keep a hidden `origin/main` in the graph.
+    #[test]
+    fn a_remote_head_goes_with_the_hidden_branch_it_points_at() {
+        let refs = vec![
+            entry("origin/HEAD", RefKind::RemoteBranch, oid(3)),
+            entry("origin/main", RefKind::RemoteBranch, oid(3)),
+            entry("origin/next", RefKind::RemoteBranch, oid(5)),
+        ];
+
+        let shown = visible(&refs, &hiding(&["refs/remotes/origin/main"]));
+        let names: Vec<&str> = shown.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["origin/next"]);
+
+        let shown = visible(&refs, &hiding(&["refs/remotes/origin/next"]));
+        assert!(
+            shown.iter().any(|r| r.name == "origin/HEAD"),
+            "it stays while what it points at is shown"
+        );
     }
 }
