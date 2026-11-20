@@ -7,6 +7,8 @@
 //! worth testing — what may be committed, how a path is shown — as plain
 //! functions.
 
+use std::collections::BTreeSet;
+
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
 use jg_git::{Chosen, FileDiff, FileStatus, Patch, Status, StatusEntry};
 
@@ -213,7 +215,17 @@ pub struct Changes {
     /// Paths waiting on a "really throw this away?" answer. Discarding is the
     /// one action here that destroys work no commit holds.
     pending_discard: Option<Vec<String>>,
+    /// Files picked out together, to stage or discard at once: Ctrl+click adds
+    /// or drops one, Shift+click takes a range. Always on one side — `marked_on`
+    /// — because the same path in the other list is a different change.
+    marked: BTreeSet<String>,
+    marked_on: Option<Side>,
+    /// Where a Shift+click range starts: the last file clicked without Shift.
+    anchor: Option<String>,
 }
+
+/// How many paths the discard dialog lists before saying how many more.
+const LISTED: usize = 8;
 
 impl Changes {
     /// Clear the message box, once a commit has actually been written.
@@ -225,6 +237,9 @@ impl Changes {
         self.patch = None;
         self.diff = None;
         self.picked.clear();
+        self.marked.clear();
+        self.marked_on = None;
+        self.anchor = None;
     }
 
     /// Take a freshly read patch, and forget which lines were picked out of the
@@ -248,6 +263,87 @@ impl Changes {
             self.patch = None;
             self.diff = None;
             self.picked.clear();
+        }
+
+        // Picked files that were staged away or discarded are not picked any
+        // more; neither is a range anchored on one of them.
+        if let Some(side) = self.marked_on {
+            let there: BTreeSet<&str> = match side {
+                Side::Staged => status.staged().map(|e| e.path.as_str()).collect(),
+                Side::Unstaged => status.unstaged().map(|e| e.path.as_str()).collect(),
+            };
+            self.marked.retain(|path| there.contains(path.as_str()));
+            if self
+                .anchor
+                .as_deref()
+                .is_some_and(|anchor| !there.contains(anchor))
+            {
+                self.anchor = None;
+            }
+        }
+    }
+
+    /// Whether `path` on `side` is one of the files picked out together.
+    fn is_marked(&self, side: Side, path: &str) -> bool {
+        self.marked_on == Some(side) && self.marked.contains(path)
+    }
+
+    /// A click on `path` in the `side` list, whose paths in order are `order`:
+    /// on its own it picks that file alone, with `command` it adds or drops it,
+    /// and with `shift` it picks everything from the last plain click to it.
+    fn pick(&mut self, side: Side, order: &[&str], path: &str, shift: bool, command: bool) {
+        if self.marked_on != Some(side) {
+            self.marked.clear();
+            self.anchor = None;
+            self.marked_on = Some(side);
+        }
+
+        let from = self
+            .anchor
+            .as_deref()
+            .and_then(|anchor| order.iter().position(|p| *p == anchor));
+        let to = order.iter().position(|p| *p == path);
+        match (shift, from, to) {
+            (true, Some(from), Some(to)) => {
+                if !command {
+                    self.marked.clear();
+                }
+                let (lo, hi) = (from.min(to), from.max(to));
+                self.marked
+                    .extend(order[lo..=hi].iter().map(|p| (*p).to_owned()));
+            }
+            _ if command => {
+                if !self.marked.remove(path) {
+                    self.marked.insert(path.to_owned());
+                }
+                self.anchor = Some(path.to_owned());
+            }
+            _ => {
+                self.marked = BTreeSet::from([path.to_owned()]);
+                self.anchor = Some(path.to_owned());
+            }
+        }
+    }
+
+    /// Every picked file on `side`, in list order.
+    fn targets_on(&self, side: Side, order: &[&str]) -> Vec<String> {
+        if self.marked_on != Some(side) {
+            return Vec::new();
+        }
+        order
+            .iter()
+            .filter(|p| self.marked.contains(**p))
+            .map(|p| (*p).to_owned())
+            .collect()
+    }
+
+    /// What a right-click on `path` acts on: every picked file, in list order,
+    /// when it is one of them, and otherwise just itself.
+    fn targets(&self, side: Side, order: &[&str], path: &str) -> Vec<String> {
+        if self.is_marked(side, path) {
+            self.targets_on(side, order)
+        } else {
+            vec![path.to_owned()]
         }
     }
 
@@ -385,6 +481,7 @@ impl Changes {
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
+        let order: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         let (title, bulk, bulk_label) = match side {
             Side::Staged => ("STAGED", Action::UnstageAll, "Unstage all"),
             Side::Unstaged => ("UNSTAGED", Action::StageAll, "Stage all"),
@@ -418,6 +515,25 @@ impl Changes {
                 {
                     action = Some(bulk);
                 }
+                // Only once there is more than one: a single file has its own
+                // right-click, and a button that is always there is clutter.
+                let picked = self.targets_on(side, &order);
+                if side == Side::Unstaged
+                    && picked.len() > 1
+                    && widgets::button(
+                        ui,
+                        p,
+                        widgets::Variant::Ghost,
+                        widgets::Size::Small,
+                        None,
+                        &format!("Discard {}…", picked.len()),
+                        !busy,
+                    )
+                    .on_hover_text("Discard the changes in the picked files")
+                    .clicked()
+                {
+                    self.pending_discard = Some(picked);
+                }
             });
         });
 
@@ -435,7 +551,7 @@ impl Changes {
         }
 
         for entry in entries {
-            if let Some(a) = self.row(ui, p, entry, side, busy) {
+            if let Some(a) = self.row(ui, p, entry, side, &order, busy) {
                 action = Some(a);
             }
         }
@@ -449,6 +565,7 @@ impl Changes {
         p: &Palette,
         entry: &StatusEntry,
         side: Side,
+        order: &[&str],
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
@@ -456,10 +573,16 @@ impl Changes {
         let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
         let painter = ui.painter_at(rect);
 
-        let selected = self
-            .selection
-            .as_ref()
-            .is_some_and(|s| s.side == side && s.path == entry.path);
+        // The picked files are what is highlighted, once there are any on this
+        // side: a file Ctrl+clicked out of them must stop looking picked even
+        // though its diff is still the one on show.
+        let selected = if self.marked_on == Some(side) && !self.marked.is_empty() {
+            self.is_marked(side, &entry.path)
+        } else {
+            self.selection
+                .as_ref()
+                .is_some_and(|s| s.side == side && s.path == entry.path)
+        };
         if selected {
             painter.rect_filled(rect, radius::XS, p.bg_selected);
         } else if response.hovered() {
@@ -594,6 +717,8 @@ impl Changes {
                     Side::Unstaged => Action::Stage(paths),
                 }
             } else {
+                let held = ui.input(|i| i.modifiers);
+                self.pick(side, order, &entry.path, held.shift, held.command);
                 let selection = Selection {
                     side,
                     path: entry.path.clone(),
@@ -604,9 +729,29 @@ impl Changes {
             });
         }
 
+        let targets = self.targets(side, order, &entry.path);
         response.context_menu(|ui| {
-            if ui.button("Discard changes…").clicked() {
-                self.pending_discard = Some(vec![entry.path.clone()]);
+            let n = targets.len();
+            if n > 1 {
+                let (verb, act): (&str, fn(Vec<String>) -> Action) = match side {
+                    Side::Staged => ("Unstage", Action::Unstage),
+                    Side::Unstaged => ("Stage", Action::Stage),
+                };
+                if ui
+                    .add_enabled(!busy, egui::Button::new(format!("{verb} {n} files")))
+                    .clicked()
+                {
+                    action = Some(act(targets.clone()));
+                    ui.close();
+                }
+            }
+            let label = if n > 1 {
+                format!("Discard {n} files…")
+            } else {
+                "Discard changes…".to_owned()
+            };
+            if ui.button(label).clicked() {
+                self.pending_discard = Some(targets.clone());
                 ui.close();
             }
         });
@@ -825,16 +970,27 @@ impl Changes {
         let modal = egui::Modal::new(egui::Id::new("confirm-discard")).show(ui.ctx(), |ui| {
             ui.set_width(360.0);
             ui.label(
-                RichText::new("Discard changes?")
-                    .font(style::semibold(text::FS_15))
-                    .color(p.fg_primary),
+                RichText::new(if paths.len() > 1 {
+                    format!("Discard changes to {} files?", paths.len())
+                } else {
+                    "Discard changes?".to_owned()
+                })
+                .font(style::semibold(text::FS_15))
+                .color(p.fg_primary),
             );
             ui.add_space(space::SP_3);
-            for path in &paths {
+            for path in paths.iter().take(LISTED) {
                 ui.label(
                     RichText::new(path)
                         .font(style::mono(text::FS_12))
                         .color(p.fg_secondary),
+                );
+            }
+            if paths.len() > LISTED {
+                ui.label(
+                    RichText::new(format!("and {} more", paths.len() - LISTED))
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_muted),
                 );
             }
             ui.add_space(space::SP_3);
@@ -1132,6 +1288,76 @@ mod tests {
         )]));
 
         assert!(changes.selection.is_some());
+    }
+
+    const ORDER: [&str; 4] = ["a", "b", "c", "d"];
+
+    fn marked(changes: &Changes) -> Vec<&str> {
+        changes.marked.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_plain_click_picks_one_file_alone() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &ORDER, "b", false, true);
+        changes.pick(Side::Unstaged, &ORDER, "c", false, false);
+        assert_eq!(marked(&changes), ["c"]);
+    }
+
+    #[test]
+    fn ctrl_click_adds_and_drops() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &ORDER, "a", false, false);
+        changes.pick(Side::Unstaged, &ORDER, "c", false, true);
+        assert_eq!(marked(&changes), ["a", "c"]);
+        changes.pick(Side::Unstaged, &ORDER, "a", false, true);
+        assert_eq!(marked(&changes), ["c"]);
+    }
+
+    #[test]
+    fn shift_click_takes_the_range_either_way() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &ORDER, "c", false, false);
+        changes.pick(Side::Unstaged, &ORDER, "a", true, false);
+        assert_eq!(marked(&changes), ["a", "b", "c"]);
+        // The anchor stays where the plain click put it.
+        changes.pick(Side::Unstaged, &ORDER, "d", true, false);
+        assert_eq!(marked(&changes), ["c", "d"]);
+    }
+
+    /// The same path in the other list is a different change.
+    #[test]
+    fn picking_on_the_other_side_starts_again() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &ORDER, "a", false, false);
+        changes.pick(Side::Unstaged, &ORDER, "b", false, true);
+        changes.pick(Side::Staged, &ORDER, "c", false, true);
+        assert_eq!(marked(&changes), ["c"]);
+        assert!(!changes.is_marked(Side::Unstaged, "a"));
+    }
+
+    #[test]
+    fn a_right_click_acts_on_everything_picked_or_on_itself() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &ORDER, "d", false, false);
+        changes.pick(Side::Unstaged, &ORDER, "b", false, true);
+        assert_eq!(changes.targets(Side::Unstaged, &ORDER, "d"), ["b", "d"]);
+        assert_eq!(changes.targets(Side::Unstaged, &ORDER, "a"), ["a"]);
+    }
+
+    #[test]
+    fn a_picked_file_that_went_away_is_dropped() {
+        let mut changes = Changes::default();
+        changes.pick(Side::Unstaged, &["a.rs", "b.rs"], "a.rs", false, false);
+        changes.pick(Side::Unstaged, &["a.rs", "b.rs"], "b.rs", false, true);
+
+        changes.reconcile(&status(vec![entry(
+            "b.rs",
+            FileStatus::Unmodified,
+            FileStatus::Modified,
+        )]));
+
+        assert_eq!(marked(&changes), ["b.rs"]);
     }
 
     #[test]
