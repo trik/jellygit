@@ -2585,33 +2585,20 @@ impl App {
             _ => format!("{verb} — nothing to {} against", verb.to_lowercase()),
         };
 
-        // Push and the arrow beside it read as one control: a hairline
-        // between them, not the toolbar's usual gap.
-        let (mut pushed, mut forced) = (false, false);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 1.0;
-            pushed = widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Primary,
-                widgets::Size::Medium,
-                Some(Icon::Up),
-                "Push",
-                enabled,
-            )
-            .on_hover_text(at("Push"))
-            .clicked();
-            let arrow = widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Primary,
-                widgets::Size::Medium,
-                Some(Icon::ChevronDown),
-                "",
-                enabled,
-            )
-            .on_hover_text("More ways to push");
-            egui::Popup::menu(&arrow).show(|ui| {
+        let (push, arrow) = widgets::split_button(
+            ui,
+            &p,
+            widgets::Variant::Primary,
+            widgets::Size::Medium,
+            Some(Icon::Up),
+            "Push",
+            enabled,
+        );
+        let mut pushed = push.on_hover_text(at("Push")).clicked();
+        let mut forced = false;
+        egui::Popup::menu(&arrow.on_hover_text("More ways to push"))
+            .align(egui::RectAlign::BOTTOM_END)
+            .show(|ui| {
                 if ui.button("Push").clicked() {
                     pushed = true;
                 }
@@ -2619,15 +2606,14 @@ impl App {
                     .button("Push forced")
                     .on_hover_text(
                         "Replace what the remote's branch holds with this one. \
-                         Commits pushed there since the last fetch are never \
-                         replaced: the push is refused instead.",
+                     Commits pushed there since the last fetch are never \
+                     replaced: the push is refused instead.",
                     )
                     .clicked()
                 {
                     forced = true;
                 }
             });
-        });
         let pulled = widgets::button(
             ui,
             &p,

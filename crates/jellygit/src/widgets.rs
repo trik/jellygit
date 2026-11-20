@@ -38,6 +38,15 @@ impl Variant {
             Variant::Danger => (p.danger, Color32::WHITE, Color32::TRANSPARENT),
         }
     }
+
+    /// Fill under the pointer.
+    fn hover_fill(self, p: &Palette) -> Color32 {
+        match self {
+            Variant::Primary => p.accent_hover,
+            Variant::Danger => p.danger,
+            _ => p.bg_hover,
+        }
+    }
 }
 
 /// The design system's `BTN_S` scale: height, horizontal padding, type size and
@@ -59,8 +68,7 @@ impl Size {
     }
 }
 
-/// A button, with an optional icon before its label. An empty label leaves
-/// the icon on its own, for a menu's arrow beside the button it belongs to.
+/// A button, with an optional icon before its label.
 pub fn button(
     ui: &mut Ui,
     p: &Palette,
@@ -75,7 +83,6 @@ pub fn button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let gap = if label.is_empty() { 0.0 } else { gap };
     let icon_w = icon.map(|_| icons::size::BUTTON + gap).unwrap_or_default();
     let (rect, response) = ui.allocate_exact_size(
         vec2(pad * 2.0 + icon_w + galley.rect.width(), height),
@@ -93,11 +100,7 @@ pub fn button(
         fill = fill.gamma_multiply(0.45);
         fg = fg.gamma_multiply(0.45);
     } else if response.hovered() {
-        fill = match variant {
-            Variant::Primary => p.accent_hover,
-            Variant::Danger => p.danger,
-            _ => p.bg_hover,
-        };
+        fill = variant.hover_fill(p);
     }
 
     let painter = ui.painter();
@@ -125,6 +128,96 @@ pub fn button(
     );
 
     response
+}
+
+/// A [`button`] with a menu arrow inside it at the right, past a hairline:
+/// two click targets drawn as one control, each lighting up on its own.
+///
+/// Returns the button's response, then the arrow's, for a menu to hang from.
+pub fn split_button(
+    ui: &mut Ui,
+    p: &Palette,
+    variant: Variant,
+    size: Size,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+) -> (Response, Response) {
+    let (height, pad, fs, gap) = size.metrics();
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), style::medium(fs), Color32::PLACEHOLDER);
+    let icon_w = icon.map(|_| icons::size::BUTTON + gap).unwrap_or_default();
+    let main_w = pad * 2.0 + icon_w + galley.rect.width();
+    let arrow_w = icons::size::BUTTON + pad;
+
+    let (rect, _) = ui.allocate_exact_size(vec2(main_w + arrow_w, height), Sense::hover());
+    let main_rect = egui::Rect::from_min_size(rect.min, vec2(main_w, height));
+    let arrow_rect = egui::Rect::from_min_max(pos2(main_rect.max.x, rect.min.y), rect.max);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let main = ui.interact(main_rect, ui.id().with(("split", label)), sense);
+    let arrow = ui.interact(arrow_rect, ui.id().with(("split-arrow", label)), sense);
+
+    let (mut fill, mut fg, border) = variant.colors(p);
+    if !enabled {
+        fill = fill.gamma_multiply(0.45);
+        fg = fg.gamma_multiply(0.45);
+    }
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius::MD,
+        fill,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    // Only the half under the pointer lights up, rounded on its outer side
+    // alone, so it is plain which of the two a click will reach.
+    let left = egui::CornerRadius {
+        nw: radius::MD,
+        sw: radius::MD,
+        ne: 0,
+        se: 0,
+    };
+    let right = egui::CornerRadius {
+        nw: 0,
+        sw: 0,
+        ne: radius::MD,
+        se: radius::MD,
+    };
+    if enabled && main.hovered() {
+        painter.rect_filled(main_rect, left, variant.hover_fill(p));
+    } else if enabled && arrow.hovered() {
+        painter.rect_filled(arrow_rect, right, variant.hover_fill(p));
+    }
+    painter.vline(
+        main_rect.max.x,
+        (rect.min.y + 7.0)..=(rect.max.y - 7.0),
+        egui::Stroke::new(1.0, fg.gamma_multiply(0.35)),
+    );
+
+    let mut x = main_rect.min.x + pad;
+    if let Some(icon) = icon {
+        let at = egui::Rect::from_center_size(
+            pos2(x + icons::size::BUTTON / 2.0, rect.center().y),
+            Vec2::splat(icons::size::BUTTON),
+        );
+        icons::image(icon, icons::size::BUTTON, fg).paint_at(ui, at);
+        x += icons::size::BUTTON + gap;
+    }
+    ui.painter().galley(
+        pos2(x, rect.center().y - galley.rect.height() / 2.0),
+        galley,
+        fg,
+    );
+    let at = egui::Rect::from_center_size(arrow_rect.center(), Vec2::splat(icons::size::BUTTON));
+    icons::image(Icon::ChevronDown, icons::size::BUTTON, fg).paint_at(ui, at);
+
+    (main, arrow)
 }
 
 /// A square button with no label, for an action whose glyph is the whole
