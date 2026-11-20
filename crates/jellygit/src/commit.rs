@@ -60,6 +60,8 @@ pub enum Action {
     },
     Select(Selection),
     Refresh,
+    /// The diff's Wrap toggle was clicked.
+    Wrap,
 }
 
 /// `1 hunk`, `3 hunks`.
@@ -222,6 +224,9 @@ pub struct Changes {
     marked_on: Option<Side>,
     /// Where a Shift+click range starts: the last file clicked without Shift.
     anchor: Option<String>,
+    /// Whether the diff wraps long lines. The app's setting, handed in each
+    /// frame rather than owned here: it is one choice for every diff.
+    pub wrap: bool,
 }
 
 /// How many paths the discard dialog lists before saying how many more.
@@ -723,6 +728,14 @@ impl Changes {
                     side,
                     path: entry.path.clone(),
                 };
+                // Another file's diff goes at once, so the pane says it is
+                // reading rather than showing the last file under the new
+                // one's name. Clicking the file already shown keeps it: there
+                // is nothing to wait for that is not already on screen.
+                if self.selection.as_ref() != Some(&selection) {
+                    self.patch = None;
+                    self.picked.clear();
+                }
                 self.selection = Some(selection.clone());
                 self.diff = None;
                 Action::Select(selection)
@@ -884,6 +897,8 @@ impl Changes {
         };
         let staged = selection.side == Side::Staged;
         let mut action = None;
+        let wrap = self.wrap;
+        let mut wrapped = false;
 
         // Read before the panel, not inside its header closure: the body
         // closure borrows `self` mutably, and the two are held together.
@@ -907,6 +922,9 @@ impl Changes {
                             .color(p.fg_muted),
                     );
                 }
+                if diff::wrap_toggle(ui, p, wrap) {
+                    wrapped = true;
+                }
                 ui.label(
                     RichText::new(if staged { "staged" } else { "not staged" })
                         .font(style::ui(text::FS_11))
@@ -926,6 +944,7 @@ impl Changes {
                             verb,
                             &self.picked,
                             busy,
+                            wrap,
                         ) {
                             // Every other hunk left alone: the point of the button
                             // is that it acts on the one it sits on.
@@ -951,13 +970,16 @@ impl Changes {
                     }
                     // No hunks to choose between: an untracked file, which is not
                     // in the index to be patched against, or a binary one.
-                    (_, Some(d)) => diff::view(ui, p, "worktree-diff", d),
+                    (_, Some(d)) => diff::view(ui, p, "worktree-diff", d, wrap),
                     (Some(patch), None) if patch.binary => diff::note(ui, p, "Binary file."),
                     _ => diff::spinner(ui, p, "reading diff…"),
                 }
             },
         );
 
+        if wrapped {
+            action = Some(Action::Wrap);
+        }
         action
     }
 
@@ -1358,6 +1380,168 @@ mod tests {
         )]));
 
         assert_eq!(marked(&changes), ["b.rs"]);
+    }
+
+    /// Every piece of text the Changes screen paints in one frame.
+    fn painted(ctx: &egui::Context, changes: &mut Changes, status: &Status, wrap: bool) -> String {
+        let p = Palette::new(crate::tokens::Theme::Dark);
+        changes.wrap = wrap;
+
+        let mut said = String::new();
+        // Twice: a scroll area learns its size on the first frame.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1200.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        changes.ui(ui, &p, Some(status), true, false);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            said.clear();
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                    said.push_str(t.galley.text());
+                    said.push('\n');
+                }
+            }
+        }
+        said
+    }
+
+    fn patch_of(path: &str, new: &str) -> Patch {
+        Patch::parse(&format!(
+            "diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n\
+             @@ -1 +1 @@\n-old\n+{new}\n"
+        ))
+    }
+
+    /// Picking another file must show its diff, whichever way lines are laid.
+    #[test]
+    fn the_diff_shown_is_the_selected_files() {
+        let status = status(vec![
+            entry("a.txt", FileStatus::Unmodified, FileStatus::Modified),
+            entry("b.txt", FileStatus::Unmodified, FileStatus::Modified),
+        ]);
+        // One context throughout, as the app has: whatever egui remembers
+        // between frames is part of what is being tested.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(style::fonts());
+        style::apply(&ctx, &Palette::new(crate::tokens::Theme::Dark));
+        for wrap in [false, true] {
+            let mut changes = Changes {
+                selection: Some(Selection {
+                    side: Side::Unstaged,
+                    path: "a.txt".into(),
+                }),
+                ..Default::default()
+            };
+            changes.patched(patch_of("a.txt", "from a"), None);
+            assert!(painted(&ctx, &mut changes, &status, wrap).contains("from a"));
+
+            changes.selection = Some(Selection {
+                side: Side::Unstaged,
+                path: "b.txt".into(),
+            });
+            changes.patched(patch_of("b.txt", "from b"), None);
+            let said = painted(&ctx, &mut changes, &status, wrap);
+            assert!(said.contains("from b"), "wrap {wrap}: {said}");
+            assert!(!said.contains("from a"), "wrap {wrap}: {said}");
+        }
+    }
+
+    /// A click on a file in the list picks it, with a diff already on show.
+    #[test]
+    fn clicking_another_file_selects_it() {
+        let status = status(vec![
+            entry("a.txt", FileStatus::Unmodified, FileStatus::Modified),
+            entry("b.txt", FileStatus::Unmodified, FileStatus::Modified),
+        ]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(style::fonts());
+        let p = Palette::new(crate::tokens::Theme::Dark);
+        style::apply(&ctx, &p);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0));
+
+        for wrap in [false, true] {
+            let mut changes = Changes {
+                selection: Some(Selection {
+                    side: Side::Unstaged,
+                    path: "a.txt".into(),
+                }),
+                wrap,
+                ..Default::default()
+            };
+            changes.patched(patch_of("a.txt", "from a"), None);
+
+            let frame = |events: Vec<egui::Event>, changes: &mut Changes| {
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            action = changes.ui(ui, &p, Some(&status), true, false);
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                (action, out.shapes)
+            };
+
+            frame(Vec::new(), &mut changes);
+            let (_, shapes) = frame(Vec::new(), &mut changes);
+            let at = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == "b.txt" => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .expect("b.txt is drawn");
+
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(at)], &mut changes);
+            frame(vec![button(true)], &mut changes);
+            let (action, _) = frame(vec![button(false)], &mut changes);
+
+            assert_eq!(
+                action,
+                Some(Action::Select(Selection {
+                    side: Side::Unstaged,
+                    path: "b.txt".into(),
+                })),
+                "wrap {wrap}"
+            );
+            // Until b's diff arrives the pane is reading, not showing a's.
+            assert!(changes.patch.is_none(), "wrap {wrap}");
+            let (_, shapes) = frame(Vec::new(), &mut changes);
+            let said: String = shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!said.contains("from a"), "wrap {wrap}: {said}");
+            assert!(said.contains("reading diff"), "wrap {wrap}: {said}");
+        }
     }
 
     #[test]

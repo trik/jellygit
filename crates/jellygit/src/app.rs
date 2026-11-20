@@ -303,6 +303,8 @@ struct Tab {
     push_rejected: Option<(String, String)>,
     /// What is put away, newest first.
     stashes: Vec<Stash>,
+    /// What is going on inside each submodule, by path, for the sidebar.
+    submodule_states: HashMap<String, jg_git::Submodule>,
     /// Whether the stash list is open.
     showing_stashes: bool,
     /// Message being typed into the "put this aside" dialog, when it is open,
@@ -369,6 +371,7 @@ impl Tab {
             diverged: None,
             push_rejected: None,
             stashes: Vec::new(),
+            submodule_states: HashMap::new(),
             showing_stashes: false,
             stashing: None,
             watch: None,
@@ -974,9 +977,15 @@ impl App {
                             staged: selection.side == Side::Staged,
                         });
                     }
+                    // After the patch, so the diff on screen is never waiting
+                    // on a look inside every submodule.
+                    if tab.repo.as_ref().is_some_and(|r| !r.submodules.is_empty()) {
+                        tab.worker.send(Request::Submodules);
+                    }
                 }
                 Reply::InProgress(state) => self.tabs[at].in_progress = state.map(|s| *s),
                 Reply::Stashes(stashes) => self.tabs[at].stashes = stashes,
+                Reply::Submodules(states) => self.tabs[at].submodule_states = states,
                 Reply::Conflict { path, file } => {
                     self.tabs[at].conflicts.loaded(&path, file.map(|f| *f));
                 }
@@ -988,8 +997,7 @@ impl App {
                 } => {
                     // A reply for a file the user has since clicked away from
                     // is stale, and would overwrite the one they are waiting on.
-                    let wanted = self
-                        .tab()
+                    let wanted = self.tabs[at]
                         .changes
                         .selection
                         .as_ref()
@@ -1143,7 +1151,15 @@ impl App {
                 staged: selection.side == Side::Staged,
             }),
             Action::Refresh => self.tab_mut().worker.send(Request::Status),
+            Action::Wrap => self.toggle_wrap(),
         }
+    }
+
+    /// Wrap long lines in every diff, or scroll them sideways again, and
+    /// remember which.
+    fn toggle_wrap(&mut self) {
+        self.settings.diff_wrap = !self.settings.diff_wrap;
+        self.settings.save();
     }
 
     /// Act on what the Clone screen reported the user did.
@@ -1566,10 +1582,12 @@ impl eframe::App for App {
                         }
                     }
                     View::Changes => {
+                        let wrap = self.settings.diff_wrap;
                         let tab = self.tab_mut();
                         let status = tab.status.take();
                         let committed = tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
                         let busy = tab.busy;
+                        tab.changes.wrap = wrap;
                         let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
                         tab.status = status;
                         if let Some(action) = action {
@@ -1745,17 +1763,7 @@ impl App {
         let root = repo.path.clone();
         // What each submodule's own working tree is doing, which travels with
         // the status rather than with the list.
-        let inside: HashMap<String, jg_git::Submodule> = tab
-            .status
-            .as_ref()
-            .map(|status| {
-                status
-                    .entries
-                    .iter()
-                    .filter_map(|e| Some((e.path.clone(), e.submodule?)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let inside = tab.submodule_states.clone();
         let rows: HashMap<ObjectId, usize> = repo
             .commits
             .iter()
@@ -4535,8 +4543,30 @@ impl App {
                 });
             pick
         };
-        let diff = |ui: &mut egui::Ui| match &self.tab().detail.diff {
-            Some(d) => diff::view(ui, &p, "commit-diff", d),
+        let wrap = self.settings.diff_wrap;
+        let mut wrapped = false;
+        let mut diff = |ui: &mut egui::Ui| match &self.tab().detail.diff {
+            // A column of its own, because this is called inside a horizontal
+            // row when the file list stands beside it — where the toggle and
+            // the code would otherwise be laid out side by side.
+            Some(d) => {
+                ui.vertical(|ui| {
+                    // The detail has no panel header of its own to put the toggle
+                    // in, so it gets a slim row above the code. Its height is
+                    // given, not left to the layout: a right-to-left layout with
+                    // none takes every pixel below it, and the diff got nothing.
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), WRAP_ROW_H),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.add_space(space::SP_3);
+                            wrapped = diff::wrap_toggle(ui, &p, wrap);
+                        },
+                    );
+                    diff::view(ui, &p, "commit-diff", d, wrap);
+                })
+                .inner
+            }
             None => diff::spinner(ui, &p, "reading diff…"),
         };
 
@@ -4555,6 +4585,9 @@ impl App {
             diff(ui);
         }
 
+        if wrapped {
+            self.toggle_wrap();
+        }
         if let Some(path) = pick {
             self.select_file(path);
         }
@@ -4570,6 +4603,9 @@ const AGE_W: f32 = 44.0;
 
 /// The commit detail, at the width `HistoryScreen.jsx` gives it.
 const DETAIL_W: f32 = 380.0;
+
+/// The row above the commit detail's diff that holds its Wrap toggle.
+const WRAP_ROW_H: f32 = 28.0;
 
 /// How wide the file list is allowed to get when it stands beside the diff.
 const FILE_LIST_MAX_W: f32 = 280.0;

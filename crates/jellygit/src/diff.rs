@@ -81,16 +81,27 @@ impl Row<'_> {
     }
 }
 
-/// Paint one row of a diff into `rect`.
+/// Paint one row of a diff into `rect`, the part of the row on screen.
+///
+/// Only the code moves when the diff is scrolled sideways, by `scrolled`: the
+/// fill, the numbers and the stripe are painted against `rect` itself, so the
+/// line numbers stay beside the code they number however far it has gone.
+///
+/// Wrapped, the code breaks at the right edge onto as many rows as it needs —
+/// `rect` is already that tall, from [`rows_needed`] — and the numbers and the
+/// stripe stay with its first row and the whole of it respectively.
 fn paint(
     painter: &egui::Painter,
     p: &Palette,
     rect: egui::Rect,
+    scrolled: f32,
+    wrap: bool,
     row: &Row<'_>,
     font: &egui::FontId,
 ) {
-    let (top, row_h) = (rect.min, rect.height());
+    let top = rect.min;
     let at = Columns::of(rect);
+    let row_h = row_h();
     let middle = top.y + row_h / 2.0;
 
     // A jelly fill plus a saturated stripe in the gutter, so a change is
@@ -103,7 +114,7 @@ fn paint(
     }
     if let Some(stripe) = row.stripe {
         painter.rect_filled(
-            egui::Rect::from_min_size(pos2(at.stripe, top.y), vec2(STRIPE_W, row_h)),
+            egui::Rect::from_min_size(pos2(at.stripe, top.y), vec2(STRIPE_W, rect.height())),
             0,
             stripe,
         );
@@ -124,22 +135,155 @@ fn paint(
     number(row.old, at.old);
     number(row.new, at.new);
 
-    // Clipped where the padding starts rather than at the panel's border, so a
-    // long line runs out of room with a margin to spare instead of touching
-    // the frame — and, in the pane on the right, sliding under the scrollbar.
+    // Laid out as one job whatever the mode, at the row height, so that a
+    // wrapped line's rows are exactly as tall as the rows it was given.
+    let mut job = egui::text::LayoutJob::single_section(
+        code(row.sign, row.text),
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: row.fg,
+            line_height: Some(row_h),
+            ..Default::default()
+        },
+    );
+    if wrap {
+        job.wrap.max_width = at.right - at.text;
+        job.wrap.break_anywhere = true;
+    }
+    let galley = painter.layout_job(job);
+
+    // Clipped on the left at the stripe, so code scrolled sideways slides under
+    // the gutter rather than over the numbers, and on the right where the
+    // padding starts, so the end of a line keeps a margin from the frame.
     painter
-        .with_clip_rect(
-            painter
-                .clip_rect()
-                .intersect(egui::Rect::from_min_max(top, pos2(at.right, rect.max.y))),
-        )
-        .text(
-            pos2(at.text, middle),
-            egui::Align2::LEFT_CENTER,
-            format!("{} {}", row.sign, row.text),
-            font.clone(),
-            row.fg,
-        );
+        .with_clip_rect(painter.clip_rect().intersect(egui::Rect::from_min_max(
+            pos2(at.stripe + STRIPE_W, top.y),
+            pos2(at.right, rect.max.y),
+        )))
+        .galley(pos2(at.text - scrolled, top.y), galley, row.fg);
+}
+
+/// What a row says: its sign, a space, and the line, with tabs set as four
+/// spaces so that what is counted in [`width_of`] is what is drawn.
+fn code(sign: char, text: &str) -> String {
+    format!("{sign} {}", text.replace('\t', "    "))
+}
+
+/// How many characters wide [`code`] makes `text`.
+fn width_of(text: &str) -> usize {
+    2 + text
+        .chars()
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum::<usize>()
+}
+
+/// The height of one row of code.
+fn row_h() -> f32 {
+    (text::FS_12 * text::LH_CODE).ceil()
+}
+
+/// How many rows a line `chars` wide takes when wrapped at `cols`.
+fn rows_needed(chars: usize, cols: usize) -> usize {
+    chars.div_ceil(cols.max(1)).max(1)
+}
+
+/// How many characters fit on a wrapped row of a diff `width` wide: the room
+/// between the gutter and the right padding, in whole characters — the same
+/// room [`paint`] wraps in, so the rows counted here are the rows drawn.
+fn columns(width: f32, char_w: f32) -> usize {
+    let at = Columns::of(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 0.0)));
+    ((at.right - at.text) / char_w).floor().max(1.0) as usize
+}
+
+/// One character's width in the diff's font, which is monospaced.
+fn char_w(ui: &egui::Ui, font: &egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap("M".to_owned(), font.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// The rows of a diff, scrolled both ways or wrapped, calling `each` with the
+/// on-screen rectangle of every row that is visible.
+///
+/// `widths` is each row's [`width_of`]. Scrolled, every row is one high and
+/// the content is as wide as the longest; wrapped, it is as wide as the pane
+/// and each row as tall as its line needs. Only the visible rows are painted
+/// either way — a diff can be a hundred thousand lines.
+fn rows(
+    ui: &mut egui::Ui,
+    id: &str,
+    wrap: bool,
+    widths: &[usize],
+    mut each: impl FnMut(&mut egui::Ui, &egui::Painter, egui::Rect, f32, usize),
+) {
+    let font = style::mono(text::FS_12);
+    let row_h = row_h();
+    let char_w = char_w(ui, &font);
+
+    if !wrap {
+        let longest = widths.iter().copied().max().unwrap_or(0);
+        let at = Columns::of(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0)));
+        let wide = at.text + longest as f32 * char_w + PAD_X;
+
+        egui::ScrollArea::both()
+            .id_salt(id)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, widths.len(), |ui, range| {
+                let width = ui.available_width().max(320.0).max(wide);
+                let view = ui.clip_rect();
+                let (response, painter) =
+                    ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
+                let top = response.rect.min;
+                let scrolled = view.min.x - top.x;
+
+                for (n, i) in range.enumerate() {
+                    let y = top.y + row_h * n as f32;
+                    let rect =
+                        egui::Rect::from_min_max(pos2(view.min.x, y), pos2(view.max.x, y + row_h));
+                    each(ui, &painter, rect, scrolled, i);
+                }
+            });
+        return;
+    }
+
+    // Wrapped: the id differs, so each mode keeps its own scroll position
+    // rather than one inheriting an offset that means something else in it.
+    egui::ScrollArea::vertical()
+        .id_salt((id, "wrapped"))
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| {
+            let width = ui.available_width().max(320.0);
+            let cols = columns(width, char_w);
+            // Where each row starts, in rows, and where the last one ends.
+            let mut starts = Vec::with_capacity(widths.len() + 1);
+            let mut at = 0;
+            for &chars in widths {
+                starts.push(at);
+                at += rows_needed(chars, cols);
+            }
+            starts.push(at);
+
+            let (response, painter) =
+                ui.allocate_painter(vec2(width, row_h * at as f32), Sense::hover());
+            let origin = response.rect.min;
+
+            // `viewport` is in the content's own coordinates.
+            let first = starts
+                .partition_point(|&start| (start as f32 + 1.0) * row_h <= viewport.min.y)
+                .saturating_sub(1);
+            for i in first..widths.len() {
+                let y = starts[i] as f32 * row_h;
+                if y > viewport.max.y {
+                    break;
+                }
+                let rect = egui::Rect::from_min_size(
+                    pos2(origin.x, origin.y + y),
+                    vec2(width, (starts[i + 1] - starts[i]) as f32 * row_h),
+                );
+                each(ui, &painter, rect, 0.0, i);
+            }
+        });
 }
 
 /// Paint `+42 −8` ending at `right`, and say how wide it was.
@@ -212,7 +356,7 @@ pub fn spinner(ui: &mut egui::Ui, p: &Palette, message: &str) {
 }
 
 /// Paint `diff`, or say why there is nothing to paint.
-pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff) {
+pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff, wrap: bool) {
     if diff.binary {
         note(ui, p, "Binary file.");
         return;
@@ -223,46 +367,60 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff) {
     }
 
     let font = style::mono(text::FS_12);
-    let row_h = (text::FS_12 * text::LH_CODE).ceil();
+    let widths: Vec<usize> = diff.lines.iter().map(|l| width_of(l.text())).collect();
 
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, diff.lines.len(), |ui, range| {
-            let width = ui.available_width().max(320.0);
-            let (_, painter) =
-                ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
-            let top = painter.clip_rect().min;
+    rows(ui, id, wrap, &widths, |_, painter, rect, scrolled, i| {
+        let line = &diff.lines[i];
+        let sign = match line {
+            DiffLine::Added { .. } => '+',
+            DiffLine::Removed { .. } => '-',
+            DiffLine::Hunk(_) => '@',
+            DiffLine::Context { .. } => ' ',
+        };
+        let (fill, stripe, fg) = Row::tones(p, sign);
+        paint(
+            painter,
+            p,
+            rect,
+            scrolled,
+            wrap,
+            &Row {
+                old: line.old_line(),
+                new: line.new_line(),
+                // The header is its own text; it has no sign column.
+                sign: if sign == '@' { ' ' } else { sign },
+                text: line.text(),
+                fill,
+                stripe,
+                fg,
+            },
+            &font,
+        );
+    });
+}
 
-            for (n, line) in diff.lines[range].iter().enumerate() {
-                let y = top.y + row_h * n as f32;
-                let rect = egui::Rect::from_min_size(pos2(top.x, y), vec2(width, row_h));
-
-                let sign = match line {
-                    DiffLine::Added { .. } => '+',
-                    DiffLine::Removed { .. } => '-',
-                    DiffLine::Hunk(_) => '@',
-                    DiffLine::Context { .. } => ' ',
-                };
-                let (fill, stripe, fg) = Row::tones(p, sign);
-                paint(
-                    &painter,
-                    p,
-                    rect,
-                    &Row {
-                        old: line.old_line(),
-                        new: line.new_line(),
-                        // The header is its own text; it has no sign column.
-                        sign: if sign == '@' { ' ' } else { sign },
-                        text: line.text(),
-                        fill,
-                        stripe,
-                        fg,
-                    },
-                    &font,
-                );
-            }
-        });
+/// The toggle between scrolling long lines sideways and wrapping them, for a
+/// diff panel's header. Returns whether it was clicked.
+pub fn wrap_toggle(ui: &mut egui::Ui, p: &Palette, wrap: bool) -> bool {
+    widgets::button(
+        ui,
+        p,
+        if wrap {
+            widgets::Variant::Secondary
+        } else {
+            widgets::Variant::Ghost
+        },
+        widgets::Size::Small,
+        None,
+        "Wrap",
+        true,
+    )
+    .on_hover_text(if wrap {
+        "Long lines wrap. Click to scroll them sideways instead."
+    } else {
+        "Long lines scroll sideways. Click to wrap them instead."
+    })
+    .clicked()
 }
 
 #[cfg(test)]
@@ -298,6 +456,27 @@ mod tests {
         assert!(c.tick < c.old, "the tick is drawn over the old numbers");
         assert!(c.old < c.new && c.new < c.stripe && c.stripe < c.text);
         assert!(c.text < c.right);
+    }
+
+    /// A wrapped line takes as many rows as its characters need, and never
+    /// none — an empty line is still a row.
+    #[test]
+    fn a_wrapped_line_takes_the_rows_its_length_needs() {
+        use super::{rows_needed, width_of};
+
+        assert_eq!(rows_needed(width_of(""), 80), 1);
+        assert_eq!(rows_needed(80, 80), 1);
+        assert_eq!(rows_needed(81, 80), 2);
+        assert_eq!(
+            rows_needed(10, 0),
+            10,
+            "a pane too narrow for one still draws"
+        );
+        assert_eq!(
+            width_of("\tx"),
+            2 + 4 + 1,
+            "a tab is counted as it is drawn"
+        );
     }
 
     #[test]
@@ -397,6 +576,7 @@ impl Picked {
 ///
 /// `verb` is what the button says, which is the only thing that differs between
 /// the staged and unstaged halves of the screen.
+#[allow(clippy::too_many_arguments)]
 pub fn patch_view(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -405,6 +585,7 @@ pub fn patch_view(
     verb: &str,
     picked: &Picked,
     busy: bool,
+    wrap: bool,
 ) -> Option<Clicked> {
     if patch.binary {
         note(ui, p, "Binary file.");
@@ -412,8 +593,8 @@ pub fn patch_view(
     }
 
     // Flattened once per frame: a hunk header followed by its lines, which is
-    // the order they are painted in and the order `show_rows` needs to index.
-    let rows: Vec<(usize, Option<usize>)> = patch
+    // the order they are painted in and the order the rows are indexed in.
+    let flat: Vec<(usize, Option<usize>)> = patch
         .hunks
         .iter()
         .enumerate()
@@ -421,146 +602,148 @@ pub fn patch_view(
             std::iter::once((h, None)).chain((0..hunk.lines.len()).map(move |l| (h, Some(l))))
         })
         .collect();
+    let header = |h: usize| {
+        let hunk = &patch.hunks[h];
+        format!(
+            "@@ -{} +{} @@{}",
+            hunk.old_start, hunk.new_start, hunk.section
+        )
+    };
+    let widths: Vec<usize> = flat
+        .iter()
+        .map(|&(h, line)| match line {
+            None => width_of(&header(h)),
+            Some(l) => width_of(&patch.hunks[h].lines[l].text),
+        })
+        .collect();
 
     let font = style::mono(text::FS_12);
-    let row_h = (text::FS_12 * text::LH_CODE).ceil();
+    let row_h = row_h();
     let mut clicked = None;
 
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows.len(), |ui, range| {
-            let width = ui.available_width().max(320.0);
-            let (_, painter) =
-                ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
-            let top = painter.clip_rect().min;
+    rows(ui, id, wrap, &widths, |ui, painter, rect, scrolled, i| {
+        let (h, line) = flat[i];
+        let hunk = &patch.hunks[h];
+        let y = rect.min.y;
 
-            for (n, &(h, line)) in rows[range].iter().enumerate() {
-                let hunk = &patch.hunks[h];
-                let y = top.y + row_h * n as f32;
-                let rect = egui::Rect::from_min_size(pos2(top.x, y), vec2(width, row_h));
+        let Some(line) = line else {
+            let (fill, stripe, fg) = Row::tones(p, '@');
+            paint(
+                painter,
+                p,
+                rect,
+                scrolled,
+                wrap,
+                &Row {
+                    old: None,
+                    new: None,
+                    sign: ' ',
+                    text: &header(h),
+                    fill,
+                    stripe,
+                    fg,
+                },
+                &font,
+            );
 
-                let Some(line) = line else {
-                    let (fill, stripe, fg) = Row::tones(p, '@');
-                    paint(
-                        &painter,
-                        p,
-                        rect,
-                        &Row {
-                            old: None,
-                            new: None,
-                            sign: ' ',
-                            text: &format!(
-                                "@@ -{} +{} @@{}",
-                                hunk.old_start, hunk.new_start, hunk.section
-                            ),
-                            fill,
-                            stripe,
-                            fg,
-                        },
-                        &font,
-                    );
-
-                    // Placed over the painted row rather than laid out beside
-                    // it: the rows are painted in one pass to keep scrolling a
-                    // long diff cheap, and a widget still needs a rectangle.
-                    let at = egui::Rect::from_min_size(
-                        pos2(Columns::of(rect).right - BUTTON_W, y),
-                        vec2(BUTTON_W, row_h),
-                    );
-                    // Once lines are being picked out, a whole-hunk button
-                    // beside them would be ambiguous about which it acts on.
-                    let label = if picked.is_empty() {
-                        verb.to_owned()
-                    } else {
-                        format!("{verb} {}", picked.len())
-                    };
-                    if ui
-                        .put(
-                            at,
-                            egui::Button::new(RichText::new(label).font(style::ui(text::FS_11)))
-                                .frame(true),
-                        )
-                        .on_hover_text(if picked.is_empty() {
-                            "Only this hunk".to_owned()
-                        } else {
-                            format!("Only the {} selected lines", picked.len())
-                        })
-                        .clicked()
-                        && !busy
-                    {
-                        clicked = Some(if picked.is_empty() {
-                            Clicked::Hunk(h)
-                        } else {
-                            Clicked::Selection
-                        });
-                    }
-                    continue;
-                };
-
-                let at = line;
-                let line = &hunk.lines[at];
-                let sign = match line.kind {
-                    PatchLineKind::Added => '+',
-                    PatchLineKind::Removed => '-',
-                    PatchLineKind::NoNewline => '\\',
-                    PatchLineKind::Context => ' ',
-                };
-                let (fill, stripe, fg) = Row::tones(p, sign);
-                paint(
-                    &painter,
-                    p,
-                    rect,
-                    &Row {
-                        old: line.old,
-                        new: line.new,
-                        sign,
-                        text: &line.text,
-                        fill,
-                        stripe,
-                        fg,
-                    },
-                    &font,
-                );
-
-                // A hunk that cannot be divided is offered whole or not at all,
-                // so its lines are not worth clicking.
-                if !line.is_change() || !hunk.divisible() {
-                    continue;
-                }
-
-                let hit = ui.interact(rect, egui::Id::new((id, h, at)), Sense::click());
-                if picked.has(h, at) {
-                    // A tick in the margin, left of the line numbers: the row is
-                    // already tinted by what it does to the file, so another
-                    // fill would say two things at once.
-                    painter.text(
-                        pos2(Columns::of(rect).tick, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "✔",
-                        font.clone(),
-                        p.accent,
-                    );
-                    painter.rect_stroke(
-                        rect,
-                        0,
-                        egui::Stroke::new(1.0, p.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                } else if hit.hovered() {
-                    painter.text(
-                        pos2(Columns::of(rect).tick, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "✔",
-                        font.clone(),
-                        p.fg_muted,
-                    );
-                }
-                if hit.clicked() && !busy {
-                    clicked = Some(Clicked::Line { hunk: h, line: at });
-                }
+            // Placed over the painted row rather than laid out beside it: the
+            // rows are painted in one pass to keep scrolling a long diff cheap,
+            // and a widget still needs a rectangle. Held at the right of what is
+            // on screen, so it does not scroll away with the code.
+            let at = egui::Rect::from_min_size(
+                pos2(Columns::of(rect).right - BUTTON_W, y),
+                vec2(BUTTON_W, row_h),
+            );
+            // Once lines are being picked out, a whole-hunk button beside them
+            // would be ambiguous about which it acts on.
+            let label = if picked.is_empty() {
+                verb.to_owned()
+            } else {
+                format!("{verb} {}", picked.len())
+            };
+            if ui
+                .put(
+                    at,
+                    egui::Button::new(RichText::new(label).font(style::ui(text::FS_11)))
+                        .frame(true),
+                )
+                .on_hover_text(if picked.is_empty() {
+                    "Only this hunk".to_owned()
+                } else {
+                    format!("Only the {} selected lines", picked.len())
+                })
+                .clicked()
+                && !busy
+            {
+                clicked = Some(if picked.is_empty() {
+                    Clicked::Hunk(h)
+                } else {
+                    Clicked::Selection
+                });
             }
-        });
+            return;
+        };
+
+        let at = line;
+        let line = &hunk.lines[at];
+        let sign = match line.kind {
+            PatchLineKind::Added => '+',
+            PatchLineKind::Removed => '-',
+            PatchLineKind::NoNewline => '\\',
+            PatchLineKind::Context => ' ',
+        };
+        let (fill, stripe, fg) = Row::tones(p, sign);
+        paint(
+            painter,
+            p,
+            rect,
+            scrolled,
+            wrap,
+            &Row {
+                old: line.old,
+                new: line.new,
+                sign,
+                text: &line.text,
+                fill,
+                stripe,
+                fg,
+            },
+            &font,
+        );
+
+        // A hunk that cannot be divided is offered whole or not at all, so its
+        // lines are not worth clicking.
+        if !line.is_change() || !hunk.divisible() {
+            return;
+        }
+
+        let hit = ui.interact(rect, egui::Id::new((id, h, at)), Sense::click());
+        // On the first row of a wrapped line, beside its numbers.
+        let tick = pos2(Columns::of(rect).tick, y + row_h / 2.0);
+        if picked.has(h, at) {
+            // A tick in the margin, left of the line numbers: the row is
+            // already tinted by what it does to the file, so another fill would
+            // say two things at once.
+            painter.text(tick, egui::Align2::LEFT_CENTER, "✔", font.clone(), p.accent);
+            painter.rect_stroke(
+                rect,
+                0,
+                egui::Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if hit.hovered() {
+            painter.text(
+                tick,
+                egui::Align2::LEFT_CENTER,
+                "✔",
+                font.clone(),
+                p.fg_muted,
+            );
+        }
+        if hit.clicked() && !busy {
+            clicked = Some(Clicked::Line { hunk: h, line: at });
+        }
+    });
 
     clicked
 }

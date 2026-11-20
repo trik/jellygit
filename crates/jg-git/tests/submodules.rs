@@ -138,24 +138,49 @@ fn a_submodule_that_has_never_been_cloned_is_still_listed() {
 /// Collapsed to a plain `M`, this reads as "the pointer moved" — and committing
 /// that records a commit that exists only on this disk.
 #[test]
-fn the_status_says_a_submodule_is_a_submodule_and_what_is_going_on_inside_it() {
+fn a_submodules_state_says_what_is_going_on_inside_it() {
     let (app, _upstream) = with_a_submodule();
     let inside = app.path().join("vendor/lib");
     std::fs::write(inside.join("lib one.txt"), "edited").unwrap();
     std::fs::write(inside.join("untracked.txt"), "new").unwrap();
 
-    let status = app.repo().status().expect("status");
-    let entry = status
-        .entries
-        .iter()
-        .find(|e| e.path == "vendor/lib")
-        .expect("the submodule is in the status");
+    let states = app
+        .repo()
+        .submodule_states(&["vendor/lib".to_owned()])
+        .expect("states");
+    let sub = states
+        .get("vendor/lib")
+        .expect("it has something to report");
 
-    let sub = entry.submodule.expect("marked as a submodule");
     assert!(sub.modified, "tracked content inside it was edited");
     assert!(sub.untracked, "and there is an untracked file in there");
     assert!(!sub.commit_changed, "but the pointer has not moved");
     assert!(sub.dirty());
+}
+
+/// The status is this repository's own files: a submodule, however busy, is
+/// another repository, and its state is asked for on its own.
+#[test]
+fn the_status_leaves_submodules_out() {
+    let (app, _upstream) = with_a_submodule();
+    std::fs::write(app.path().join("vendor/lib/lib one.txt"), "edited").unwrap();
+
+    let status = app.repo().status().expect("status");
+
+    assert!(
+        status.entries.iter().all(|e| e.path != "vendor/lib"),
+        "{:?}",
+        status.entries
+    );
+}
+
+/// Nothing asked, nothing run: an unlimited status would be the whole tree.
+#[test]
+fn no_submodules_asked_about_is_no_states() {
+    let (app, _upstream) = with_a_submodule();
+    std::fs::write(app.path().join("vendor/lib/lib one.txt"), "edited").unwrap();
+
+    assert!(app.repo().submodule_states(&[]).expect("states").is_empty());
 }
 
 #[test]

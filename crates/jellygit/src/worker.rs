@@ -5,7 +5,7 @@
 //! a large diff costs latency in the pane that asked for it and nothing else —
 //! the window keeps redrawing and scrolling throughout.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,6 +272,10 @@ pub enum Request {
     /// view the user just clicked, so it re-reads at once rather than waiting
     /// for the next refresh.
     Scope(Scope),
+    /// Look inside the submodules for changes of their own. Separate from
+    /// [`Request::Status`], and asked for after it: a git run inside every
+    /// submodule is slow, and the working tree must not wait on it.
+    Submodules,
     /// Keep these refs (by full name) out of the history. Re-reads at once,
     /// as a change of scope does.
     Hidden(BTreeSet<String>),
@@ -433,6 +437,9 @@ pub enum Reply {
     /// What operation, if any, the repository is stopped in the middle of.
     InProgress(Option<Box<InProgress>>),
     Stashes(Vec<Stash>),
+    /// What is going on inside each submodule, for the sidebar. Its own reply
+    /// because it is its own request: see [`Request::Submodules`].
+    Submodules(HashMap<String, jg_git::Submodule>),
     Conflict {
         path: String,
         file: Option<Box<ConflictFile>>,
@@ -507,12 +514,17 @@ impl Worker {
                     // The text the walk left out, and how far through reading
                     // it we are.
                     let mut history = History::default();
+                    // What has queued up behind the request being served. See
+                    // `fold`.
+                    let mut backlog: VecDeque<Request> = VecDeque::new();
 
                     loop {
                         // With text still to read, an empty channel is not a
                         // reason to sleep — it is the chance to read some. With
                         // nothing left, block, so an idle worker costs nothing.
-                        let request = if history.fill.is_done() {
+                        let request = if let Some(request) = backlog.pop_front() {
+                            request
+                        } else if history.fill.is_done() {
                             match requests.recv() {
                                 Ok(request) => request,
                                 Err(_) => break,
@@ -584,6 +596,18 @@ impl Worker {
                                 continue;
                             }
                             request => request,
+                        };
+
+                        // Everything else that is waiting is taken now, so that
+                        // the refreshes in it can be folded into one before any
+                        // of them runs.
+                        backlog.push_front(request);
+                        while let Ok(more) = requests.try_recv() {
+                            backlog.push_back(more);
+                        }
+                        fold(&mut backlog);
+                        let Some(request) = backlog.pop_front() else {
+                            continue;
                         };
 
                         let mut out: Vec<Reply> = Vec::new();
@@ -715,6 +739,21 @@ fn handle(
             Err(e) => out.push(Reply::Failed(e.to_string())),
         },
         Request::Status => refresh(repo, out),
+        Request::Submodules => {
+            // Cloned ones only: an uncloned submodule is an empty directory,
+            // with nothing inside it to have changed.
+            let paths: Vec<String> = repo
+                .submodules()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.cloned)
+                .map(|s| s.path)
+                .collect();
+            match repo.submodule_states(&paths) {
+                Ok(states) => out.push(Reply::Submodules(states)),
+                Err(e) => out.push(Reply::Failed(e.to_string())),
+            }
+        }
         Request::Conflict(path) => match repo.conflict(&path) {
             Ok(file) => out.push(Reply::Conflict {
                 path,
@@ -783,6 +822,30 @@ impl Write {
                 | Write::StashApply { .. }
                 | Write::StashDrop { .. }
         )
+    }
+}
+
+/// Keep only the last of each refresh waiting in `queue`.
+///
+/// A status or a history read takes what is on disk when it runs, so one run
+/// late in the queue covers every earlier copy of it. Left alone they do not
+/// fold: on a repository where a status takes seconds, a few bursts of file
+/// events stack up refreshes faster than they run, and a request the user is
+/// waiting on — the diff of the file just clicked — sat behind all of them.
+fn fold(queue: &mut VecDeque<Request>) {
+    for is in [
+        (|r: &Request| matches!(r, Request::Status)) as fn(&Request) -> bool,
+        |r: &Request| matches!(r, Request::Reload),
+        |r: &Request| matches!(r, Request::Submodules),
+    ] {
+        if let Some(last) = queue.iter().rposition(is) {
+            let mut at = 0;
+            queue.retain(|r| {
+                let keep = !is(r) || at == last;
+                at += 1;
+                keep
+            });
+        }
     }
 }
 
@@ -1313,6 +1376,133 @@ mod tests {
             matches!(out.last(), Some(Reply::Failed(_))),
             "the failure must be the last word, after the reload"
         );
+    }
+
+    /// Each file's patch is that file's: picking another file in the Changes
+    /// list must show what changed there, not what changed in the first.
+    #[test]
+    fn each_file_gets_its_own_patch() {
+        let dir = std::env::temp_dir().join(format!("jg-worker-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("run git")
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(
+            dir.join("a.txt"),
+            "a
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.txt"),
+            "b
+",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "one"]);
+        std::fs::write(
+            dir.join("a.txt"),
+            "a changed
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.txt"),
+            "b changed
+",
+        )
+        .unwrap();
+
+        let mut open = None;
+        let mut history = History::default();
+        let mut out = Vec::new();
+        let mut send = |request, out: &mut Vec<Reply>| {
+            handle(
+                request,
+                &mut open,
+                &mut history,
+                Options::default(),
+                HISTORY_LIMIT,
+                &mut View::default(),
+                out,
+            );
+        };
+        send(Request::Open(dir.clone()), &mut out);
+
+        let mut said = Vec::new();
+        for path in ["a.txt", "b.txt"] {
+            out.clear();
+            send(
+                Request::WorkPatch {
+                    path: path.into(),
+                    staged: false,
+                },
+                &mut out,
+            );
+            match out.as_slice() {
+                [
+                    Reply::WorkPatch {
+                        path: got, patch, ..
+                    },
+                ] => {
+                    assert_eq!(got, path);
+                    said.push(
+                        patch.hunks[0]
+                            .lines
+                            .iter()
+                            .map(|l| l.text.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                _ => panic!("no patch for {path}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(said[0].contains(&"a changed".to_owned()), "{said:?}");
+        assert!(said[1].contains(&"b changed".to_owned()), "{said:?}");
+    }
+
+    #[test]
+    fn repeated_refreshes_fold_into_the_last_of_each() {
+        let mut queue = VecDeque::from([
+            Request::Status,
+            Request::Reload,
+            Request::WorkPatch {
+                path: "a".into(),
+                staged: false,
+            },
+            Request::Status,
+            Request::Status,
+            Request::Reload,
+            Request::Fill { from: 3 },
+        ]);
+
+        fold(&mut queue);
+
+        let shape: Vec<&str> = queue
+            .iter()
+            .map(|r| match r {
+                Request::Status => "status",
+                Request::Reload => "reload",
+                Request::WorkPatch { .. } => "patch",
+                Request::Fill { .. } => "fill",
+                _ => "other",
+            })
+            .collect();
+        // The patch the user asked for now runs before any refresh does.
+        assert_eq!(shape, ["patch", "status", "reload", "fill"]);
     }
 
     #[test]

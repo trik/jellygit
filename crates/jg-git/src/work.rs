@@ -291,7 +291,12 @@ impl Repo {
         Ok(parse_status(&self.git_bytes(&self.status_args())?))
     }
 
-    fn status_args(&self) -> [&'static str; 6] {
+    /// `--ignore-submodules=all`: the status is this repository's own files.
+    /// A submodule is another repository, and finding out whether one is dirty
+    /// is a git run inside it — on a repository with a dozen, most of what a
+    /// refresh cost. Their state is [`Repo::submodule_states`], asked for
+    /// separately so that it never holds up the working tree.
+    fn status_args(&self) -> [&'static str; 7] {
         let untracked = if self.options().untracked_all {
             "--untracked-files=all"
         } else {
@@ -304,7 +309,33 @@ impl Repo {
             "-z",
             untracked,
             "--renames",
+            "--ignore-submodules=all",
         ]
+    }
+
+    /// What is going on inside each submodule at `paths`: whether its pointer
+    /// moved, and whether it has changes of its own. Submodules with nothing
+    /// to report are left out.
+    ///
+    /// A status limited to those paths, so git looks inside them and nowhere
+    /// else. Empty `paths` asks nothing — an unlimited status would be the
+    /// whole working tree.
+    pub fn submodule_states(&self, paths: &[String]) -> Result<HashMap<String, Submodule>, Error> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args = vec![
+            "--no-optional-locks".to_owned(),
+            "status".to_owned(),
+            "--porcelain=v2".to_owned(),
+            "-z".to_owned(),
+            "--".to_owned(),
+        ];
+        args.extend(paths.iter().map(pathspec));
+        Ok(parse_status(&self.git_bytes(&args)?)
+            .into_iter()
+            .filter_map(|e| Some((e.path, e.submodule?)))
+            .collect())
     }
 
     /// Fill in each entry's line counts.
@@ -1087,6 +1118,11 @@ impl Running {
 
 /// `git diff --numstat`, staged or not. `--no-optional-locks` because it runs
 /// alongside the status, and neither should take the index lock to tidy it.
+///
+/// `--ignore-submodules=all` because a submodule's count is never shown — the
+/// row says *submodule* instead — and finding out whether one is dirty means a
+/// git run inside every submodule. On a repository with a dozen of them that
+/// was most of the time a refresh took.
 fn numstat_args(cached: bool) -> Vec<&'static str> {
     let mut args = vec![
         "--no-optional-locks",
@@ -1096,6 +1132,7 @@ fn numstat_args(cached: bool) -> Vec<&'static str> {
         "--numstat",
         "-z",
         "--find-renames",
+        "--ignore-submodules=all",
     ];
     if cached {
         args.push("--cached");

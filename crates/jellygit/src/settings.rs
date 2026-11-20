@@ -218,6 +218,10 @@ pub struct Settings {
     /// a per-directory cost on Linux and a very large working tree can exhaust
     /// what the kernel will allow.
     pub watch_files: bool,
+    /// Whether long lines in a diff wrap, or scroll sideways. Off by default:
+    /// a wrapped line reads as two, which is the wrong first impression of a
+    /// diff, and the numbers stay put while the code scrolls.
+    pub diff_wrap: bool,
     /// Which sections of the refs sidebar are folded away.
     pub collapsed: Collapsed,
     /// The choices the repository layer is read with.
@@ -236,6 +240,7 @@ impl Default for Settings {
             pull_asks: true,
             initial_branch: "main".to_owned(),
             watch_files: true,
+            diff_wrap: false,
             collapsed: Collapsed::default(),
             options: Options::default(),
         }
@@ -314,6 +319,7 @@ impl Settings {
                 // empty one, which means "let git decide".
                 "initial-branch" => out.initial_branch = value.to_owned(),
                 "watch-files" => set(&mut out.watch_files, value),
+                "diff-wrap" => set(&mut out.diff_wrap, value),
                 // Not `set` either: this is a list of names, and an empty one
                 // — nothing folded — is a legal value rather than a failure.
                 "collapsed" => out.collapsed = Collapsed::parse(value),
@@ -359,6 +365,7 @@ impl Settings {
              pull-asks = {}\n\
              initial-branch = {}\n\
              watch-files = {}\n\
+             diff-wrap = {}\n\
              collapsed = {}\n\
              fetch-prunes = {}\n\
              untracked-files-all = {}\n\
@@ -370,6 +377,7 @@ impl Settings {
             self.pull_asks,
             self.initial_branch,
             self.watch_files,
+            self.diff_wrap,
             self.collapsed.render(),
             o.fetch_prunes,
             o.untracked_all,
@@ -408,6 +416,7 @@ mod tests {
             pull_asks: false,
             initial_branch: "trunk".to_owned(),
             watch_files: false,
+            diff_wrap: true,
             collapsed: Collapsed::parse("branches,submodules"),
             options: Options {
                 diff_context: 6,
