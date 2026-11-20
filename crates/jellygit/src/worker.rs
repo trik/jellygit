@@ -805,18 +805,18 @@ fn readable(target: &str) -> String {
 /// knowing whether it came from a merge or a rebase, and fetching them apart
 /// would let them disagree.
 fn refresh(repo: &Repo, out: &mut Vec<Reply>) {
-    match repo.status() {
-        Ok(status) => out.push(Reply::Status(status)),
+    // The stashes along with the status, and read in the same breath: a stash
+    // push empties the working tree and a pop fills it, so the two are never
+    // independently out of date.
+    match repo.status_and_stashes() {
+        Ok((status, stashes)) => {
+            out.push(Reply::Status(status));
+            out.push(Reply::Stashes(stashes));
+        }
         Err(e) => out.push(Reply::Failed(e.to_string())),
     }
     match repo.in_progress() {
         Ok(state) => out.push(Reply::InProgress(state.map(Box::new))),
-        Err(e) => out.push(Reply::Failed(e.to_string())),
-    }
-    // Along with the rest: a stash push empties the working tree and a pop
-    // fills it, so the two are never independently out of date.
-    match repo.stashes() {
-        Ok(stashes) => out.push(Reply::Stashes(stashes)),
         Err(e) => out.push(Reply::Failed(e.to_string())),
     }
 }

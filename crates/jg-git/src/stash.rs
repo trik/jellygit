@@ -28,29 +28,43 @@ pub enum Applied {
     Conflicted,
 }
 
+/// The stash list, as git is asked for it. `%gs` is the reflog subject, which
+/// is what `git stash list` shows; NUL between records so a message containing
+/// a newline cannot be read as two entries.
+pub(crate) const LIST: [&str; 4] = ["stash", "list", "-z", "--format=%gs%x1f%ct"];
+
+/// Read what [`LIST`] printed.
+pub(crate) fn parse(out: &str) -> Vec<Stash> {
+    out.split('\0')
+        .filter(|record| !record.is_empty())
+        .enumerate()
+        .map(|(index, record)| {
+            let (subject, time) = record.split_once('\x1f').unwrap_or((record, ""));
+            let (branch, message) = split_subject(subject);
+            Stash {
+                index,
+                message,
+                branch,
+                time: time.trim().parse().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
 impl Repo {
     /// Every stash, newest first.
     pub fn stashes(&self) -> Result<Vec<Stash>, Error> {
-        // `%gs` is the reflog subject, which is what `git stash list` shows.
-        // NUL between records so a message containing a newline cannot be read
-        // as two entries.
-        let out = self.git(&["stash", "list", "-z", "--format=%gs%x1f%ct"])?;
+        Ok(parse(&self.git(&LIST)?))
+    }
 
-        Ok(out
-            .split('\0')
-            .filter(|record| !record.is_empty())
-            .enumerate()
-            .map(|(index, record)| {
-                let (subject, time) = record.split_once('\x1f').unwrap_or((record, ""));
-                let (branch, message) = split_subject(subject);
-                Stash {
-                    index,
-                    message,
-                    branch,
-                    time: time.trim().parse().unwrap_or_default(),
-                }
-            })
-            .collect())
+    /// The newest stash, read in-process: no git run to start just to see
+    /// whether one push added an entry.
+    fn stash_tip(&self) -> Result<Option<gix::ObjectId>, Error> {
+        let found = self
+            .inner
+            .try_find_reference("refs/stash")
+            .map_err(|e| Error::Refs(e.to_string()))?;
+        Ok(found.and_then(|r| r.target().try_id().map(ToOwned::to_owned)))
     }
 
     /// Put the working tree aside. `false` if there was nothing to put.
@@ -58,7 +72,7 @@ impl Repo {
     /// git exits successfully having done nothing on a clean tree, which would
     /// otherwise read as "your work is safely stashed" when there was no work.
     pub fn stash_push(&self, message: &str, untracked: bool) -> Result<bool, Error> {
-        let before = self.stashes()?.len();
+        let before = self.stash_tip()?;
 
         let mut args = vec!["stash".to_owned(), "push".to_owned(), "--quiet".to_owned()];
         if untracked {
@@ -71,7 +85,7 @@ impl Repo {
         }
         self.git(&args)?;
 
-        Ok(self.stashes()?.len() > before)
+        Ok(self.stash_tip()? != before)
     }
 
     /// Put a stash back. `pop` forgets the entry afterwards; otherwise it stays.

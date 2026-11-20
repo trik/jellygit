@@ -257,25 +257,54 @@ impl Repo {
         // file in it is what the refresh spends its time on, so it can be
         // turned off. `--no-optional-locks` keeps a background refresh from
         // fighting with a git command the user is running in a terminal.
+        //
+        // The status and the two line counts are three git runs that do not
+        // depend on each other, so they are started together and waited on
+        // after: starting a process is most of what each one costs on some
+        // machines, and paying that three times in a row was most of a
+        // refresh.
+        let status = self.spawn(&self.status_args())?;
+        let staged = self.spawn(&numstat_args(true))?;
+        let worktree = self.spawn(&numstat_args(false))?;
+
+        let mut entries = parse_status(&status.finish()?);
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let staged = parse_numstat(&String::from_utf8_lossy(&staged.finish()?));
+        let worktree = parse_numstat(&String::from_utf8_lossy(&worktree.finish()?));
+        self.count_lines(&mut entries, &staged, &worktree);
+
+        Ok(Status { entries })
+    }
+
+    /// [`Repo::status`] and [`Repo::stashes`] together, as a refresh wants
+    /// them, with the stash list's git run started alongside the status's.
+    pub fn status_and_stashes(&self) -> Result<(Status, Vec<crate::Stash>), Error> {
+        let stashes = self.spawn(&crate::stash::LIST)?;
+        let status = self.status()?;
+        let stashes = crate::stash::parse(&String::from_utf8_lossy(&stashes.finish()?));
+        Ok((status, stashes))
+    }
+
+    /// What is changed, without the line counts: which files, and how. Enough
+    /// to decide what to do with a path, at a third of the git runs.
+    fn entries(&self) -> Result<Vec<StatusEntry>, Error> {
+        Ok(parse_status(&self.git_bytes(&self.status_args())?))
+    }
+
+    fn status_args(&self) -> [&'static str; 6] {
         let untracked = if self.options().untracked_all {
             "--untracked-files=all"
         } else {
             "--untracked-files=normal"
         };
-        let out = self.git_bytes(&[
+        [
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",
             untracked,
             "--renames",
-        ])?;
-
-        let mut entries = parse_status(&out);
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        self.count_lines(&mut entries)?;
-
-        Ok(Status { entries })
+        ]
     }
 
     /// Fill in each entry's line counts.
@@ -285,10 +314,12 @@ impl Repo {
     /// will do. Untracked files are counted here instead, because `git diff`
     /// says nothing about a file it does not know — and a row with no count
     /// beside rows that have one reads as broken rather than as new.
-    fn count_lines(&self, entries: &mut [StatusEntry]) -> Result<(), Error> {
-        let staged = self.numstat(true)?;
-        let worktree = self.numstat(false)?;
-
+    fn count_lines(
+        &self,
+        entries: &mut [StatusEntry],
+        staged: &HashMap<String, Option<Lines>>,
+        worktree: &HashMap<String, Option<Lines>>,
+    ) {
         let untracked = entries
             .iter()
             .filter(|e| e.worktree == FileStatus::Untracked)
@@ -305,60 +336,6 @@ impl Repo {
                 worktree.get(&entry.path).copied().flatten()
             };
         }
-
-        Ok(())
-    }
-
-    /// Lines added and removed per path. The value is `None` for a file git
-    /// reported as binary, which `--numstat` writes as `-` on both counts.
-    fn numstat(&self, cached: bool) -> Result<HashMap<String, Option<Lines>>, Error> {
-        let mut args = vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--numstat",
-            "-z",
-            "--find-renames",
-        ];
-        if cached {
-            args.push("--cached");
-        }
-        let out = self.git(&args)?;
-
-        let mut counts = HashMap::new();
-        // `-z` writes `added\tremoved\tpath\0`, except for a rename, where the
-        // path is empty and the old and new names follow as their own records.
-        let mut fields = out.split('\0');
-        while let Some(head) = fields.next() {
-            let mut parts = head.splitn(3, '\t');
-            let (Some(added), Some(removed), Some(path)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                // The empty string after the final NUL, and nothing else.
-                continue;
-            };
-
-            let path = if path.is_empty() {
-                let _from = fields.next();
-                match fields.next() {
-                    Some(to) => to,
-                    None => continue,
-                }
-            } else {
-                path
-            };
-
-            counts.insert(
-                path.to_owned(),
-                match (added.parse(), removed.parse()) {
-                    (Ok(added), Ok(removed)) => Some(Lines { added, removed }),
-                    // `-\t-\t` — git calls it binary.
-                    _ => None,
-                },
-            );
-        }
-
-        Ok(counts)
     }
 
     /// A file git has never seen is entirely added, so its line count is its
@@ -439,13 +416,13 @@ impl Repo {
     /// This destroys work that is in no commit. Everything above it should ask
     /// first.
     pub fn discard(&self, paths: &[impl AsRef<str>]) -> Result<(), Error> {
-        let status = self.status()?;
+        let entries = self.entries()?;
         let born = self.head()?.target.is_some();
 
         let (mut untracked, mut added, mut tracked) = (Vec::new(), Vec::new(), Vec::new());
         for path in paths {
             let path = path.as_ref();
-            let entry = status.entries.iter().find(|e| e.path == path);
+            let entry = entries.iter().find(|e| e.path == path);
             match entry {
                 Some(e) if e.worktree == FileStatus::Untracked => untracked.push(path),
                 // A file that only exists in the index has nothing in `HEAD` to
@@ -1028,12 +1005,17 @@ impl Repo {
         }
     }
 
-    /// Run git and hand back everything it said, whether or not it succeeded.
-    fn output(
-        &self,
-        args: &[impl AsRef<str>],
-        input: Option<&[u8]>,
-    ) -> Result<std::process::Output, Error> {
+    /// Start git without waiting for it, for runs that do not depend on each
+    /// other. [`Running::finish`] waits and checks how it went.
+    pub(crate) fn spawn(&self, args: &[impl AsRef<str>]) -> Result<Running, Error> {
+        let child = self.command(args, false)?.spawn()?;
+        Ok(Running {
+            child,
+            args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
+        })
+    }
+
+    fn command(&self, args: &[impl AsRef<str>], piped_stdin: bool) -> Result<Command, Error> {
         let dir: &Path = self.workdir().ok_or(Error::Bare)?;
         let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
 
@@ -1045,12 +1027,23 @@ impl Repo {
             // a password blocks forever behind a prompt nobody can see;
             // credential *helpers* still run, so configured credentials work.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        Ok(command)
+    }
+
+    /// Run git and hand back everything it said, whether or not it succeeded.
+    fn output(
+        &self,
+        args: &[impl AsRef<str>],
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output, Error> {
+        let mut command = self.command(args, input.is_some())?;
 
         let out = match input {
             None => command.output()?,
@@ -1069,6 +1062,82 @@ impl Repo {
         };
         Ok(out)
     }
+}
+
+/// A git run started by [`Repo::spawn`].
+///
+/// Waiting on one while another is still writing is safe: a run whose output
+/// fills its pipe only pauses until its own turn to be read comes.
+pub(crate) struct Running {
+    child: std::process::Child,
+    args: Vec<String>,
+}
+
+impl Running {
+    /// Wait for it, and hand back its stdout if it succeeded.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, Error> {
+        let out = self.child.wait_with_output()?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(failure(&self.args, &out))
+        }
+    }
+}
+
+/// `git diff --numstat`, staged or not. `--no-optional-locks` because it runs
+/// alongside the status, and neither should take the index lock to tidy it.
+fn numstat_args(cached: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--numstat",
+        "-z",
+        "--find-renames",
+    ];
+    if cached {
+        args.push("--cached");
+    }
+    args
+}
+
+/// Lines added and removed per path, from `--numstat -z`. The value is `None`
+/// for a file git reported as binary, which it writes as `-` on both counts.
+fn parse_numstat(out: &str) -> HashMap<String, Option<Lines>> {
+    let mut counts = HashMap::new();
+    // `-z` writes `added\tremoved\tpath\0`, except for a rename, where the
+    // path is empty and the old and new names follow as their own records.
+    let mut fields = out.split('\0');
+    while let Some(head) = fields.next() {
+        let mut parts = head.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            // The empty string after the final NUL, and nothing else.
+            continue;
+        };
+
+        let path = if path.is_empty() {
+            let _from = fields.next();
+            match fields.next() {
+                Some(to) => to,
+                None => continue,
+            }
+        } else {
+            path
+        };
+
+        counts.insert(
+            path.to_owned(),
+            match (added.parse(), removed.parse()) {
+                (Ok(added), Ok(removed)) => Some(Lines { added, removed }),
+                // `-\t-\t` — git calls it binary.
+                _ => None,
+            },
+        );
+    }
+    counts
 }
 
 /// The error for a git command that exited unsuccessfully.
