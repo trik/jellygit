@@ -291,11 +291,13 @@ impl Repo {
         Ok(parse_status(&self.git_bytes(&self.status_args())?))
     }
 
-    /// `--ignore-submodules=all`: the status is this repository's own files.
-    /// A submodule is another repository, and finding out whether one is dirty
-    /// is a git run inside it — on a repository with a dozen, most of what a
-    /// refresh cost. Their state is [`Repo::submodule_states`], asked for
-    /// separately so that it never holds up the working tree.
+    /// `--ignore-submodules=dirty`: the status is this repository's own
+    /// changes. A submodule whose pointer moved is one of them — it is the
+    /// change a commit here records — but whether one has edits *inside* it is
+    /// its own business, and finding out is a git run inside every submodule:
+    /// on a repository with a dozen, most of what a refresh cost. That state
+    /// is [`Repo::submodule_states`], asked for separately so that it never
+    /// holds up the working tree.
     fn status_args(&self) -> [&'static str; 7] {
         let untracked = if self.options().untracked_all {
             "--untracked-files=all"
@@ -309,7 +311,7 @@ impl Repo {
             "-z",
             untracked,
             "--renames",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
         ]
     }
 
@@ -567,6 +569,104 @@ impl Repo {
         self.git(&args)?;
 
         self.rev_parse("HEAD")
+    }
+
+    /// Give `id` a new message, keeping everything else about it: its tree,
+    /// its parents, its author and when it was written.
+    ///
+    /// Only for a commit on the checked-out branch — `HEAD` or behind it —
+    /// because what moves is that branch. The new commit is written with
+    /// `commit-tree`, so nothing is checked out and the working tree is not
+    /// touched. `HEAD` itself then just moves; anything older has the commits
+    /// after it replayed on top. Those carry the same trees they had, so the
+    /// replay has nothing to collide over, and `--autostash` keeps work in
+    /// progress out of its way. Should it stop all the same, it says so as any
+    /// other replay does.
+    pub fn reword(&self, id: ObjectId, summary: &str, body: &str) -> Result<Integrated, Error> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(Error::EmptySummary);
+        }
+        let head = self.head()?.target.ok_or(Error::NotOnBranch)?;
+        let old = id.to_string();
+        if id != head
+            && !self
+                .output(&["merge-base", "--is-ancestor", old.as_str(), "HEAD"], None)?
+                .status
+                .success()
+        {
+            return Err(Error::NotOnBranch);
+        }
+
+        // `%ad` with `--date=raw` is the seconds and the zone, which is exactly
+        // what `GIT_AUTHOR_DATE` takes back.
+        let author = self.git(&[
+            "log",
+            "-1",
+            "--format=%an%x00%ae%x00%ad",
+            "--date=raw",
+            &old,
+        ])?;
+        let mut fields = author.trim_end_matches(['\r', '\n']).split('\0');
+        let (Some(name), Some(email), Some(date)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(Error::Parse(format!(
+                "the author of {old} read as {author:?}"
+            )));
+        };
+
+        let tree = self.git(&["rev-parse", &format!("{old}^{{tree}}")])?;
+        let parents: Vec<String> = self
+            .inner
+            .find_commit(id)
+            .map_err(|e| Error::Walk(e.to_string()))?
+            .parent_ids()
+            .map(|p| p.to_string())
+            .collect();
+
+        let mut message = summary.to_owned();
+        let body = body.trim();
+        if !body.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(body);
+        }
+        let mut args = vec!["commit-tree".to_owned(), tree.trim().to_owned()];
+        for parent in &parents {
+            args.push("-p".to_owned());
+            args.push(parent.clone());
+        }
+        args.push("-m".to_owned());
+        args.push(message);
+        let out = self
+            .command(&args, false)?
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", date)
+            .output()?;
+        if !out.status.success() {
+            return Err(failure(&args, &out));
+        }
+        let new = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+
+        if id == head {
+            // Through `HEAD`, so the branch it is on moves with it; and only
+            // from `old`, so a commit made meanwhile is not thrown away.
+            self.git(&["update-ref", "-m", "reword", "HEAD", &new, &old])?;
+            return Ok(Integrated::Done);
+        }
+        let args: Vec<String> = [
+            "rebase",
+            "--quiet",
+            "--rebase-merges",
+            "--autostash",
+            "--onto",
+            &new,
+            &old,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        self.stoppable(&args)
     }
 
     /// Create a branch at `start`, or at `HEAD`. It is not checked out.

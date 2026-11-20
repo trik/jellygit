@@ -18,8 +18,8 @@ mod stash;
 mod work;
 pub use clone::{Progress, clone, destination, init};
 pub use conflict::{
-    Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region, Take,
-    conflict_starts, parse as parse_conflicts,
+    Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region,
+    SubmoduleConflict, Take, conflict_starts, parse as parse_conflicts,
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use stash::{Applied, Stash};
@@ -62,6 +62,8 @@ pub enum Error {
     EmptySummary,
     #[error("there is no commit to amend")]
     NothingToAmend,
+    #[error("only a commit on the checked-out branch can be reworded")]
+    NotOnBranch,
     #[error("nothing is in progress")]
     NothingInProgress,
     #[error("{0} is not a conflicted text file")]
@@ -822,10 +824,26 @@ impl Repo {
     }
 
     /// Contents of `path` in `tree`, or `None` if it is absent.
+    ///
+    /// A submodule is a pointer to a commit in *another* repository, so there
+    /// is nothing here to read for it — asking the object database is what
+    /// left a commit that moved one stuck on "could not be found". It reads as
+    /// git's own diffs write it, `Subproject commit <id>`, which is what makes
+    /// moving one show as the one line that changed.
     fn blob_at(&self, tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>, Error> {
         let Ok(Some(entry)) = tree.clone().peel_to_entry_by_path(path) else {
             return Ok(None);
         };
+        if entry.mode().is_commit() {
+            return Ok(Some(
+                format!(
+                    "Subproject commit {}
+",
+                    entry.object_id()
+                )
+                .into_bytes(),
+            ));
+        }
         let object = entry.object().map_err(|e| Error::Diff(e.to_string()))?;
         if object.kind != gix::object::Kind::Blob {
             return Ok(None);

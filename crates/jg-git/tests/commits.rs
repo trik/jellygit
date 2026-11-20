@@ -267,3 +267,140 @@ fn tags(repo: &jg_git::Repo) -> Vec<(String, ObjectId)> {
         .map(|r| (r.name, r.target))
         .collect()
 }
+
+/// Every commit's subject on the checked-out branch, newest first.
+fn subjects(f: &Fixture) -> Vec<String> {
+    f.git(&["log", "--format=%s"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn rewording_head_changes_only_its_message() {
+    let f = Fixture::empty();
+    f.commit("one");
+    f.git(&[
+        "commit",
+        "--quiet",
+        "--amend",
+        "--allow-empty",
+        "--date=2001-02-03T04:05:06+0100",
+        "-m",
+        "two",
+    ]);
+    let old = f.git(&["rev-parse", "HEAD"]);
+    // Work in progress, which a reword must not touch.
+    f.write("one.txt", "edited");
+
+    let out = f
+        .repo()
+        .reword(id(&old), "two, better", "with a body")
+        .expect("reword");
+
+    assert_eq!(out, Integrated::Done);
+    assert_eq!(
+        f.git(&["log", "-1", "--format=%B"]).trim(),
+        "two, better\n\nwith a body"
+    );
+    for what in ["%T", "%an %ae %ad"] {
+        assert_eq!(
+            f.git(&["log", "-1", &format!("--format={what}"), "HEAD"]),
+            f.git(&["log", "-1", &format!("--format={what}"), &old]),
+            "{what} must be what it was"
+        );
+    }
+    assert_eq!(
+        f.read("one.txt"),
+        "edited",
+        "the working tree is left alone"
+    );
+    assert_eq!(
+        f.git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main",
+        "still on the branch"
+    );
+}
+
+#[test]
+fn rewording_an_older_commit_replays_the_ones_after_it() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let middle = f.commit("two");
+    f.commit("three");
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    f.write("one.txt", "work in progress");
+
+    let out = f
+        .repo()
+        .reword(id(&middle), "two, better", "")
+        .expect("reword");
+
+    assert_eq!(out, Integrated::Done);
+    assert_eq!(subjects(&f), ["three", "two, better", "one"]);
+    assert_eq!(
+        f.git(&["rev-parse", "HEAD^{tree}"]),
+        tree,
+        "the files are as they were"
+    );
+    assert_eq!(
+        f.read("one.txt"),
+        "work in progress",
+        "stashed and put back"
+    );
+    assert_eq!(f.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+}
+
+#[test]
+fn rewording_below_a_merge_keeps_the_merge() {
+    let f = Fixture::empty();
+    let base = f.commit("base");
+    f.git(&["checkout", "--quiet", "-b", "side"]);
+    f.commit("on side");
+    f.git(&["checkout", "--quiet", "main"]);
+    f.commit("on main");
+    f.git(&["merge", "--quiet", "--no-ff", "-m", "merge side", "side"]);
+
+    f.repo()
+        .reword(id(&base), "base, better", "")
+        .expect("reword");
+
+    assert_eq!(
+        f.git(&["log", "-1", "--format=%P"]).split(' ').count(),
+        2,
+        "the merge is still a merge"
+    );
+    assert!(subjects(&f).contains(&"base, better".to_owned()));
+    assert!(!subjects(&f).contains(&"base".to_owned()));
+}
+
+#[test]
+fn a_commit_on_another_branch_cannot_be_reworded() {
+    let f = Fixture::empty();
+    f.commit("one");
+    f.git(&["checkout", "--quiet", "-b", "side"]);
+    let elsewhere = f.commit("only on side");
+    f.git(&["checkout", "--quiet", "main"]);
+
+    let refused = f.repo().reword(id(&elsewhere), "new", "");
+
+    assert!(
+        matches!(refused, Err(jg_git::Error::NotOnBranch)),
+        "{refused:?}"
+    );
+    assert_eq!(f.git(&["log", "-1", "--format=%s", "side"]), "only on side");
+}
+
+#[test]
+fn a_reword_needs_a_summary() {
+    let f = Fixture::empty();
+    let head = f.commit("one");
+
+    let refused = f.repo().reword(id(&head), "   ", "a body");
+
+    assert!(
+        matches!(refused, Err(jg_git::Error::EmptySummary)),
+        "{refused:?}"
+    );
+    assert_eq!(subjects(&f), ["one"]);
+}

@@ -158,10 +158,10 @@ fn a_submodules_state_says_what_is_going_on_inside_it() {
     assert!(sub.dirty());
 }
 
-/// The status is this repository's own files: a submodule, however busy, is
-/// another repository, and its state is asked for on its own.
+/// The status is this repository's own changes: what is going on inside a
+/// submodule is its own business, and is asked for on its own.
 #[test]
-fn the_status_leaves_submodules_out() {
+fn the_status_leaves_out_what_is_inside_a_submodule() {
     let (app, _upstream) = with_a_submodule();
     std::fs::write(app.path().join("vendor/lib/lib one.txt"), "edited").unwrap();
 
@@ -171,6 +171,65 @@ fn the_status_leaves_submodules_out() {
         status.entries.iter().all(|e| e.path != "vendor/lib"),
         "{:?}",
         status.entries
+    );
+}
+
+/// A submodule moved to another commit is a change *here*: it is what a commit
+/// in this repository records, and it has to be there to be staged.
+#[test]
+fn the_status_has_a_submodule_whose_pointer_moved() {
+    let (app, _upstream) = with_a_submodule();
+    let inside = app.path().join("vendor/lib");
+    std::fs::write(inside.join("lib two.txt"), "two").unwrap();
+    for args in [&["add", "."][..], &["commit", "--quiet", "-m", "lib two"]] {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(&inside)
+            .status()
+            .expect("run git")
+            .success();
+        assert!(ok);
+    }
+
+    let status = app.repo().status().expect("status");
+    let entry = status
+        .entries
+        .iter()
+        .find(|e| e.path == "vendor/lib")
+        .expect("the moved submodule");
+
+    assert!(
+        entry
+            .submodule
+            .expect("marked as a submodule")
+            .commit_changed
+    );
+}
+
+/// A commit that moved a submodule names a commit in *another* repository.
+/// Reading it here is what used to fail; it reads as git writes it instead.
+#[test]
+fn a_commit_that_moved_a_submodule_diffs_as_the_pointer() {
+    let (app, _upstream) = with_a_submodule();
+    let added = app.git(&["rev-parse", "HEAD"]);
+    let id = jg_git::ObjectId::from_hex(added.as_bytes()).unwrap();
+    let pinned = app.git(&["rev-parse", "HEAD:vendor/lib"]);
+
+    let repo = app.repo();
+    let changes = repo.changes(id).expect("changes");
+    assert!(
+        changes.iter().any(|c| c.path == "vendor/lib"),
+        "{changes:?}"
+    );
+
+    let diff = repo.file_diff(id, "vendor/lib").expect("diff");
+    assert!(
+        diff.lines
+            .iter()
+            .any(|l| l.text() == format!("Subproject commit {pinned}")),
+        "{:?}",
+        diff.lines
     );
 }
 
@@ -196,4 +255,96 @@ fn an_ordinary_file_is_not_marked_a_submodule() {
         .expect("the edited file");
 
     assert_eq!(entry.submodule, None);
+}
+
+/// Run git inside `dir`, as a test user, and hand back what it printed.
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Both sides of a rebase moved the submodule, to different commits. There is
+/// no file to hold markers, so the conflict is the pointer — read from the
+/// index, answered by picking a commit, and then the rebase goes on.
+#[test]
+fn a_submodule_both_sides_moved_is_resolved_by_picking_a_commit() {
+    let (app, _upstream) = with_a_submodule();
+    let inside = app.path().join("vendor/lib");
+
+    // Two commits inside the submodule that neither contains the other.
+    std::fs::write(inside.join("x.txt"), "x").unwrap();
+    git_in(&inside, &["add", "."]);
+    git_in(&inside, &["commit", "--quiet", "-m", "x"]);
+    let x = git_in(&inside, &["rev-parse", "HEAD"]);
+    git_in(&inside, &["checkout", "--quiet", "--detach", "HEAD~1"]);
+    std::fs::write(inside.join("y.txt"), "y").unwrap();
+    git_in(&inside, &["add", "."]);
+    git_in(&inside, &["commit", "--quiet", "-m", "y"]);
+    let y = git_in(&inside, &["rev-parse", "HEAD"]);
+
+    // `other` points the submodule at x, `main` at y.
+    app.git(&["checkout", "--quiet", "-b", "other"]);
+    git_in(&inside, &["checkout", "--quiet", "--detach", &x]);
+    app.git(&["add", "vendor/lib"]);
+    app.git(&["commit", "--quiet", "-m", "lib to x"]);
+    app.git(&["checkout", "--quiet", "main"]);
+    git_in(&inside, &["checkout", "--quiet", "--detach", &y]);
+    app.git(&["add", "vendor/lib"]);
+    app.git(&["commit", "--quiet", "-m", "lib to y"]);
+
+    app.try_git(&["rebase", "other"])
+        .expect_err("the two pointers must collide");
+
+    let repo = app.repo();
+    assert!(
+        repo.status()
+            .expect("status")
+            .conflicts()
+            .any(|e| e.path == "vendor/lib"),
+        "listed as conflicted, though the status does not look inside it"
+    );
+    let conflict = repo
+        .submodule_conflict("vendor/lib")
+        .expect("read")
+        .expect("a submodule conflict");
+    // In a rebase, stage 2 is what is being rebased onto.
+    assert_eq!(conflict.ours.map(|id| id.to_string()), Some(x.clone()));
+    assert_eq!(conflict.theirs.map(|id| id.to_string()), Some(y.clone()));
+    assert!(conflict.base.is_some());
+    assert!(
+        repo.submodule_conflict("app one.txt")
+            .expect("read")
+            .is_none(),
+        "an ordinary path is not one"
+    );
+
+    let checked_out = repo
+        .take_submodule(
+            "vendor/lib",
+            jg_git::ObjectId::from_hex(y.as_bytes()).unwrap(),
+        )
+        .expect("take");
+    assert!(checked_out, "y is there to check out");
+    assert_eq!(git_in(&inside, &["rev-parse", "HEAD"]), y);
+    assert!(
+        !repo.status().expect("status").has_conflicts(),
+        "the pointer is resolved"
+    );
+
+    repo.resume().expect("continue the rebase");
+    assert_eq!(app.git(&["rev-parse", "HEAD:vendor/lib"]), y);
+    assert!(
+        repo.in_progress().expect("state").is_none(),
+        "the rebase finished"
+    );
 }

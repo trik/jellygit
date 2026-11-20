@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use crate::{Error, Repo};
+use crate::{Error, ObjectId, Repo};
 
 /// Marker prefixes, as git writes them.
 const OURS_MARK: &str = "<<<<<<<";
@@ -64,6 +64,24 @@ pub struct InProgress {
     pub incoming: Option<String>,
     /// Where a rebase has got to, as `(applied, total)`.
     pub progress: Option<(u32, u32)>,
+}
+
+/// A submodule both sides moved: the commits it could point at, read from the
+/// index's stages, since a submodule has no file to write markers into.
+///
+/// `ours` and `theirs` are git's stages 2 and 3. In a rebase that means
+/// `ours` is where the branch is being replayed *onto* and `theirs` is the
+/// commit being replayed — the screen names them by what they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmoduleConflict {
+    /// What both sides started from. `None` where one side added it.
+    pub base: Option<ObjectId>,
+    /// `None` where this side deleted it.
+    pub ours: Option<ObjectId>,
+    pub theirs: Option<ObjectId>,
+    /// What the submodule has checked out right now, which may be neither —
+    /// someone may have gone in and checked out the commit they want.
+    pub checked_out: Option<ObjectId>,
 }
 
 /// One `<<<<<<< / ======= / >>>>>>>` block.
@@ -551,6 +569,76 @@ impl Repo {
             "--continue",
         ])?;
         Ok(())
+    }
+
+    /// The commits a conflicted submodule at `path` could point at, or `None`
+    /// where `path` is not a conflicted submodule.
+    pub fn submodule_conflict(&self, path: &str) -> Result<Option<SubmoduleConflict>, Error> {
+        let out = self.git(&["ls-files", "-u", "-z", "--", &crate::work::pathspec(path)])?;
+        let mut conflict = SubmoduleConflict {
+            base: None,
+            ours: None,
+            theirs: None,
+            checked_out: None,
+        };
+        let mut gitlink = false;
+        // `<mode> <id> <stage>\t<path>`, one record per stage present.
+        for record in out.split('\0').filter(|r| !r.is_empty()) {
+            let Some((head, _path)) = record.split_once('\t') else {
+                continue;
+            };
+            let mut fields = head.split(' ');
+            let (Some(mode), Some(id), Some(stage)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            gitlink |= mode == "160000";
+            let id = ObjectId::from_hex(id.as_bytes()).ok();
+            match stage {
+                "1" => conflict.base = id,
+                "2" => conflict.ours = id,
+                "3" => conflict.theirs = id,
+                _ => {}
+            }
+        }
+        if !gitlink {
+            return Ok(None);
+        }
+
+        // Not there at all, or not cloned, is simply nothing checked out.
+        conflict.checked_out = self
+            .git(&["-C", path, "rev-parse", "--verify", "--quiet", "HEAD"])
+            .ok()
+            .and_then(|out| ObjectId::from_hex(out.trim().as_bytes()).ok());
+        Ok(Some(conflict))
+    }
+
+    /// Resolve the submodule at `path` by pointing it at `commit`, and check
+    /// that commit out inside it so the working tree agrees.
+    ///
+    /// The pointer is what the conflict is about, so it is written straight
+    /// into the index — a stage-0 entry replaces the conflicted stages, which
+    /// is what marks it resolved. The checkout is a courtesy: the commit may
+    /// not have been fetched into the submodule, or it may have work in
+    /// progress in the way. `false` says it did not happen; the resolution
+    /// stands either way.
+    pub fn take_submodule(&self, path: &str, commit: ObjectId) -> Result<bool, Error> {
+        self.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{commit},{path}"),
+        ])?;
+        let checked_out = self
+            .git(&[
+                "-C",
+                path,
+                "checkout",
+                "--quiet",
+                "--detach",
+                &commit.to_string(),
+            ])
+            .is_ok();
+        Ok(checked_out)
     }
 
     /// Read a conflicted file and its markers.

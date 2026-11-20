@@ -31,6 +31,11 @@ pub enum Action {
         path: String,
         take: Take,
     },
+    /// Point a conflicted submodule at this commit.
+    TakeSubmodule {
+        path: String,
+        commit: jg_git::ObjectId,
+    },
     Abort,
     Resume,
     Refresh,
@@ -86,6 +91,9 @@ pub struct Conflicts {
     /// The selected file's markers, once they arrive. `Some(None)` means it was
     /// read and has none — a binary file, or one side deleted it.
     pub file: Option<Option<ConflictFile>>,
+    /// The selected conflict, where it is a submodule: it has no file, so no
+    /// markers, and is answered by picking the commit it should point at.
+    submodule: Option<jg_git::SubmoduleConflict>,
     /// One choice per hunk of the selected file.
     takes: Vec<Option<Take>>,
     layout: FileView,
@@ -99,6 +107,9 @@ pub struct Conflicts {
     /// A row to bring into view, acted on once.
     scroll_to: Option<usize>,
     rendered: Rendered,
+    /// What is stopped, copied in each frame like `context`: it decides what
+    /// git's "ours" and "theirs" are called.
+    operation: Option<jg_git::Operation>,
 }
 
 impl Conflicts {
@@ -132,6 +143,7 @@ impl Conflicts {
         if self.selected.as_deref() != Some(path) {
             return;
         }
+        self.submodule = None;
         self.takes = vec![None; file.as_ref().map_or(0, ConflictFile::hunk_count)];
         self.file = Some(file);
         self.current = 0;
@@ -148,9 +160,21 @@ impl Conflicts {
         if gone {
             self.selected = None;
             self.file = None;
+            self.submodule = None;
             self.takes.clear();
             self.rebuild();
         }
+    }
+
+    /// Take a submodule conflict for `path`, if it is still the one shown.
+    pub fn loaded_submodule(&mut self, path: &str, conflict: jg_git::SubmoduleConflict) {
+        if self.selected.as_deref() != Some(path) {
+            return;
+        }
+        self.takes.clear();
+        self.file = Some(None);
+        self.submodule = Some(conflict);
+        self.rebuild();
     }
 
     /// How many of the selected file's hunks have an answer.
@@ -177,6 +201,7 @@ impl Conflicts {
             self.rebuild();
         }
         self.opens = opens;
+        self.operation = state.map(|s| s.operation);
 
         let Some(status) = status else {
             diff::spinner(ui, p, "reading the working tree…");
@@ -392,6 +417,7 @@ impl Conflicts {
                             if response.on_hover_text(path).clicked() && !selected {
                                 self.selected = Some(path.clone());
                                 self.file = None;
+                                self.submodule = None;
                                 self.takes.clear();
                                 // Each file starts in the view the settings name.
                                 // Switching is per file, not a mode to be left in.
@@ -432,6 +458,9 @@ impl Conflicts {
             );
         };
         let Some(file) = loaded else {
+            if let Some(conflict) = self.submodule.clone() {
+                return Self::submodule_panel(ui, p, &path, &conflict, self.operation, busy);
+            }
             return self.whole_file(ui, p, &path, busy);
         };
 
@@ -917,6 +946,128 @@ impl Conflicts {
             path: path.to_owned(),
             takes: self.takes.clone(),
         }
+    }
+
+    /// A submodule both sides moved, answered by picking the commit it should
+    /// point at — either side's, or whatever is checked out inside it now,
+    /// for someone who went in and settled it there.
+    fn submodule_panel(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        path: &str,
+        conflict: &jg_git::SubmoduleConflict,
+        operation: Option<jg_git::Operation>,
+        busy: bool,
+    ) -> Option<Action> {
+        // git's "ours" and "theirs" are its index stages, which a rebase turns
+        // round: stage 2 is where the branch is being replayed *onto*, and
+        // stage 3 the commit of yours being replayed.
+        let (ours, theirs) = match operation {
+            Some(jg_git::Operation::Rebase) => (
+                "Upstream (being rebased onto)",
+                "Your commit (being replayed)",
+            ),
+            Some(jg_git::Operation::Merge) => ("This branch", "Being merged in"),
+            _ => ("This branch", "Being applied"),
+        };
+        let short = |id: &Option<jg_git::ObjectId>| match id {
+            Some(id) => id.to_string()[..7].to_owned(),
+            None => "deleted".to_owned(),
+        };
+
+        let mut action = None;
+        widgets::panel(
+            ui,
+            p,
+            widgets::Title::Path(path),
+            |ui| {
+                ui.label(
+                    RichText::new("submodule")
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                );
+            },
+            |ui| {
+                widgets::padded(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Both sides moved this submodule to different commits. Pick the \
+                             one it should point at.",
+                        )
+                        .font(style::ui(text::FS_12))
+                        .color(p.fg_secondary),
+                    );
+                    ui.add_space(space::SP_4);
+
+                    let mut row = |ui: &mut egui::Ui,
+                                   label: &str,
+                                   id: Option<jg_git::ObjectId>,
+                                   note: &str| {
+                        ui.horizontal(|ui| {
+                            let taken = widgets::button(
+                                ui,
+                                p,
+                                widgets::Variant::Secondary,
+                                widgets::Size::Small,
+                                None,
+                                "Take",
+                                !busy && id.is_some(),
+                            )
+                            .clicked();
+                            ui.label(
+                                RichText::new(short(&id))
+                                    .font(style::mono(text::FS_12))
+                                    .color(p.fg_primary),
+                            );
+                            ui.label(
+                                RichText::new(label)
+                                    .font(style::ui(text::FS_12))
+                                    .color(p.fg_secondary),
+                            );
+                            if !note.is_empty() {
+                                ui.label(
+                                    RichText::new(note)
+                                        .font(style::ui(text::FS_11))
+                                        .color(p.fg_muted),
+                                );
+                            }
+                            if taken && let Some(commit) = id {
+                                action = Some(Action::TakeSubmodule {
+                                    path: path.to_owned(),
+                                    commit,
+                                });
+                            }
+                        });
+                        ui.add_space(space::SP_2);
+                    };
+
+                    row(ui, ours, conflict.ours, "");
+                    row(ui, theirs, conflict.theirs, "");
+                    // Worth its own row only when it is neither of the two.
+                    if conflict.checked_out.is_some()
+                        && conflict.checked_out != conflict.ours
+                        && conflict.checked_out != conflict.theirs
+                    {
+                        row(ui, "Checked out inside it now", conflict.checked_out, "");
+                    }
+
+                    ui.add_space(space::SP_3);
+                    let base = match conflict.base {
+                        Some(base) => format!("Both started from {}.", &base.to_string()[..7]),
+                        None => "Each side added it on its own.".to_owned(),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{base} Taking one checks it out inside the submodule too, where \
+                             it has been fetched."
+                        ))
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
+                    );
+                });
+            },
+        );
+        action
     }
 
     /// A conflict with no markers to choose between: binary, or one side

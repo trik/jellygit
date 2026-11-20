@@ -1,6 +1,6 @@
 //! The application: sidebar, commit graph, commit detail.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
@@ -191,6 +191,15 @@ struct Rebasing {
     label: String,
 }
 
+/// A commit's message being rewritten, while the dialog is open.
+struct Rewording {
+    target: ObjectId,
+    summary: String,
+    body: String,
+    /// Whether the summary has been handed focus yet; see [`Tagging`].
+    focused: bool,
+}
+
 /// A tag being written, while the dialog is open.
 struct Tagging {
     target: ObjectId,
@@ -290,6 +299,11 @@ struct Tab {
     remote_dialog_opening: bool,
     /// A tag being named, and the commit it will point at.
     tagging: Option<Tagging>,
+    /// A commit's message being rewritten.
+    rewording: Option<Rewording>,
+    /// The commits reachable from `HEAD` in the loaded history, and the walk
+    /// generation and `HEAD` they were worked out for. What can be reworded.
+    head_line: Option<(u64, Option<ObjectId>, HashSet<ObjectId>)>,
     /// A commit the branch is being moved to, once how much to take with it
     /// has been chosen.
     resetting: Option<ObjectId>,
@@ -366,6 +380,8 @@ impl Tab {
             editing_remote: None,
             remote_dialog_opening: false,
             tagging: None,
+            rewording: None,
+            head_line: None,
             resetting: None,
             rebasing: None,
             diverged: None,
@@ -989,6 +1005,9 @@ impl App {
                 Reply::Conflict { path, file } => {
                     self.tabs[at].conflicts.loaded(&path, file.map(|f| *f));
                 }
+                Reply::SubmoduleConflict { path, conflict } => {
+                    self.tabs[at].conflicts.loaded_submodule(&path, conflict);
+                }
                 Reply::WorkPatch {
                     path,
                     staged,
@@ -1226,6 +1245,9 @@ impl App {
             }
             conflicts::Action::TakeFile { path, take } => {
                 self.write(Write::TakeFile { path, take })
+            }
+            conflicts::Action::TakeSubmodule { path, commit } => {
+                self.write(Write::TakeSubmodule { path, commit })
             }
             conflicts::Action::Abort => self.write(Write::Abort),
             conflicts::Action::Resume => self.write(Write::Resume),
@@ -1664,6 +1686,7 @@ impl eframe::App for App {
         self.new_branch_dialog(ui);
         self.remote_dialog(ui);
         self.tag_dialog(ui);
+        self.reword_dialog(ui);
         self.reset_dialog(ui);
         self.rebase_dialog(ui);
         self.push_rejected_dialog(ui);
@@ -3058,6 +3081,38 @@ impl App {
             {
                 write = Some(Write::CherryPick(id));
             }
+            let on_branch = self.on_head_line(id);
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Edit message…",
+                ready && on_branch,
+            )
+            .on_hover_text(if on_branch {
+                "Give this commit a new message"
+            } else {
+                "Only a commit on the checked-out branch can be given a new message"
+            })
+            .clicked()
+            {
+                let (summary, body) = self
+                    .tab()
+                    .repo
+                    .as_ref()
+                    .and_then(|repo| repo.commits.iter().find(|c| c.id == id))
+                    .and_then(|c| c.details.as_ref())
+                    .map(|d| (d.summary.clone(), d.body.clone()))
+                    .unwrap_or_default();
+                self.tab_mut().rewording = Some(Rewording {
+                    target: id,
+                    summary,
+                    body,
+                    focused: false,
+                });
+            }
             if widgets::button(
                 ui,
                 &p,
@@ -3524,6 +3579,148 @@ impl App {
 
         if !close && !modal.should_close() {
             self.tab_mut().tagging = Some(tagging);
+        }
+    }
+
+    /// Whether `id` is `HEAD` or behind it in the loaded history: a commit that
+    /// can be reworded, because the branch that moves is the checked-out one.
+    ///
+    /// Worked out once per walk and `HEAD`, not per frame: it is a walk over
+    /// parents, and the history can be a hundred thousand commits long.
+    fn on_head_line(&mut self, id: ObjectId) -> bool {
+        let Some(repo) = self.tab().repo.as_ref() else {
+            return false;
+        };
+        let key = (repo.generation, repo.head.target);
+        let fresh = self
+            .tab()
+            .head_line
+            .as_ref()
+            .is_some_and(|(generation, head, _)| (*generation, *head) == key);
+        if !fresh {
+            let parents: HashMap<ObjectId, &[ObjectId]> = repo
+                .commits
+                .iter()
+                .map(|c| (c.id, c.parents.as_slice()))
+                .collect();
+            let mut line = HashSet::new();
+            let mut todo: Vec<ObjectId> = repo.head.target.into_iter().collect();
+            while let Some(at) = todo.pop() {
+                if line.insert(at) {
+                    todo.extend(parents.get(&at).copied().unwrap_or_default());
+                }
+            }
+            self.tab_mut().head_line = Some((key.0, key.1, line));
+        }
+        self.tab()
+            .head_line
+            .as_ref()
+            .is_some_and(|(_, _, line)| line.contains(&id))
+    }
+
+    /// A new message for a commit on the checked-out branch.
+    fn reword_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(mut rewording) = self.tab_mut().rewording.take() else {
+            return;
+        };
+        let p = self.palette;
+        let mut close = false;
+        let is_head = self
+            .tab()
+            .repo
+            .as_ref()
+            .is_some_and(|repo| repo.head.target == Some(rewording.target));
+
+        let modal = egui::Modal::new(egui::Id::new("reword")).show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new("Edit message")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(format!("of {}", short_hash(&rewording.target)))
+                    .font(style::mono(text::FS_11))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_3);
+
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut rewording.summary)
+                    .desired_width(f32::INFINITY)
+                    .font(style::ui(text::FS_13))
+                    .hint_text("Summary"),
+            );
+            if !rewording.focused {
+                field.request_focus();
+                rewording.focused = true;
+            }
+            ui.add_space(space::SP_2);
+            ui.add(
+                egui::TextEdit::multiline(&mut rewording.body)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(6)
+                    .font(style::ui(text::FS_12))
+                    .hint_text("Describe what changed and why."),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new(if is_head {
+                    "Only the message changes: the files, the author and the date stay as they are."
+                } else {
+                    "Only the message changes. The commits after it are written again on top, \
+                     with the same contents."
+                })
+                .font(style::ui(text::FS_11))
+                .color(p.fg_muted),
+            );
+            ui.label(
+                RichText::new("If it was already pushed, the branch will need a force push.")
+                    .font(style::ui(text::FS_11))
+                    .color(p.fg_muted),
+            );
+
+            ui.add_space(space::SP_5);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Medium,
+                        None,
+                        "Save",
+                        !rewording.summary.trim().is_empty() && !self.tab().busy,
+                    )
+                    .clicked()
+                    {
+                        self.write(Write::Reword {
+                            id: rewording.target,
+                            summary: rewording.summary.trim().to_owned(),
+                            body: rewording.body.trim().to_owned(),
+                        });
+                        close = true;
+                    }
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if !close && !modal.should_close() {
+            self.tab_mut().rewording = Some(rewording);
         }
     }
 

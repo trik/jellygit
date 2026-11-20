@@ -325,6 +325,12 @@ pub enum Write {
         summary: String,
         body: String,
     },
+    /// Give a commit on the checked-out branch a new message.
+    Reword {
+        id: ObjectId,
+        summary: String,
+        body: String,
+    },
     StashPush {
         message: String,
         untracked: bool,
@@ -407,6 +413,11 @@ pub enum Write {
         path: String,
         take: Take,
     },
+    /// Resolve a conflicted submodule by pointing it at this commit.
+    TakeSubmodule {
+        path: String,
+        commit: ObjectId,
+    },
     Abort,
     Resume,
 }
@@ -443,6 +454,11 @@ pub enum Reply {
     Conflict {
         path: String,
         file: Option<Box<ConflictFile>>,
+    },
+    /// The selected conflict is a submodule: the commits it could point at.
+    SubmoduleConflict {
+        path: String,
+        conflict: jg_git::SubmoduleConflict,
     },
     WorkPatch {
         path: String,
@@ -754,11 +770,17 @@ fn handle(
                 Err(e) => out.push(Reply::Failed(e.to_string())),
             }
         }
-        Request::Conflict(path) => match repo.conflict(&path) {
-            Ok(file) => out.push(Reply::Conflict {
-                path,
-                file: file.map(Box::new),
-            }),
+        // A submodule first: it is a directory, with no markers to read, and
+        // reading it as a file is what made it look like a binary one.
+        Request::Conflict(path) => match repo.submodule_conflict(&path) {
+            Ok(Some(conflict)) => out.push(Reply::SubmoduleConflict { path, conflict }),
+            Ok(None) => match repo.conflict(&path) {
+                Ok(file) => out.push(Reply::Conflict {
+                    path,
+                    file: file.map(Box::new),
+                }),
+                Err(e) => out.push(Reply::Failed(e.to_string())),
+            },
             Err(e) => out.push(Reply::Failed(e.to_string())),
         },
         Request::WorkPatch { path, staged } => match work_patch(repo, &path, staged) {
@@ -950,6 +972,16 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             let id = repo.amend(&summary, &body).map_err(|e| e.to_string())?;
             format!("Amended to {}", &id.to_string()[..7])
         }
+        Write::Reword { id, summary, body } => {
+            let short = &id.to_string()[..7];
+            match repo
+                .reword(id, &summary, &body)
+                .map_err(|e| e.to_string())?
+            {
+                Integrated::Done => format!("Reworded {short}"),
+                Integrated::Stopped => format!("Rewording {short} stopped on conflicts"),
+            }
+        }
         Write::StashPush { message, untracked } => {
             if repo
                 .stash_push(&message, untracked)
@@ -1122,6 +1154,17 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
         Write::TakeFile { path, take } => {
             repo.take_file(&path, take).map_err(|e| e.to_string())?;
             format!("Resolved {path}")
+        }
+        Write::TakeSubmodule { path, commit } => {
+            let short = &commit.to_string()[..7];
+            if repo
+                .take_submodule(&path, commit)
+                .map_err(|e| e.to_string())?
+            {
+                format!("Resolved {path} at {short}")
+            } else {
+                format!("Resolved {path} at {short} — it could not be checked out inside it")
+            }
         }
         Write::Abort => {
             let what = repo
