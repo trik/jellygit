@@ -178,6 +178,17 @@ impl Diverged {
     }
 }
 
+/// Where the current branch is about to be rebased onto, while the dialog
+/// asking about it is open.
+#[derive(Clone)]
+struct Rebasing {
+    /// The commit itself, so what is rebased onto is what the user picked even
+    /// if the branch it was picked from moves before they confirm.
+    onto: ObjectId,
+    /// What to call it: the branch's name, or a short hash for a bare commit.
+    label: String,
+}
+
 /// A tag being written, while the dialog is open.
 struct Tagging {
     target: ObjectId,
@@ -280,6 +291,9 @@ struct Tab {
     /// A commit the branch is being moved to, once how much to take with it
     /// has been chosen.
     resetting: Option<ObjectId>,
+    /// A commit the current branch is about to be replayed onto, waiting on
+    /// the user to confirm it.
+    rebasing: Option<Rebasing>,
     /// A pull waiting on the user to say how to reconcile a divergence.
     diverged: Option<Diverged>,
     /// What is put away, newest first.
@@ -346,6 +360,7 @@ impl Tab {
             remote_dialog_opening: false,
             tagging: None,
             resetting: None,
+            rebasing: None,
             diverged: None,
             stashes: Vec::new(),
             showing_stashes: false,
@@ -1623,6 +1638,7 @@ impl eframe::App for App {
         self.remote_dialog(ui);
         self.tag_dialog(ui);
         self.reset_dialog(ui);
+        self.rebase_dialog(ui);
         self.diverged_dialog(ui);
         self.stash_dialogs(ui);
     }
@@ -1945,9 +1961,22 @@ impl App {
         }
 
         let name = entry.name.clone();
+        let target = entry.target;
         response.context_menu(|ui| {
             if !is_head && ui.button("Check out").clicked() {
                 self.write(Write::Checkout(name.clone()));
+                ui.close();
+            }
+            if !is_head
+                && matches!(kind, RefKind::LocalBranch | RefKind::RemoteBranch)
+                && ui
+                    .button(format!("Rebase {} onto this", self.branch_name()))
+                    .clicked()
+            {
+                self.tab_mut().rebasing = Some(Rebasing {
+                    onto: target,
+                    label: name.clone(),
+                });
                 ui.close();
             }
             if kind == RefKind::Tag
@@ -2887,6 +2916,23 @@ impl App {
             {
                 self.tab_mut().resetting = Some(id);
             }
+            if widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Secondary,
+                widgets::Size::Small,
+                None,
+                "Rebase onto…",
+                ready,
+            )
+            .on_hover_text("Replay the current branch's own commits on top of this one")
+            .clicked()
+            {
+                self.tab_mut().rebasing = Some(Rebasing {
+                    onto: id,
+                    label: short_hash(&id),
+                });
+            }
 
             if widgets::button(
                 ui,
@@ -3408,6 +3454,86 @@ impl App {
 
         if close || modal.should_close() {
             self.tab_mut().resetting = None;
+        }
+    }
+
+    /// Replay the current branch onto a commit or a branch, once the user has
+    /// said yes.
+    ///
+    /// Asked about, unlike a cherry-pick, because a rebase does not add to the
+    /// history: it rewrites the branch's own commits, and anyone who already
+    /// has the old ones is left holding a history that no longer exists here.
+    fn rebase_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(Rebasing { onto, label }) = self.tab().rebasing.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("rebase")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new(format!("Rebase {} onto {label}", self.branch_name()))
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(format!(
+                    "The commits on {} that {label} does not have are replayed on top of it, \
+                     one by one, as new commits.",
+                    self.branch_name()
+                ))
+                .font(style::ui(text::FS_12))
+                .color(p.fg_secondary),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new("If they were already pushed, the branch will need a force push.")
+                    .font(style::ui(text::FS_11))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_4);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Primary,
+                        widgets::Size::Medium,
+                        None,
+                        "Rebase",
+                        !self.tab().busy,
+                    )
+                    .clicked()
+                    {
+                        self.write(Write::Integrate {
+                            onto,
+                            how: Integrate::Rebase,
+                            label: label.clone(),
+                        });
+                        close = true;
+                    }
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if close || modal.should_close() {
+            self.tab_mut().rebasing = None;
         }
     }
 
