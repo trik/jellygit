@@ -690,14 +690,18 @@ fn handle(
         },
         Request::Write(write) => {
             let moves_a_ref = write.moves_a_ref();
-            match perform(repo, write, out) {
-                Ok(note) => out.push(Reply::Done(note)),
-                Err(e) => {
-                    // The write did not happen, but it may have happened
-                    // partway — refresh regardless of which.
-                    out.push(Reply::Failed(e));
+            // The write did not happen, but it may have happened partway —
+            // refresh regardless of which. Its failure is held back until
+            // after the reload: `Opened` clears the tab's error, so a failure
+            // sent ahead of it was wiped in the same frame it arrived, and a
+            // rejected push looked like nothing at all.
+            let failed = match perform(repo, write, out) {
+                Ok(note) => {
+                    out.push(Reply::Done(note));
+                    None
                 }
-            }
+                Err(e) => Some(e),
+            };
 
             refresh(repo, out);
             if moves_a_ref {
@@ -708,6 +712,9 @@ fn handle(
                     }
                     Err(e) => out.push(Reply::Failed(e)),
                 }
+            }
+            if let Some(e) = failed {
+                out.push(Reply::Failed(e));
             }
         }
     }
@@ -1185,6 +1192,61 @@ mod tests {
             branch: Some("main".into()),
             target: Some(id(2)),
         }
+    }
+
+    /// A write that fails and moves a ref is followed by a reload, and the
+    /// reload's `Opened` clears the tab's error. The failure has to come after
+    /// it, or the user is never told — a rejected push used to look like a push.
+    #[test]
+    fn a_failed_write_is_reported_after_the_reload() {
+        let dir = std::env::temp_dir().join(format!("jg-worker-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("run git")
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "one"]);
+
+        let mut open = None;
+        let mut history = History::default();
+        let mut out = Vec::new();
+        let mut send = |request, out: &mut Vec<Reply>| {
+            handle(
+                request,
+                &mut open,
+                &mut history,
+                Options::default(),
+                HISTORY_LIMIT,
+                Scope::default(),
+                out,
+            );
+        };
+        send(Request::Open(dir.clone()), &mut out);
+        out.clear();
+
+        send(
+            Request::Write(Write::Checkout("no-such-branch".into())),
+            &mut out,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            out.iter().any(|r| matches!(r, Reply::Opened(_))),
+            "a checkout moves a ref, so the history is reloaded"
+        );
+        assert!(
+            matches!(out.last(), Some(Reply::Failed(_))),
+            "the failure must be the last word, after the reload"
+        );
     }
 
     #[test]
