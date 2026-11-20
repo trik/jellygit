@@ -59,7 +59,8 @@ impl Size {
     }
 }
 
-/// A button, with an optional icon before its label.
+/// A button, with an optional icon before its label. An empty label leaves
+/// the icon on its own, for a menu's arrow beside the button it belongs to.
 pub fn button(
     ui: &mut Ui,
     p: &Palette,
@@ -74,6 +75,7 @@ pub fn button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let gap = if label.is_empty() { 0.0 } else { gap };
     let icon_w = icon.map(|_| icons::size::BUTTON + gap).unwrap_or_default();
     let (rect, response) = ui.allocate_exact_size(
         vec2(pad * 2.0 + icon_w + galley.rect.width(), height),

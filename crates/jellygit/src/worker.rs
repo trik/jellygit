@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, Details, FileChange, FileDiff, Head, InProgress,
-    Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, RefEntry, Repo, Reset,
-    Scope, Stash, Status, SubmoduleEntry, Take,
+    Integrate, Integrated, ObjectId, Options, Patch, Progress, Pulled, Pushed, RefEntry, Repo,
+    Reset, Scope, Stash, Status, SubmoduleEntry, Take,
 };
 use jg_graph::Layout;
 
@@ -334,6 +334,8 @@ pub enum Write {
         remote: String,
         branch: String,
         set_upstream: bool,
+        /// Replace what the remote's branch holds, as far as it was fetched.
+        force: bool,
     },
     Pull {
         remote: String,
@@ -415,6 +417,13 @@ pub enum Reply {
         /// nothing to stage a piece of — but its contents are still worth
         /// seeing before staging the whole thing.
         whole: Option<FileDiff>,
+    },
+    /// A push was refused because the remote's branch has commits this one
+    /// does not. Nothing was written: whether to replace them is the user's
+    /// to choose.
+    PushRejected {
+        remote: String,
+        branch: String,
     },
     /// A pull found the branch and its upstream had both moved. Nothing was
     /// written: how to reconcile them is the user's to choose.
@@ -906,10 +915,28 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             remote,
             branch,
             set_upstream,
+            force,
         } => {
-            repo.push(&remote, &branch, set_upstream)
-                .map_err(|e| e.to_string())?;
-            format!("Pushed {branch} to {remote}")
+            let pushed = if force {
+                repo.push_forced(&remote, &branch)
+            } else {
+                repo.push(&remote, &branch, set_upstream)
+            };
+            match pushed.map_err(|e| e.to_string())? {
+                Pushed::Done if force => format!("Force-pushed {branch} to {remote}"),
+                Pushed::Done => format!("Pushed {branch} to {remote}"),
+                Pushed::Rejected => {
+                    let note = format!("{remote}/{branch} has commits {branch} does not");
+                    out.push(Reply::PushRejected { remote, branch });
+                    note
+                }
+                Pushed::Stale => {
+                    return Err(format!(
+                        "{remote}/{branch} has moved since it was last fetched. \
+                         Fetch to see what is there, then push again."
+                    ));
+                }
+            }
         }
         Write::Pull { remote, branch } => {
             match repo.pull(&remote, &branch).map_err(|e| e.to_string())? {

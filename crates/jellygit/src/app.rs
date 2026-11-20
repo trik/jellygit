@@ -296,6 +296,9 @@ struct Tab {
     rebasing: Option<Rebasing>,
     /// A pull waiting on the user to say how to reconcile a divergence.
     diverged: Option<Diverged>,
+    /// A push the remote refused, as `(remote, branch)`, waiting on the user
+    /// to say whether to force it.
+    push_rejected: Option<(String, String)>,
     /// What is put away, newest first.
     stashes: Vec<Stash>,
     /// Whether the stash list is open.
@@ -362,6 +365,7 @@ impl Tab {
             resetting: None,
             rebasing: None,
             diverged: None,
+            push_rejected: None,
             stashes: Vec::new(),
             showing_stashes: false,
             stashing: None,
@@ -991,6 +995,9 @@ impl App {
                     if wanted {
                         self.tabs[at].changes.patched(*patch, whole);
                     }
+                }
+                Reply::PushRejected { remote, branch } => {
+                    self.tabs[at].push_rejected = Some((remote, branch));
                 }
                 Reply::Diverged {
                     remote,
@@ -1639,6 +1646,7 @@ impl eframe::App for App {
         self.tag_dialog(ui);
         self.reset_dialog(ui);
         self.rebase_dialog(ui);
+        self.push_rejected_dialog(ui);
         self.diverged_dialog(ui);
         self.stash_dialogs(ui);
     }
@@ -2285,6 +2293,12 @@ impl App {
         add("Pull".into(), "Remote", None, commands::Action::Pull);
         add("Push".into(), "Remote", None, commands::Action::Push);
         add(
+            "Push forced".into(),
+            "Remote",
+            None,
+            commands::Action::PushForced,
+        );
+        add(
             "Refresh".into(),
             "Repository",
             None,
@@ -2420,12 +2434,13 @@ impl App {
                     self.write(Write::Pull { remote, branch });
                 }
             }
-            commands::Action::Push => {
+            action @ (commands::Action::Push | commands::Action::PushForced) => {
                 if let Some((remote, branch)) = self.remote_target() {
                     self.write(Write::Push {
                         remote,
                         branch,
                         set_upstream: true,
+                        force: action == commands::Action::PushForced,
                     });
                 }
             }
@@ -2570,17 +2585,49 @@ impl App {
             _ => format!("{verb} — nothing to {} against", verb.to_lowercase()),
         };
 
-        let pushed = widgets::button(
-            ui,
-            &p,
-            widgets::Variant::Primary,
-            widgets::Size::Medium,
-            Some(Icon::Up),
-            "Push",
-            enabled,
-        )
-        .on_hover_text(at("Push"))
-        .clicked();
+        // Push and the arrow beside it read as one control: a hairline
+        // between them, not the toolbar's usual gap.
+        let (mut pushed, mut forced) = (false, false);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            pushed = widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Primary,
+                widgets::Size::Medium,
+                Some(Icon::Up),
+                "Push",
+                enabled,
+            )
+            .on_hover_text(at("Push"))
+            .clicked();
+            let arrow = widgets::button(
+                ui,
+                &p,
+                widgets::Variant::Primary,
+                widgets::Size::Medium,
+                Some(Icon::ChevronDown),
+                "",
+                enabled,
+            )
+            .on_hover_text("More ways to push");
+            egui::Popup::menu(&arrow).show(|ui| {
+                if ui.button("Push").clicked() {
+                    pushed = true;
+                }
+                if ui
+                    .button("Push forced")
+                    .on_hover_text(
+                        "Replace what the remote's branch holds with this one. \
+                         Commits pushed there since the last fetch are never \
+                         replaced: the push is refused instead.",
+                    )
+                    .clicked()
+                {
+                    forced = true;
+                }
+            });
+        });
         let pulled = widgets::button(
             ui,
             &p,
@@ -2615,13 +2662,14 @@ impl App {
         let Some((remote, branch)) = against else {
             return;
         };
-        if pushed {
+        if pushed || forced {
             self.write(Write::Push {
                 remote,
                 branch,
                 // Harmless when an upstream is already set, and the thing the
                 // user meant when it is not.
                 set_upstream: true,
+                force: forced,
             });
         } else if pulled {
             self.write(Write::Pull { remote, branch });
@@ -3534,6 +3582,87 @@ impl App {
 
         if close || modal.should_close() {
             self.tab_mut().rebasing = None;
+        }
+    }
+
+    /// A push the remote refused, and the offer to force it.
+    ///
+    /// Asked rather than shown as git's error: the refusal is almost always a
+    /// branch that was rebased or amended after it was pushed, and the answer
+    /// to that is a force push — which is the user's to choose, not ours.
+    fn push_rejected_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some((remote, branch)) = self.tab().push_rejected.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let mut close = false;
+
+        let modal = egui::Modal::new(egui::Id::new("push-rejected")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("The push was rejected")
+                    .font(style::semibold(text::FS_15))
+                    .color(p.fg_primary),
+            );
+            ui.add_space(space::SP_3);
+            ui.label(
+                RichText::new(format!(
+                    "{remote}/{branch} has commits that {branch} does not, usually \
+                     because {branch} was rebased or amended after it was pushed."
+                ))
+                .font(style::ui(text::FS_12))
+                .color(p.fg_secondary),
+            );
+            ui.add_space(space::SP_2);
+            ui.label(
+                RichText::new(
+                    "A force push replaces them with this branch. Nothing has been changed yet.",
+                )
+                .font(style::ui(text::FS_11))
+                .color(p.fg_muted),
+            );
+            ui.add_space(space::SP_4);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Danger,
+                        widgets::Size::Medium,
+                        None,
+                        "Force push",
+                        !self.tab().busy,
+                    )
+                    .clicked()
+                    {
+                        self.write(Write::Push {
+                            remote: remote.clone(),
+                            branch: branch.clone(),
+                            set_upstream: false,
+                            force: true,
+                        });
+                        close = true;
+                    }
+                    if widgets::button(
+                        ui,
+                        &p,
+                        widgets::Variant::Secondary,
+                        widgets::Size::Medium,
+                        None,
+                        "Cancel",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if close || modal.should_close() {
+            self.tab_mut().push_rejected = None;
         }
     }
 

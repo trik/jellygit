@@ -6,7 +6,7 @@
 
 mod support;
 
-use jg_git::{FileStatus, Integrate, Integrated, Pulled, Repo};
+use jg_git::{FileStatus, Integrate, Integrated, Pulled, Pushed, Repo};
 use support::Fixture;
 
 /// The entry for `path`, or a panic naming what was actually reported.
@@ -882,6 +882,70 @@ fn pushing_puts_the_branch_on_the_remote() {
         .output()
         .expect("run git");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), head);
+}
+
+/// The commit `branch` is at in the bare repository `remote`.
+fn tip(remote: &tempfile::TempDir, branch: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", branch])
+        .current_dir(remote.path())
+        .output()
+        .expect("run git");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn a_push_that_would_drop_remote_commits_is_rejected_not_an_error() {
+    let f = Fixture::empty();
+    f.commit("one");
+    let pushed = f.commit("two");
+    let remote = f.add_remote("origin");
+    f.repo().push("origin", "main", true).expect("push");
+
+    // Rewritten, as a rebase or an amend leaves it.
+    f.git(&["reset", "--hard", "HEAD~1"]);
+    f.commit("two, again");
+
+    let outcome = f.repo().push("origin", "main", true).expect("push");
+    assert_eq!(outcome, Pushed::Rejected);
+    assert_eq!(tip(&remote, "main"), pushed, "nothing was written");
+}
+
+#[test]
+fn a_forced_push_replaces_what_was_fetched() {
+    let f = Fixture::empty();
+    f.commit("one");
+    f.commit("two");
+    let remote = f.add_remote("origin");
+    f.repo().push("origin", "main", true).expect("push");
+    f.git(&["reset", "--hard", "HEAD~1"]);
+    let rewritten = f.commit("two, again");
+
+    let outcome = f.repo().push_forced("origin", "main").expect("push");
+    assert_eq!(outcome, Pushed::Done);
+    assert_eq!(tip(&remote, "main"), rewritten);
+}
+
+#[test]
+fn a_forced_push_will_not_drop_commits_never_fetched() {
+    let (upstream, local, bare) = tracking();
+    // Someone else pushes after `local` last fetched.
+    upstream.commit("theirs");
+    upstream.repo().push("origin", "main", true).expect("push");
+    let theirs = tip(&bare, "main");
+    local.commit("mine");
+
+    assert_eq!(
+        local.repo().push("origin", "main", true).expect("push"),
+        Pushed::Stale,
+        "an unforced push is told to fetch first"
+    );
+    assert_eq!(
+        local.repo().push_forced("origin", "main").expect("push"),
+        Pushed::Stale,
+        "the lease refuses what this side has never seen"
+    );
+    assert_eq!(tip(&bare, "main"), theirs, "their commit survives");
 }
 
 #[test]

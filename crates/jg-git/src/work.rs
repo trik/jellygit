@@ -39,6 +39,19 @@ pub enum Pulled {
     },
 }
 
+/// What a push did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pushed {
+    Done,
+    /// The remote's branch has commits this one does not, and they have been
+    /// fetched: replacing them is a force push, and the user's call.
+    Rejected,
+    /// The remote's branch has moved since it was last fetched, so what a
+    /// force push would throw away has never been seen here. Nothing was
+    /// written.
+    Stale,
+}
+
 /// How to reconcile a branch that has diverged from what was fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Integrate {
@@ -783,15 +796,58 @@ impl Repo {
     }
 
     /// Push `branch` to `remote`, optionally recording it as the upstream.
-    pub fn push(&self, remote: &str, branch: &str, set_upstream: bool) -> Result<(), Error> {
-        let mut args = vec!["push".to_owned(), "--quiet".to_owned()];
+    ///
+    /// A push git refuses because the remote has commits this branch does not
+    /// is an outcome, not an error: the way on is a question for the user.
+    pub fn push(&self, remote: &str, branch: &str, set_upstream: bool) -> Result<Pushed, Error> {
+        self.push_with(remote, branch, set_upstream, false)
+    }
+
+    /// Push `branch` to `remote`, replacing whatever the remote's branch holds.
+    ///
+    /// `--force-with-lease`, never `--force`: it replaces only what was last
+    /// fetched from there. Commits someone pushed since then come back as
+    /// [`Pushed::Stale`] rather than being thrown away unseen.
+    pub fn push_forced(&self, remote: &str, branch: &str) -> Result<Pushed, Error> {
+        self.push_with(remote, branch, false, true)
+    }
+
+    fn push_with(
+        &self,
+        remote: &str,
+        branch: &str,
+        set_upstream: bool,
+        force: bool,
+    ) -> Result<Pushed, Error> {
+        // `--porcelain` rather than `--quiet`: it is the one way to be told
+        // *why* a ref was refused without reading prose meant for people.
+        let mut args = vec!["push", "--porcelain"];
         if set_upstream {
-            args.push("--set-upstream".to_owned());
+            args.push("--set-upstream");
         }
-        args.push(remote.to_owned());
-        args.push(branch.to_owned());
-        self.git(&args)?;
-        Ok(())
+        if force {
+            args.push("--force-with-lease");
+        }
+        args.push(remote);
+        args.push(branch);
+
+        let out = self.output(&args, None)?;
+        if out.status.success() {
+            return Ok(Pushed::Done);
+        }
+        // A refused ref is a line `!<TAB>from:to<TAB>[rejected] (why)`.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let why = stdout
+            .lines()
+            .filter(|line| line.starts_with('!'))
+            .find_map(|line| line.split('\t').nth(2));
+        match why {
+            Some(why) if why.contains("(non-fast-forward)") => Ok(Pushed::Rejected),
+            Some(why) if why.contains("(fetch first)") || why.contains("(stale info)") => {
+                Ok(Pushed::Stale)
+            }
+            _ => Err(failure(&args, &out)),
+        }
     }
 
     /// Fetch, and fast-forward if that is all it takes.
@@ -964,6 +1020,20 @@ impl Repo {
     }
 
     fn run(&self, args: &[impl AsRef<str>], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        let out = self.output(args, input)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(failure(args, &out))
+        }
+    }
+
+    /// Run git and hand back everything it said, whether or not it succeeded.
+    fn output(
+        &self,
+        args: &[impl AsRef<str>],
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output, Error> {
         let dir: &Path = self.workdir().ok_or(Error::Bare)?;
         let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
 
@@ -997,20 +1067,21 @@ impl Repo {
                 child.wait_with_output()?
             }
         };
+        Ok(out)
+    }
+}
 
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(Error::Command {
-            command: format!("git {}", args.join(" ")),
-            stderr: if stderr.is_empty() {
-                String::from_utf8_lossy(&out.stdout).trim().to_owned()
-            } else {
-                stderr
-            },
-        })
+/// The error for a git command that exited unsuccessfully.
+fn failure(args: &[impl AsRef<str>], out: &std::process::Output) -> Error {
+    let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Error::Command {
+        command: format!("git {}", args.join(" ")),
+        stderr: if stderr.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        } else {
+            stderr
+        },
     }
 }
 

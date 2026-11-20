@@ -38,6 +38,8 @@ pub enum Action {
     Fetch,
     Pull,
     Push,
+    /// Push, replacing what the remote's branch holds as far as it was fetched.
+    PushForced,
     NewBranch,
     Checkout(String),
     Stashes,
