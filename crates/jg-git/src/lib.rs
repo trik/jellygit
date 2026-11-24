@@ -13,6 +13,7 @@ pub use gix::ObjectId;
 
 mod clone;
 mod conflict;
+mod funcname;
 mod patch;
 mod stash;
 mod work;
@@ -780,7 +781,7 @@ impl Repo {
                 (None, _) => None,
             };
             let after = self.blob_at(&new, &change.path)?;
-            change.lines = count(&diff_blobs(before, after, 0));
+            change.lines = count(&diff_blobs(None, before, after, 0));
         }
 
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -797,7 +798,12 @@ impl Repo {
         let before = old.map(|t| self.blob_at(&t, path)).transpose()?.flatten();
         let after = self.blob_at(&new, path)?;
 
-        Ok(diff_blobs(before, after, self.options.diff_context))
+        Ok(diff_blobs(
+            Some(path),
+            before,
+            after,
+            self.options.diff_context,
+        ))
     }
 
     /// A commit's tree and its first parent's tree. The parent is `None` for a
@@ -878,7 +884,14 @@ fn count(diff: &FileDiff) -> Option<Lines> {
     })
 }
 
-fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>, context: u32) -> FileDiff {
+/// Diff two versions of a file. `path`, where given, is what the hunk headers
+/// name the enclosing function by; a diff only counted has no headers to fill.
+fn diff_blobs(
+    path: Option<&str>,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+    context: u32,
+) -> FileDiff {
     let (before, after) = match (before, after) {
         (None, None) => return FileDiff::default(),
         (a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
@@ -897,14 +910,15 @@ fn diff_blobs(before: Option<Vec<u8>>, after: Option<Vec<u8>>, context: u32) -> 
     }
 
     FileDiff {
-        lines: unified(&before, &after, context),
+        lines: unified(path, &before, &after, context),
         binary: false,
     }
 }
 
 /// Render a unified diff, keeping `context` lines either side of each change
-/// and a `@@` header wherever content was skipped.
-fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
+/// and a `@@` header wherever content was skipped, naming the function the
+/// hunk is in where `path` is given and one can be found.
+fn unified(path: Option<&str>, before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
     use gix::diff::blob::{Algorithm, Diff, InternedInput, Token, sources::byte_lines};
 
     let input = InternedInput::new(byte_lines(before), byte_lines(after));
@@ -915,6 +929,14 @@ fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
             .trim_end_matches(['\r', '\n'])
             .to_string()
     };
+
+    // Searched on the old side, as git does: that is where the hunk's header
+    // positions are counted.
+    let old_text = path.map(|_| String::from_utf8_lossy(before));
+    let old_lines: Vec<&str> = old_text
+        .as_deref()
+        .map(|t| t.lines().collect())
+        .unwrap_or_default();
 
     let mut out = Vec::new();
     let mut cursor = 0u32; // next unemitted line on the "before" side
@@ -931,8 +953,12 @@ fn unified(before: &[u8], after: &[u8], context_lines: u32) -> Vec<DiffLine> {
     for hunk in diff.hunks() {
         let leading = hunk.before.start.saturating_sub(context_lines);
         if leading > cursor || out.is_empty() && leading > 0 {
+            let section = path
+                .and_then(|path| funcname::enclosing(path, &old_lines, leading as usize))
+                .map(|name| format!(" {name}"))
+                .unwrap_or_default();
             out.push(DiffLine::Hunk(format!(
-                "@@ -{},{} +{},{} @@",
+                "@@ -{},{} +{},{} @@{section}",
                 hunk.before.start + 1,
                 hunk.before.len(),
                 hunk.after.start + 1,

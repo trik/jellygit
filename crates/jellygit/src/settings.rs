@@ -73,12 +73,18 @@ pub enum Section {
     Branches,
     Tags,
     Submodules,
+    Stashes,
 }
 
 impl Section {
     /// In the order the sidebar draws them, which is also the order they are
     /// written to the settings file.
-    pub const ALL: [Section; 3] = [Section::Branches, Section::Tags, Section::Submodules];
+    pub const ALL: [Section; 4] = [
+        Section::Branches,
+        Section::Tags,
+        Section::Submodules,
+        Section::Stashes,
+    ];
 
     /// What it is called in the settings file. Lower case and stable: this is
     /// a name a hand may well type, and it is not the heading on screen.
@@ -87,6 +93,7 @@ impl Section {
             Section::Branches => "branches",
             Section::Tags => "tags",
             Section::Submodules => "submodules",
+            Section::Stashes => "stashes",
         }
     }
 }

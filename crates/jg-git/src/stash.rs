@@ -1,6 +1,6 @@
 //! Putting work aside, and getting it back.
 
-use crate::{Error, Repo};
+use crate::{Error, ObjectId, Repo};
 
 /// One entry in the stash list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,10 @@ pub struct Stash {
     pub branch: Option<String>,
     /// When it was made, as a Unix timestamp.
     pub time: i64,
+    /// The stash's own commit: what was put aside, as a commit on top of the
+    /// one it was sitting on. What it is shown by, and — unlike `index` —
+    /// something that does not change when another entry is dropped.
+    pub id: Option<ObjectId>,
 }
 
 /// Whether a stash went back cleanly.
@@ -31,7 +35,7 @@ pub enum Applied {
 /// The stash list, as git is asked for it. `%gs` is the reflog subject, which
 /// is what `git stash list` shows; NUL between records so a message containing
 /// a newline cannot be read as two entries.
-pub(crate) const LIST: [&str; 4] = ["stash", "list", "-z", "--format=%gs%x1f%ct"];
+pub(crate) const LIST: [&str; 4] = ["stash", "list", "-z", "--format=%gs%x1f%ct%x1f%H"];
 
 /// Read what [`LIST`] printed.
 pub(crate) fn parse(out: &str) -> Vec<Stash> {
@@ -39,13 +43,19 @@ pub(crate) fn parse(out: &str) -> Vec<Stash> {
         .filter(|record| !record.is_empty())
         .enumerate()
         .map(|(index, record)| {
-            let (subject, time) = record.split_once('\x1f').unwrap_or((record, ""));
+            let mut fields = record.splitn(3, '\x1f');
+            let subject = fields.next().unwrap_or_default();
+            let time = fields.next().unwrap_or_default();
+            let id = fields
+                .next()
+                .and_then(|hex| ObjectId::from_hex(hex.trim().as_bytes()).ok());
             let (branch, message) = split_subject(subject);
             Stash {
                 index,
                 message,
                 branch,
                 time: time.trim().parse().unwrap_or_default(),
+                id,
             }
         })
         .collect()
@@ -58,8 +68,9 @@ impl Repo {
     }
 
     /// The newest stash, read in-process: no git run to start just to see
-    /// whether one push added an entry.
-    fn stash_tip(&self) -> Result<Option<gix::ObjectId>, Error> {
+    /// whether one push added an entry — or whether an autostash that could
+    /// not be put back cleanly was kept.
+    pub fn stash_tip(&self) -> Result<Option<gix::ObjectId>, Error> {
         let found = self
             .inner
             .try_find_reference("refs/stash")

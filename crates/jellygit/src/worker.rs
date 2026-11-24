@@ -19,6 +19,7 @@ use jg_git::{
 use jg_graph::Layout;
 
 use crate::fill::Fill;
+use crate::owners::Owners;
 
 /// How much history to read before the Settings screen has said otherwise.
 /// Enough to cover any repository a person browses interactively, while
@@ -61,6 +62,9 @@ pub struct Loaded {
     /// Refs that point at a commit in `commits`, grouped by the row they belong
     /// against.
     pub refs_by_row: HashMap<usize, Vec<RefEntry>>,
+    /// Which branch each row's line belongs to, from the refs in
+    /// `refs_by_row`: what a track in the graph is named by under the pointer.
+    pub owners: Owners,
     /// All refs, for the sidebar, including any that fell outside the window.
     pub refs: Vec<RefEntry>,
     pub remotes: Vec<String>,
@@ -117,6 +121,8 @@ impl Loaded {
             }
         }
 
+        let owners = Owners::compute(&commits, &refs_by_row, head.branch.as_deref());
+
         Self {
             path,
             git_dir,
@@ -125,6 +131,7 @@ impl Loaded {
             generation,
             head,
             refs_by_row,
+            owners,
             refs,
             remotes,
             // Filled by the reader below. `build` lays a history out; where a
@@ -148,6 +155,8 @@ impl Loaded {
             });
         }
         self.refs_by_row.retain(|_, refs| !refs.is_empty());
+        // A hidden ref names no line either.
+        self.owners = Owners::compute(&self.commits, &self.refs_by_row, head.as_deref());
         self.hidden = hidden;
     }
 
@@ -1068,9 +1077,13 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             }
         }
         Write::Pull { remote, branch } => {
+            let stashed = repo.stash_tip().ok().flatten();
             match repo.pull(&remote, &branch).map_err(|e| e.to_string())? {
                 Pulled::UpToDate => format!("Already up to date with {remote}/{branch}"),
-                Pulled::FastForwarded { .. } => format!("Pulled {branch} from {remote}"),
+                Pulled::FastForwarded { .. } => {
+                    let pulled = format!("Pulled {branch} from {remote}");
+                    kept_back(repo, stashed, pulled)
+                }
                 Pulled::Diverged {
                     onto,
                     ahead,
@@ -1093,14 +1106,19 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
                 Integrate::Rebase => "Rebase",
                 Integrate::Merge => "Merge",
             };
+            let stashed = repo.stash_tip().ok().flatten();
             match repo
                 .integrate(onto, how, &label)
                 .map_err(|e| e.to_string())?
             {
-                Integrated::Done => match how {
-                    Integrate::Rebase => format!("Rebased onto {label}"),
-                    Integrate::Merge => format!("Merged {label}"),
-                },
+                Integrated::Done => kept_back(
+                    repo,
+                    stashed,
+                    match how {
+                        Integrate::Rebase => format!("Rebased onto {label}"),
+                        Integrate::Merge => format!("Merged {label}"),
+                    },
+                ),
                 Integrated::Stopped => format!("{verb} stopped on conflicts"),
             }
         }
@@ -1327,6 +1345,22 @@ fn reload(repo: &mut Repo, path: PathBuf, limit: usize, view: &View) -> Result<L
     loaded.remote_urls = remote_urls;
     loaded.hide(view.hidden.clone());
     Ok(loaded)
+}
+
+/// `done`, or more where the uncommitted work put aside for it could not be
+/// put back cleanly: git then leaves the collision in the working tree and
+/// keeps the work as a new stash, which is how it is told apart — the newest
+/// stash is not the one there was before.
+fn kept_back(repo: &Repo, before: Option<ObjectId>, done: String) -> String {
+    let after = repo.stash_tip().ok().flatten();
+    if after.is_some() && after != before {
+        format!(
+            "{done}. Your uncommitted changes collided with it: resolve the conflicts, \
+             then drop the stash git kept them in"
+        )
+    } else {
+        done
+    }
 }
 
 #[cfg(test)]

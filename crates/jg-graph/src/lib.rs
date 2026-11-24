@@ -71,6 +71,72 @@ pub struct Layout {
     pub lane_count: u16,
 }
 
+impl Layout {
+    /// Whose line runs down `lane` in the band below row `band`'s centre: the
+    /// row of the commit it belongs to, and the colour it is drawn in. `None`
+    /// where nothing runs there.
+    ///
+    /// A line leaving a commit straight down its own lane is that commit's. A
+    /// line that came into the lane on a diagonal — the second parent of a
+    /// merge, coming in from the side — belongs to the commit at its other
+    /// end instead: it is the merged branch's line, not the merge's.
+    pub fn line_at(&self, band: usize, lane: u16) -> Option<(usize, u16)> {
+        let row = self.rows.get(band)?;
+        let own = row.to_parents.iter().find(|l| l.lane == lane);
+        if row.lane == lane {
+            return own.map(|l| (band, l.color));
+        }
+        let into_next = self
+            .rows
+            .get(band + 1)
+            .and_then(|next| next.from_children.iter().find(|l| l.lane == lane));
+        let color = row
+            .through
+            .iter()
+            .find(|l| l.lane == lane)
+            .or(into_next)?
+            .color;
+
+        // Up the lane to where the line started.
+        for k in (0..band).rev() {
+            let above = &self.rows[k];
+            if above.through.iter().any(|l| l.lane == lane) {
+                continue;
+            }
+            if !above.to_parents.iter().any(|l| l.lane == lane) {
+                return None;
+            }
+            if above.lane == lane {
+                return Some((k, color));
+            }
+            return self.end_of(k + 1, lane).map(|end| (end, color));
+        }
+        None
+    }
+
+    /// The row where the line in `lane` at row `from`'s centre ends in a dot.
+    fn end_of(&self, from: usize, lane: u16) -> Option<usize> {
+        let mut j = from;
+        loop {
+            let row = self.rows.get(j)?;
+            if row.lane == lane {
+                return Some(j);
+            }
+            if self
+                .rows
+                .get(j + 1)
+                .is_some_and(|next| next.from_children.iter().any(|l| l.lane == lane))
+            {
+                return Some(j + 1);
+            }
+            if !row.through.iter().any(|l| l.lane == lane) {
+                return None;
+            }
+            j += 1;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Active<Id> {
     expects: Id,
@@ -309,6 +375,34 @@ mod tests {
 
     fn lay(commits: &[C]) -> Layout {
         layout(commits, |c| c.0, |c| &c.1)
+    }
+
+    /// M merges F into the mainline, so M's second line comes in from the
+    /// side and runs down F's lane:
+    ///
+    ///   M       row 0, lane 0
+    ///   |    ///   A |     row 1, lane 0
+    ///   | F     row 2, lane 1
+    ///   |/
+    ///   R       row 3
+    #[test]
+    fn a_line_belongs_to_the_commit_it_leaves_or_the_branch_it_brings_in() {
+        let l = lay(&[C(4, vec![3, 2]), C(3, vec![1]), C(2, vec![1]), C(1, vec![])]);
+        assert_eq!(l.rows[2].lane, 1);
+
+        // M's own line, straight down.
+        assert_eq!(l.line_at(0, 0).map(|(row, _)| row), Some(0));
+        assert_eq!(l.line_at(1, 0).map(|(row, _)| row), Some(1));
+        // Beside A, the line in lane 1 is F's, not M's that it came from.
+        assert_eq!(l.line_at(1, 1).map(|(row, _)| row), Some(2));
+        // And it is drawn in F's colour.
+        assert_eq!(
+            l.line_at(1, 1).map(|(_, color)| color),
+            Some(l.rows[2].color)
+        );
+        // Nothing runs in a lane nobody uses.
+        assert_eq!(l.line_at(1, 5), None);
+        assert_eq!(l.line_at(9, 0), None);
     }
 
     /// A ─ B ─ C, newest first. Everything stays in lane 0.

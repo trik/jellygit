@@ -607,6 +607,26 @@ fn eye(
     (hit.clicked(), hit.hovered())
 }
 
+/// One of the sidebar's sections, boxed: its heading and its list on a card
+/// of their own, so that where one section ends and the next begins is drawn
+/// rather than left to the spacing — which, with folders open inside folders,
+/// it stopped being.
+pub fn section_box<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(p.bg_raised)
+        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .corner_radius(radius::MD)
+        .inner_margin(egui::Margin::same(space::SP_2 as i8))
+        .outer_margin(egui::Margin::symmetric(space::SP_3 as i8, 0))
+        .show(ui, |ui| {
+            // The whole width, folded or not, so the boxes down the sidebar
+            // line up rather than each being as wide as its heading.
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
 /// A heading over one of the sidebar's lists: a chevron saying whether it is
 /// folded, the icon for what is in it, and its name. Clicking anywhere on it
 /// folds or unfolds the list.

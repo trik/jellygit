@@ -10,6 +10,7 @@ mod fill;
 mod graph;
 mod hidden;
 mod icons;
+mod owners;
 mod prefs;
 mod recent;
 mod search;

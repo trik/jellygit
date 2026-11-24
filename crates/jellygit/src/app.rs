@@ -17,6 +17,7 @@ use crate::diff;
 use crate::graph::{self, Metrics, Node};
 use crate::hidden;
 use crate::icons::{self, Icon};
+use crate::owners;
 use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
@@ -275,6 +276,11 @@ struct Tab {
     /// The top row asked for last, so the worker is nudged when the view moves
     /// rather than once a frame while it sits still.
     filling_from: Option<usize>,
+    /// The widest author name drawn so far in this walk, as `(generation,
+    /// width)`. The author column is sized to it: grown as wider names scroll
+    /// into view, never shrunk under the pointer, and started again when the
+    /// history is read again.
+    author_w: (u64, f32),
     /// Which refs the history is walked from. Not saved: like the remote
     /// picker, this lasts as long as the window. A view narrowed three days ago
     /// and forgotten is a repository that looks like it has lost commits.
@@ -321,6 +327,10 @@ struct Tab {
     submodule_states: HashMap<String, jg_git::Submodule>,
     /// Whether the stash list is open.
     showing_stashes: bool,
+    /// The stash open in the detail pane, by its commit — which, unlike its
+    /// place in the list, survives another one being dropped. Exclusive with
+    /// `selected`: the pane shows one thing.
+    shown_stash: Option<ObjectId>,
     /// Message being typed into the "put this aside" dialog, when it is open,
     /// and whether untracked files should go too.
     stashing: Option<(String, bool)>,
@@ -369,6 +379,7 @@ impl Tab {
             scroll_to: None,
             filling: false,
             filling_from: None,
+            author_w: (0, 0.0),
             scope: Scope::default(),
             detail: Detail::default(),
             diff_cache: HashMap::new(),
@@ -389,6 +400,7 @@ impl Tab {
             stashes: Vec::new(),
             submodule_states: HashMap::new(),
             showing_stashes: false,
+            shown_stash: None,
             stashing: None,
             watch: None,
             watching: None,
@@ -1268,6 +1280,7 @@ impl App {
         let id = commit.id;
         let tab = self.tab_mut();
         tab.selected = Some(row);
+        tab.shown_stash = None;
         tab.detail = Detail {
             commit: Some(id),
             ..Default::default()
@@ -1497,7 +1510,12 @@ impl eframe::App for App {
                 self.status_bar(ui);
             });
 
-        if self.tab().view == View::History && self.tab().selected.is_some() {
+        // A stash popped or dropped from under the pane takes it with it.
+        if self.tab().shown_stash.is_some() && self.shown_stash().is_none() {
+            self.tab_mut().shown_stash = None;
+        }
+        let stash_shown = self.tab().shown_stash.is_some();
+        if self.tab().view == View::History && (self.tab().selected.is_some() || stash_shown) {
             let mut close = false;
             // The same panel either way — only which edge it is docked to
             // changes, so there is one detail pane and not two that have to be
@@ -1506,14 +1524,14 @@ impl eframe::App for App {
                 widgets::panel(
                     ui,
                     &p,
-                    widgets::Title::Label("Commit"),
+                    widgets::Title::Label(if stash_shown { "Stash" } else { "Commit" }),
                     |ui| {
                         // The design system's close on the detail panel: the
                         // pane is one of two on the screen, and being able to
                         // put it away is what makes the other one worth having
                         // full width.
                         if widgets::icon_button(ui, &p, Icon::X, false)
-                            .on_hover_text("Close the commit detail")
+                            .on_hover_text("Close the detail")
                             .clicked()
                         {
                             close = true;
@@ -1546,6 +1564,7 @@ impl eframe::App for App {
             }
             if close {
                 self.tab_mut().selected = None;
+                self.tab_mut().shown_stash = None;
             }
         }
 
@@ -1794,14 +1813,6 @@ impl App {
             .map(|(i, c)| (c.id, i))
             .collect();
 
-        // Reserved before the list rather than drawn after it. A `ScrollArea`
-        // takes the height available when it is *created*, so a card added
-        // afterwards is laid out over the bottom of the list — which is what
-        // was happening, and read as the sidebar refusing to scroll at all.
-        egui::Panel::bottom("stash-card")
-            .exact_size(STASH_CARD_H)
-            .show(ui, |ui| self.stash_card(ui));
-
         egui::ScrollArea::vertical().show(ui, |ui| {
             // The rows truncate themselves; this is for the plain labels
             // between them — a submodule's note — which would otherwise wrap
@@ -1828,50 +1839,69 @@ impl App {
                     continue;
                 }
 
-                ui.add_space(space::SP_5);
-                let open = !self.settings.collapsed.is(section);
-                // Only Branches has a control of its own; the rest give the
-                // whole row to the heading.
-                let action = (kind == RefKind::LocalBranch).then_some((Icon::Plus, "New branch"));
-                // Every tag at once, as there is for a remote: tags pile up,
-                // and a release history's worth of labels is often noise.
-                let tags: Vec<String> = group.iter().map(|e| e.full_name()).collect();
-                let all_hidden = tags.iter().all(|n| self.is_hidden(n));
-                let heading = widgets::section_header(
-                    ui,
-                    &p,
-                    icon,
-                    widgets::Title::Label(title),
-                    open,
-                    action,
-                    (kind == RefKind::Tag).then_some(all_hidden),
-                );
-                if heading.acted {
-                    self.tab_mut().naming_branch = Some(String::new());
-                }
-                if heading.toggled {
-                    self.set_hidden(tags, !all_hidden);
-                }
-                if heading.folded {
-                    self.fold(section);
-                }
-                if open {
-                    ui.add_space(space::SP_1);
-                    let nodes = tree::build(group.into_iter().map(|e| (e.name.clone(), e.clone())));
-                    let key = match kind {
-                        RefKind::Tag => "tags",
-                        _ => "branches",
-                    };
-                    self.ref_tree(ui, &p, &nodes, key, 0, head.as_deref(), &rows);
-                }
+                ui.add_space(space::SP_4);
+                widgets::section_box(ui, &p, |ui| {
+                    let open = !self.settings.collapsed.is(section);
+                    // Only Branches has a control of its own; the rest give the
+                    // whole row to the heading.
+                    let action =
+                        (kind == RefKind::LocalBranch).then_some((Icon::Plus, "New branch"));
+                    // Every tag at once, as there is for a remote: tags pile up,
+                    // and a release history's worth of labels is often noise.
+                    let tags: Vec<String> = group.iter().map(|e| e.full_name()).collect();
+                    let all_hidden = tags.iter().all(|n| self.is_hidden(n));
+                    let heading = widgets::section_header(
+                        ui,
+                        &p,
+                        icon,
+                        widgets::Title::Label(title),
+                        open,
+                        action,
+                        (kind == RefKind::Tag).then_some(all_hidden),
+                    );
+                    if heading.acted {
+                        self.tab_mut().naming_branch = Some(String::new());
+                    }
+                    if heading.toggled {
+                        self.set_hidden(tags, !all_hidden);
+                    }
+                    if heading.folded {
+                        self.fold(section);
+                    }
+                    if open {
+                        ui.add_space(space::SP_1);
+                        let nodes =
+                            tree::build(group.into_iter().map(|e| (e.name.clone(), e.clone())));
+                        let key = match kind {
+                            RefKind::Tag => "tags",
+                            _ => "branches",
+                        };
+                        self.ref_tree(ui, &p, &nodes, key, 0, head.as_deref(), &rows);
+                    }
+                });
 
                 if kind == RefKind::LocalBranch {
                     self.remote_sections(ui, &refs, &remotes, &rows);
                 }
             }
 
-            self.submodule_list(ui, &submodules, &inside, &root);
+            if !submodules.is_empty() {
+                ui.add_space(space::SP_4);
+                widgets::section_box(ui, &p, |ui| {
+                    self.submodule_list(ui, &submodules, &inside, &root)
+                });
+            }
+
+            ui.add_space(space::SP_4);
+            widgets::section_box(ui, &p, |ui| self.stash_section(ui));
+            ui.add_space(space::SP_4);
         });
+
+        // The shortcut the design system put on the stash card. Command on
+        // macOS, Ctrl elsewhere, which is what egui's `command` already means.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.tab_mut().showing_stashes = true;
+        }
     }
 
     /// One section per remote, in place of the single `REMOTES` list.
@@ -1912,72 +1942,76 @@ impl App {
         }
 
         for (remote, branches) in groups {
-            ui.add_space(space::SP_5);
-            let open = !self.settings.collapsed.is_remote(remote);
-            // The whole remote at once: a fork or a colleague's remote is
-            // often only wanted out of the way. Its `HEAD` goes with the
-            // branch it points at — see `jg_git::visible`.
-            let names: Vec<String> = branches.iter().map(|(e, _)| e.full_name()).collect();
-            let all_hidden = !names.is_empty() && names.iter().all(|n| self.is_hidden(n));
-            let heading = widgets::section_header(
-                ui,
-                &p,
-                Icon::Cloud,
-                // As written: a remote's name is an identifier, and this is
-                // the one heading on the screen somebody may have to retype.
-                widgets::Title::Path(remote),
-                open,
-                None,
-                (!names.is_empty()).then_some(all_hidden),
-            );
-            if heading.folded {
-                self.settings.collapsed.toggle_remote(remote);
-                self.settings.save();
-            }
-            if heading.toggled {
-                self.set_hidden(names, !all_hidden);
-            }
-            let remote = remote.to_owned();
-            heading.response.context_menu(|ui| {
-                if ui.button("Change URL…").clicked() {
-                    let current = self
-                        .tab()
-                        .repo
-                        .as_ref()
-                        .and_then(|r| r.remote_urls.get(&remote))
-                        .cloned();
-                    self.edit_remote(RemoteEdit::url(&remote, current.as_deref()));
-                    ui.close();
+            ui.add_space(space::SP_4);
+            widgets::section_box(ui, &p, |ui| {
+                let open = !self.settings.collapsed.is_remote(remote);
+                // The whole remote at once: a fork or a colleague's remote is
+                // often only wanted out of the way. Its `HEAD` goes with the
+                // branch it points at — see `jg_git::visible`.
+                let names: Vec<String> = branches.iter().map(|(e, _)| e.full_name()).collect();
+                let all_hidden = !names.is_empty() && names.iter().all(|n| self.is_hidden(n));
+                let heading = widgets::section_header(
+                    ui,
+                    &p,
+                    Icon::Cloud,
+                    // As written: a remote's name is an identifier, and this is
+                    // the one heading on the screen somebody may have to retype.
+                    widgets::Title::Path(remote),
+                    open,
+                    None,
+                    (!names.is_empty()).then_some(all_hidden),
+                );
+                if heading.folded {
+                    self.settings.collapsed.toggle_remote(remote);
+                    self.settings.save();
                 }
-                if ui.button("Rename…").clicked() {
-                    self.edit_remote(RemoteEdit::rename(&remote));
-                    ui.close();
+                if heading.toggled {
+                    self.set_hidden(names, !all_hidden);
                 }
-                if ui
-                    .button("Remove")
-                    .on_hover_text("Drops the remote and the branches under it. Nothing is pushed.")
-                    .clicked()
-                {
-                    self.edit_remote(RemoteEdit::remove(&remote));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Add a remote…").clicked() {
-                    self.edit_remote(RemoteEdit::add());
-                    ui.close();
-                }
-            });
+                let remote = remote.to_owned();
+                heading.response.context_menu(|ui| {
+                    if ui.button("Change URL…").clicked() {
+                        let current = self
+                            .tab()
+                            .repo
+                            .as_ref()
+                            .and_then(|r| r.remote_urls.get(&remote))
+                            .cloned();
+                        self.edit_remote(RemoteEdit::url(&remote, current.as_deref()));
+                        ui.close();
+                    }
+                    if ui.button("Rename…").clicked() {
+                        self.edit_remote(RemoteEdit::rename(&remote));
+                        ui.close();
+                    }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text(
+                            "Drops the remote and the branches under it. Nothing is pushed.",
+                        )
+                        .clicked()
+                    {
+                        self.edit_remote(RemoteEdit::remove(&remote));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Add a remote…").clicked() {
+                        self.edit_remote(RemoteEdit::add());
+                        ui.close();
+                    }
+                });
 
-            if !open {
-                continue;
-            }
-            ui.add_space(space::SP_1);
-            let nodes = tree::build(
-                branches
-                    .into_iter()
-                    .map(|(entry, branch)| (branch.to_owned(), entry.clone())),
-            );
-            self.ref_tree(ui, &p, &nodes, &format!("remote/{remote}"), 0, None, rows);
+                if !open {
+                    return;
+                }
+                ui.add_space(space::SP_1);
+                let nodes = tree::build(
+                    branches
+                        .into_iter()
+                        .map(|(entry, branch)| (branch.to_owned(), entry.clone())),
+                );
+                self.ref_tree(ui, &p, &nodes, &format!("remote/{remote}"), 0, None, rows);
+            });
         }
 
         // Drawn whatever the list holds, because with no remotes at all there
@@ -2295,7 +2329,6 @@ impl App {
         }
         let p = self.palette;
 
-        ui.add_space(space::SP_5);
         let open = !self.settings.collapsed.is(Section::Submodules);
         if widgets::section_header(
             ui,
@@ -2363,55 +2396,171 @@ impl App {
         }
     }
 
-    /// The design system's pinned card at the foot of the sidebar: how much is
-    /// put away, and the way in to it.
-    fn stash_card(&mut self, ui: &mut egui::Ui) {
-        if self.tab().repo.is_none() {
+    /// What is put away, under the refs: one row a stash, newest first.
+    /// Clicking one shows it in the detail pane as a commit is shown — what
+    /// it changed, file by file — with what can be done to it.
+    fn stash_section(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let stashes = self.tab().stashes.clone();
+        let shown = self.tab().shown_stash;
+        let busy = self.tab().busy;
+
+        let open = !self.settings.collapsed.is(Section::Stashes);
+        let heading = widgets::section_header(
+            ui,
+            &p,
+            Icon::Stash,
+            widgets::Title::Label("Stashes"),
+            open,
+            Some((Icon::Plus, "Stash the working tree")),
+            None,
+        );
+        if heading.acted {
+            self.tab_mut().stashing = Some((String::new(), false));
+        }
+        if heading.folded {
+            self.fold(Section::Stashes);
+        }
+        if !open {
             return;
         }
-        let p = self.palette;
-        let n = self.tab().stashes.len();
+        ui.add_space(space::SP_1);
 
-        // Pinned by the panel it is drawn in — see `refs_sidebar` — rather
-        // than left to follow the branch list, which is what stops it drifting
-        // up the sidebar in a repository with three branches.
-        {
-            ui.add_space(space::SP_4);
+        if stashes.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(space::SP_4);
-                let (rect, hit) = ui.allocate_exact_size(
-                    vec2(chrome::SIDEBAR_W - space::SP_4 * 2.0, 30.0),
-                    Sense::click(),
+                ui.label(
+                    RichText::new("Nothing stashed")
+                        .font(style::ui(text::FS_11))
+                        .color(p.fg_muted),
                 );
-                ui.painter().rect_filled(rect, radius::MD, p.accent_soft);
-                ui.painter().text(
-                    pos2(rect.min.x + space::SP_3, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    match n {
-                        0 => "Nothing stashed".to_owned(),
-                        1 => "1 stash".to_owned(),
-                        n => format!("{n} stashes"),
-                    },
-                    style::ui(text::FS_11),
-                    if n == 0 { p.fg_muted } else { p.fg_secondary },
-                );
-                ui.painter().text(
-                    pos2(rect.max.x - space::SP_3, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    "Ctrl+S",
-                    style::mono(text::FS_11),
-                    p.fg_muted,
-                );
-                if hit.on_hover_text("What has been put aside").clicked() {
-                    self.tab_mut().showing_stashes = true;
+            });
+            ui.add_space(space::SP_2);
+            return;
+        }
+
+        let now = now();
+        let mut act = None;
+        let mut picked = None;
+        for stash in &stashes {
+            let selected = stash.id.is_some() && stash.id == shown;
+            let response = stash_row(ui, &p, stash, selected, now);
+            let response = response.on_hover_text(stash_title(stash));
+            if response.clicked() {
+                picked = Some(stash.clone());
+            }
+            response.context_menu(|ui| {
+                if let Some(write) = stash_menu(ui, stash, busy) {
+                    act = Some(write);
+                    ui.close();
                 }
             });
         }
+        ui.add_space(space::SP_1);
 
-        // The shortcut the design system puts on the card. Command on macOS,
-        // Ctrl elsewhere, which is what egui's `command` already means.
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-            self.tab_mut().showing_stashes = true;
+        if let Some(stash) = picked {
+            self.show_stash(&stash);
+        }
+        if let Some(write) = act {
+            self.write(write);
+        }
+    }
+
+    /// Open `stash` in the detail pane, in place of whatever commit was there.
+    fn show_stash(&mut self, stash: &jg_git::Stash) {
+        let Some(id) = stash.id else { return };
+        let tab = self.tab_mut();
+        // The detail pane belongs to the history screen.
+        tab.view = View::History;
+        if tab.shown_stash == Some(id) {
+            return;
+        }
+        tab.selected = None;
+        tab.shown_stash = Some(id);
+        tab.detail = Detail {
+            commit: Some(id),
+            ..Default::default()
+        };
+        tab.diff_cache.clear();
+        tab.worker.send(Request::Changes(id));
+    }
+
+    /// The stash on show in the detail pane, while it is still in the list:
+    /// one applied with Pop, or dropped, has nothing left to show.
+    fn shown_stash(&self) -> Option<jg_git::Stash> {
+        let id = self.tab().shown_stash?;
+        self.tab()
+            .stashes
+            .iter()
+            .find(|s| s.id == Some(id))
+            .cloned()
+    }
+
+    /// The top of the detail pane for a stash: what it is called, where it
+    /// was made, and getting it back.
+    fn stash_header(&mut self, ui: &mut egui::Ui, stash: &jg_git::Stash) {
+        let p = self.palette;
+        ui.label(
+            RichText::new(&stash.message)
+                .font(style::semibold(text::FS_15))
+                .color(p.fg_primary),
+        );
+        ui.add_space(space::SP_1);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("stash@{{{}}}", stash.index))
+                    .font(style::mono(text::FS_12))
+                    .color(p.accent),
+            );
+            if let Some(branch) = &stash.branch {
+                ui.label(
+                    RichText::new(format!("on {branch}"))
+                        .font(style::mono(text::FS_12))
+                        .color(p.fg_secondary),
+                );
+            }
+            ui.label(
+                RichText::new(format_date(stash.time))
+                    .font(style::mono(text::FS_11))
+                    .color(p.fg_muted),
+            );
+        });
+        ui.add_space(space::SP_3);
+
+        let ready = !self.tab().busy;
+        let mut write = None;
+        ui.horizontal_wrapped(|ui| {
+            let button = |ui: &mut egui::Ui, label: &str, hint: &str| {
+                widgets::button(
+                    ui,
+                    &p,
+                    widgets::Variant::Secondary,
+                    widgets::Size::Small,
+                    None,
+                    label,
+                    ready,
+                )
+                .on_hover_text(hint)
+                .clicked()
+            };
+            if button(ui, "Pop", "Put the work back and forget the stash") {
+                write = Some(Write::StashApply {
+                    index: stash.index,
+                    pop: true,
+                });
+            }
+            if button(ui, "Apply", "Put the work back and keep the stash") {
+                write = Some(Write::StashApply {
+                    index: stash.index,
+                    pop: false,
+                });
+            }
+            if button(ui, "Drop", "Throw this away. There is no undo.") {
+                write = Some(Write::StashDrop { index: stash.index });
+            }
+        });
+        if let Some(write) = write {
+            self.write(write);
         }
     }
 
@@ -4325,6 +4474,11 @@ impl App {
         let background = p.bg_surface;
         let mut clicked = None;
         let mut fill_from = None;
+        let generation = repo.generation;
+        let mut author_w = match tab.author_w {
+            (seen, w) if seen == generation => w,
+            _ => 0.0,
+        };
 
         // Only the visible rows are laid out and painted. This is what keeps a
         // hundred-thousand-commit history scrolling at frame rate: the cost of
@@ -4366,11 +4520,21 @@ impl App {
                     graph::segments(i, row, &m, &mut segments);
                 }
             }
+            // The line under the pointer, where it is over the graph: the row
+            // of the commit it belongs to and the colour it is drawn in.
+            let track = response
+                .hover_pos()
+                .filter(|at| at.x < top.x + gutter)
+                .and_then(|at| track_at(&repo.layout, &m, (at - origin).to_vec2()));
+
             // Hovering a row fades every branch line but the one it sits
-            // on, so a single history can be followed down the page.
-            let focus = hover
-                .and_then(|i| repo.layout.rows.get(i))
-                .map(|row| row.color);
+            // on, so a single history can be followed down the page; hovering
+            // a line, every line but that one.
+            let focus = track.map(|(_, color)| color).or_else(|| {
+                hover
+                    .and_then(|i| repo.layout.rows.get(i))
+                    .map(|row| row.color)
+            });
             graph::paint(&painter, &segments, origin, &p, focus, &m);
 
             // Fixed column edges, so the eye can scan straight down them
@@ -4378,12 +4542,35 @@ impl App {
             // Right to left: age, author, hash, and the summary takes what
             // is left. Each boundary is derived from the one to its right so
             // the columns cannot drift into each other.
+            // The author column is as wide as the names in it, within
+            // bounds: a fixed 150 is mostly empty where everyone signs with
+            // three letters, and that is room the summary needed.
+            for i in range.clone() {
+                if let Some(author) = repo.commits.get(i).and_then(Commit::author_name) {
+                    let w = painter
+                        .layout_no_wrap(
+                            author.to_owned(),
+                            style::ui(text::FS_12),
+                            Color32::PLACEHOLDER,
+                        )
+                        .rect
+                        .width();
+                    author_w = author_w.max(w);
+                }
+            }
+            let author_col =
+                (AVATAR + space::SP_2 + author_w + space::SP_5).clamp(AUTHOR_MIN_W, AUTHOR_W);
+
             let right = top.x + full;
             let age_right = right - space::SP_5;
             let age_left = age_right - AGE_W;
-            let author_left = age_left - AUTHOR_W;
+            let author_left = age_left - author_col;
             let hash_left = author_left - HASH_W;
             let summary_end = hash_left - space::SP_5;
+            // How far the ref chips may reach: into the summary column, but
+            // never over the columns after it, and leaving the summary some
+            // words of its own.
+            let chips_end = summary_end - ((summary_end - (top.x + gutter)) * 0.4).min(CHIPS_LEAVE);
 
             let now = now();
 
@@ -4435,17 +4622,34 @@ impl App {
                 );
 
                 let mut x = top.x + gutter;
-                for entry in repo.refs_by_row.get(&i).into_iter().flatten() {
+                let refs: Vec<&RefEntry> = repo.refs_by_row.get(&i).into_iter().flatten().collect();
+                for (n, entry) in refs.iter().enumerate() {
                     let is_head_ref = entry.kind == RefKind::LocalBranch
                         && repo.head.branch.as_deref() == Some(&entry.name);
-                    x = badge(
+                    let after = refs.len() - n - 1;
+                    // Room for a `+N` after this one, where there will be more.
+                    let room = chips_end - x - if after > 0 { MORE_W } else { 0.0 };
+                    match badge(
                         pos2(x, y),
                         &entry.name,
                         entry.kind,
                         is_head_ref,
                         fade(ref_color(&p, entry.kind, is_head_ref)),
+                        room,
                         ui,
-                    );
+                    ) {
+                        Some(end) => x = end,
+                        // Not even a shortened one fits: say how many there
+                        // are instead, and name them under the pointer.
+                        None => {
+                            x = more(pos2(x, y), &refs[n..], fade(p.fg_muted), i, ui);
+                            break;
+                        }
+                    }
+                    if x > chips_end - CHIP_MIN_W && after > 0 {
+                        x = more(pos2(x, y), &refs[n + 1..], fade(p.fg_muted), i, ui);
+                        break;
+                    }
                 }
 
                 let summary_left = x + space::SP_2;
@@ -4517,7 +4721,7 @@ impl App {
                     None => skeleton(
                         &painter,
                         pos2(name_left, y),
-                        AUTHOR_W - AVATAR - space::SP_4,
+                        author_col - AVATAR - space::SP_4,
                         p.fg_muted,
                     ),
                 }
@@ -4542,6 +4746,16 @@ impl App {
                 .any(|i| repo.commits.get(i).is_some_and(|c| c.details.is_none()));
             fill_from = unread.then_some(range.start);
 
+            // Named under the pointer: far down a history the label that
+            // said whose line this is has long scrolled away.
+            if let Some((owner, color)) = track
+                && let Some(line) = repo.owners.name(owner, &repo.commits)
+            {
+                response.clone().on_hover_ui_at_pointer(|ui| {
+                    track_tip(ui, &p, &line, p.lanes.get(color));
+                });
+            }
+
             if response.clicked()
                 && let Some(row) = hover
                 && row < rows
@@ -4549,6 +4763,8 @@ impl App {
                 clicked = Some(row);
             }
         });
+
+        self.tab_mut().author_w = (generation, author_w);
 
         if fill_from != self.tab().filling_from {
             self.tab_mut().filling_from = fill_from;
@@ -4565,77 +4781,84 @@ impl App {
     fn detail_pane(&mut self, ui: &mut egui::Ui) {
         let tab = self.tab();
         let Some(repo) = &tab.repo else { return };
-        let Some(commit) = self
-            .tab()
-            .selected
-            .and_then(|i| repo.commits.get(i))
-            .cloned()
-        else {
-            return;
+        // A stash is a commit on top of the one it was made on, so below its
+        // header it is shown exactly as a commit is.
+        let stash = self.shown_stash();
+        let commit = match &stash {
+            Some(_) => None,
+            None => match tab.selected.and_then(|i| repo.commits.get(i)).cloned() {
+                Some(commit) => Some(commit),
+                None => return,
+            },
         };
 
         let p = self.palette;
 
-        // Everything above the rule is prose — a title, a line of facts, a row
-        // of buttons and a message — so it takes the design system's body
-        // inset. Only the file list and the diff below it run to the panel's
-        // edges, which is the rule `widgets::padded` is written down against.
-        widgets::padded(ui, |ui| {
-            ui.label(
-                RichText::new(commit.summary().unwrap_or("reading…"))
-                    .font(style::semibold(text::FS_15))
-                    .color(if commit.details.is_some() {
-                        p.fg_primary
-                    } else {
-                        p.fg_muted
-                    }),
-            );
-            ui.add_space(space::SP_1);
-            ui.horizontal(|ui| {
+        if let Some(stash) = &stash {
+            widgets::padded(ui, |ui| self.stash_header(ui, stash));
+        }
+        if let Some(commit) = commit {
+            // Everything above the rule is prose — a title, a line of facts, a row
+            // of buttons and a message — so it takes the design system's body
+            // inset. Only the file list and the diff below it run to the panel's
+            // edges, which is the rule `widgets::padded` is written down against.
+            widgets::padded(ui, |ui| {
                 ui.label(
-                    RichText::new(short_hash(&commit.id))
-                        .font(style::mono(text::FS_12))
-                        .color(p.accent),
+                    RichText::new(commit.summary().unwrap_or("reading…"))
+                        .font(style::semibold(text::FS_15))
+                        .color(if commit.details.is_some() {
+                            p.fg_primary
+                        } else {
+                            p.fg_muted
+                        }),
                 );
-                // The hash above is always there; the rest of the line is not, and
-                // an empty `name <>` reads as a commit with a broken author rather
-                // than as one still being read.
-                if let Some(details) = &commit.details {
+                ui.add_space(space::SP_1);
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} <{}>",
-                            details.author_name, details.author_email
-                        ))
-                        .font(style::ui(text::FS_12))
-                        .color(p.fg_secondary),
+                        RichText::new(short_hash(&commit.id))
+                            .font(style::mono(text::FS_12))
+                            .color(p.accent),
                     );
-                    ui.label(
-                        RichText::new(format_date(details.time))
-                            .font(style::mono(text::FS_11))
-                            .color(p.fg_muted),
-                    );
+                    // The hash above is always there; the rest of the line is not, and
+                    // an empty `name <>` reads as a commit with a broken author rather
+                    // than as one still being read.
+                    if let Some(details) = &commit.details {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} <{}>",
+                                details.author_name, details.author_email
+                            ))
+                            .font(style::ui(text::FS_12))
+                            .color(p.fg_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format_date(details.time))
+                                .font(style::mono(text::FS_11))
+                                .color(p.fg_muted),
+                        );
+                    }
+                });
+                ui.add_space(space::SP_3);
+                self.commit_actions(ui, commit.id);
+
+                if !commit.body().unwrap_or_default().is_empty() {
+                    ui.add_space(space::SP_3);
+                    // Capped and scrolled: a long message would otherwise push the diff
+                    // down to a couple of visible lines, and the diff is what the pane
+                    // is for.
+                    egui::ScrollArea::vertical()
+                        .id_salt("body")
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(commit.body().unwrap_or_default())
+                                    .font(style::ui(text::FS_12))
+                                    .color(p.fg_secondary),
+                            );
+                        });
                 }
             });
-            ui.add_space(space::SP_3);
-            self.commit_actions(ui, commit.id);
-
-            if !commit.body().unwrap_or_default().is_empty() {
-                ui.add_space(space::SP_3);
-                // Capped and scrolled: a long message would otherwise push the diff
-                // down to a couple of visible lines, and the diff is what the pane
-                // is for.
-                egui::ScrollArea::vertical()
-                    .id_salt("body")
-                    .max_height(90.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(commit.body().unwrap_or_default())
-                                .font(style::ui(text::FS_12))
-                                .color(p.fg_secondary),
-                        );
-                    });
-            }
-        });
+        }
         ui.separator();
 
         let Some(changes) = self.tab().detail.changes.clone() else {
@@ -4795,7 +5018,18 @@ impl App {
 /// system asks for fixed columns so the eye can scan down them; a ragged edge
 /// is what makes a dense list tiring to read.
 const HASH_W: f32 = 62.0;
+/// The most the author column takes; it is sized to the names in it below
+/// that.
 const AUTHOR_W: f32 = 150.0;
+/// The least it takes: room for the avatar and a few letters, and for the
+/// skeleton bar while names are still arriving.
+const AUTHOR_MIN_W: f32 = 72.0;
+/// How much of the summary column the ref chips leave to the summary, at most.
+const CHIPS_LEAVE: f32 = 160.0;
+/// The narrowest a shortened chip is worth drawing: its glyph and an ellipsis.
+const CHIP_MIN_W: f32 = 44.0;
+/// Room for a `+N` after the chips that fit.
+const MORE_W: f32 = 30.0;
 const AGE_W: f32 = 44.0;
 
 /// The commit detail, at the width `HistoryScreen.jsx` gives it.
@@ -4941,20 +5175,174 @@ fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Color32 {
     }
 }
 
-/// Draw a ref badge and return the x coordinate the next one should start at.
+/// One stash in the sidebar: its message, cut to the row, and how long ago.
+fn stash_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    stash: &jg_git::Stash,
+    selected: bool,
+    now: i64,
+) -> egui::Response {
+    const H: f32 = 24.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, radius::XS, p.bg_selected);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+            0,
+            p.accent,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius::XS, p.bg_hover);
+    }
+
+    let glyph = icons::size::ROW;
+    let x = rect.min.x + space::SP_4;
+    icons::image(Icon::Stash, glyph, p.fg_muted).paint_at(
+        ui,
+        egui::Rect::from_center_size(pos2(x + glyph / 2.0, rect.center().y), vec2(glyph, glyph)),
+    );
+
+    let age = painter.text(
+        pos2(rect.max.x - space::SP_3, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format_age(stash.time, now),
+        style::mono(text::FS_11),
+        p.fg_muted,
+    );
+    let start = x + glyph + space::SP_3;
+    let mut job = egui::text::LayoutJob::single_section(
+        stash.message.clone(),
+        egui::TextFormat {
+            font_id: style::ui(text::FS_12),
+            color: if selected {
+                p.fg_primary
+            } else {
+                p.fg_secondary
+            },
+            ..Default::default()
+        },
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((age.min.x - space::SP_3 - start).max(0.0));
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(start, rect.center().y - galley.size().y / 2.0),
+        galley,
+        p.fg_secondary,
+    );
+    response
+}
+
+/// A stash's whole name, for its tooltip: the row cuts the message short.
+fn stash_title(stash: &jg_git::Stash) -> String {
+    let mut out = format!("stash@{{{}}}  {}", stash.index, stash.message);
+    if let Some(branch) = &stash.branch {
+        out.push_str(&format!("\non {branch}"));
+    }
+    out
+}
+
+/// What can be done to a stash from its row, without opening it.
+fn stash_menu(ui: &mut egui::Ui, stash: &jg_git::Stash, busy: bool) -> Option<Write> {
+    let mut item = |label: &str| ui.add_enabled(!busy, egui::Button::new(label)).clicked();
+    if item("Pop") {
+        return Some(Write::StashApply {
+            index: stash.index,
+            pop: true,
+        });
+    }
+    if item("Apply") {
+        return Some(Write::StashApply {
+            index: stash.index,
+            pop: false,
+        });
+    }
+    if item("Drop") {
+        return Some(Write::StashDrop { index: stash.index });
+    }
+    None
+}
+
+/// The line at `at`, in content space, as [`jg_graph::Layout::line_at`] has
+/// it: on a dot, the dot's own commit; between two rows, whatever runs down
+/// that lane.
+fn track_at(layout: &jg_graph::Layout, m: &Metrics, at: egui::Vec2) -> Option<(usize, u16)> {
+    let lane = ((at.x - m.margin) / m.lane_width).floor();
+    if lane < 0.0 || at.y < 0.0 || lane >= f32::from(layout.lane_count) {
+        return None;
+    }
+    let lane = lane as u16;
+    let row = (at.y / m.row_height).floor() as usize;
+    let centre = m.row_y(row);
+    let dot = layout.rows.get(row)?;
+    if dot.lane == lane && (at.y - centre).abs() <= m.head_radius {
+        return Some((row, dot.color));
+    }
+    let band = if at.y >= centre {
+        row
+    } else {
+        row.checked_sub(1)?
+    };
+    layout.line_at(band, lane)
+}
+
+/// What a track is: its branch, as a chip would name it, and for a branch
+/// that is gone, where it went.
+fn track_tip(ui: &mut egui::Ui, p: &Palette, line: &owners::LineName, color: Color32) {
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, color);
+        ui.label(
+            RichText::new(line.name.as_deref().unwrap_or("unnamed branch"))
+                .font(style::mono(text::FS_12))
+                .color(if line.name.is_some() {
+                    p.fg_primary
+                } else {
+                    p.fg_muted
+                }),
+        );
+    });
+    let kind = match line.kind {
+        Some(RefKind::LocalBranch) => Some("local branch".to_owned()),
+        Some(RefKind::RemoteBranch) => Some("remote branch".to_owned()),
+        Some(RefKind::Tag) => Some("tag".to_owned()),
+        None => line
+            .merged_into
+            .as_ref()
+            .map(|into| format!("merged into {into}")),
+    };
+    if let Some(kind) = kind {
+        ui.label(
+            RichText::new(kind)
+                .font(style::ui(text::FS_11))
+                .color(p.fg_muted),
+        );
+    }
+}
+
+/// Paint a ref chip at `at`, no wider than `room`, and say where it ends.
+///
+/// A name too long for the room is cut short with an ellipsis rather than run
+/// over the columns after it. `None` where not even a shortened chip fits,
+/// which the caller answers with a count instead.
 fn badge(
     at: egui::Pos2,
     text: &str,
     kind: RefKind,
     is_head: bool,
     color: Color32,
+    room: f32,
     ui: &egui::Ui,
-) -> f32 {
+) -> Option<f32> {
     const H: f32 = 18.0;
     const GAP: f32 = 5.0;
 
+    if room < CHIP_MIN_W {
+        return None;
+    }
     let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text.to_owned(), style::mono(text::FS_11), color);
     // The design system's `RefLabel`: a glyph, the name, and `HEAD` after it
     // where that is what this is. A branch and a tag are told apart by their
     // icon as much as by their colour, which is the point of having one.
@@ -4965,7 +5353,19 @@ fn badge(
         .map(|g| g.rect.width() + GAP)
         .unwrap_or_default();
 
-    let w = 5.0 + icons::size::REF + GAP + galley.rect.width() + suffix_w + 7.0;
+    let chrome = 5.0 + icons::size::REF + GAP + suffix_w + 7.0;
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: style::mono(text::FS_11),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((room - chrome).max(0.0));
+    let galley = painter.layout_job(job);
+
+    let w = chrome + galley.rect.width();
     let rect = egui::Rect::from_center_size(at + vec2(w / 2.0, 0.0), vec2(w, H));
 
     painter.rect(
@@ -5008,6 +5408,37 @@ fn badge(
         );
     }
 
+    Some(rect.max.x + 4.0)
+}
+
+/// `+N` for the refs on row `row` that did not fit, naming them under the
+/// pointer. Returns where it ends.
+fn more(at: egui::Pos2, refs: &[&RefEntry], color: Color32, row: usize, ui: &egui::Ui) -> f32 {
+    const H: f32 = 18.0;
+    let painter = ui.painter();
+    let galley =
+        painter.layout_no_wrap(format!("+{}", refs.len()), style::mono(text::FS_11), color);
+    let w = galley.rect.width() + 10.0;
+    let rect = egui::Rect::from_center_size(at + vec2(w / 2.0, 0.0), vec2(w, H));
+    painter.rect(
+        rect,
+        radius::SM,
+        color.gamma_multiply(0.14),
+        egui::Stroke::new(1.0, color.gamma_multiply(0.34)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.min.x + 5.0,
+            rect.center().y - galley.rect.height() / 2.0,
+        ),
+        galley,
+        color,
+    );
+    // Hover only, so a click still lands on the row under it.
+    let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
+    ui.interact(rect, egui::Id::new(("more-refs", row)), Sense::hover())
+        .on_hover_text(names.join("\n"));
     rect.max.x + 4.0
 }
 
@@ -5076,10 +5507,6 @@ fn now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
-
-/// What the stash card at the foot of the sidebar takes: its own 30px, and the
-/// space above it that separates it from the list.
-const STASH_CARD_H: f32 = 30.0 + space::SP_4 * 2.0;
 
 /// Whether a tab has nothing in it, and the welcome is what to show.
 ///

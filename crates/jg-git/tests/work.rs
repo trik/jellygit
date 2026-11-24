@@ -1473,3 +1473,83 @@ fn a_commits_files_carry_their_line_counts() {
         })
     );
 }
+
+/// Both sides on a five-line `lines.txt`, so that an upstream edit and a local
+/// one can touch the same file without touching the same line.
+fn tracking_lines() -> (Fixture, Fixture, tempfile::TempDir) {
+    let (upstream, local, bare) = tracking();
+    upstream.write("lines.txt", "1\n2\n3\n4\n5\n");
+    upstream.git(&["add", "."]);
+    upstream.git(&["commit", "--quiet", "-m", "lines"]);
+    upstream.repo().push("origin", "main", false).expect("push");
+    local.repo().pull("origin", "main").expect("pull");
+    (upstream, local, bare)
+}
+
+fn upstream_edits_first_line(upstream: &Fixture, to: &str) {
+    upstream.write("lines.txt", &format!("{to}\n2\n3\n4\n5\n"));
+    upstream.git(&["commit", "--quiet", "-am", "upstream edit"]);
+    upstream.repo().push("origin", "main", false).expect("push");
+}
+
+/// git refuses a fast-forward that would overwrite an uncommitted edit to a
+/// file it brings down. The edit is put aside and put back instead.
+#[test]
+fn pulling_over_uncommitted_work_puts_it_back_afterwards() {
+    let (upstream, local, _bare) = tracking_lines();
+    upstream_edits_first_line(&upstream, "ONE");
+    local.write("lines.txt", "1\n2\n3\n4\nFIVE\n");
+
+    let repo = local.repo();
+    assert!(matches!(
+        repo.pull("origin", "main").expect("pull"),
+        Pulled::FastForwarded { .. }
+    ));
+    assert_eq!(local.read("lines.txt"), "ONE\n2\n3\n4\nFIVE\n");
+    assert!(
+        repo.stashes().expect("stashes").is_empty(),
+        "nothing left behind"
+    );
+}
+
+/// Where the work collides with what came down, the pull still happens; the
+/// collision is left to resolve, and the work is kept as a stash meanwhile.
+#[test]
+fn work_that_collides_with_a_pull_is_left_in_conflict_and_kept() {
+    let (upstream, local, _bare) = tracking_lines();
+    upstream_edits_first_line(&upstream, "ONE");
+    local.write("lines.txt", "uno\n2\n3\n4\n5\n");
+
+    let repo = local.repo();
+    let before = repo.stash_tip().expect("stash tip");
+    assert!(matches!(
+        repo.pull("origin", "main").expect("pull"),
+        Pulled::FastForwarded { .. }
+    ));
+    assert!(repo.status().expect("status").has_conflicts());
+    assert_ne!(
+        repo.stash_tip().expect("stash tip"),
+        before,
+        "the work is kept"
+    );
+}
+
+/// The same for a branch that has diverged, reconciled by rebasing.
+#[test]
+fn rebasing_a_pull_over_uncommitted_work_puts_it_back_afterwards() {
+    let (upstream, local, _bare) = tracking_lines();
+    upstream_edits_first_line(&upstream, "ONE");
+    local.commit("ours");
+    local.write("lines.txt", "1\n2\n3\n4\nFIVE\n");
+
+    let repo = local.repo();
+    let Pulled::Diverged { onto, .. } = repo.pull("origin", "main").expect("pull") else {
+        panic!("expected a divergence");
+    };
+    assert_eq!(
+        repo.integrate(onto, Integrate::Rebase, "origin/main")
+            .expect("rebase"),
+        Integrated::Done
+    );
+    assert_eq!(local.read("lines.txt"), "ONE\n2\n3\n4\nFIVE\n");
+}

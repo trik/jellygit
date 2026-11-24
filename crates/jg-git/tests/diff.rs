@@ -399,3 +399,50 @@ fn asking_for_a_path_that_did_not_change_is_an_empty_diff() {
 
     assert!(diff.lines.is_empty());
 }
+
+const METHODS: &str = "\
+impl Thing {
+    pub fn first(&self) -> u32 {
+        let a = 1;
+        let b = 2;
+        let c = 3;
+        let d = 4;
+        a + b + c + d
+    }
+}
+";
+
+/// The header names the method changed, both in a commit's diff and in the
+/// working tree's — git's own rule would name the `impl` around it.
+#[test]
+fn a_hunk_header_names_the_function_it_is_in() {
+    let f = Fixture::empty();
+    std::fs::write(f.path().join("t.rs"), METHODS).unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+    std::fs::write(f.path().join("t.rs"), METHODS.replace("d = 4", "d = 40")).unwrap();
+    f.git(&["commit", "--quiet", "-am", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let diff = repo.file_diff(head_of(&repo), "t.rs").unwrap();
+    let header = diff
+        .lines
+        .iter()
+        .find_map(|l| match l {
+            DiffLine::Hunk(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a header");
+    assert!(
+        header.ends_with("@@ pub fn first(&self) -> u32"),
+        "{header}"
+    );
+
+    std::fs::write(
+        f.path().join("t.rs"),
+        METHODS.replace("a + b + c + d", "a + b + c"),
+    )
+    .unwrap();
+    let patch = repo.patch("t.rs", false).unwrap();
+    assert_eq!(patch.hunks[0].section, " pub fn first(&self) -> u32");
+}

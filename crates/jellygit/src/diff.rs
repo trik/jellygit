@@ -67,6 +67,9 @@ struct Row<'a> {
     fill: Option<Color32>,
     stripe: Option<Color32>,
     fg: Color32,
+    /// A `@@` header, whose function name, after the second `@@`, is set
+    /// brighter than the line counts ahead of it: the name is what is read.
+    header: bool,
 }
 
 impl Row<'_> {
@@ -137,15 +140,21 @@ fn paint(
 
     // Laid out as one job whatever the mode, at the row height, so that a
     // wrapped line's rows are exactly as tall as the rows it was given.
-    let mut job = egui::text::LayoutJob::single_section(
-        code(row.sign, row.text),
-        egui::TextFormat {
-            font_id: font.clone(),
-            color: row.fg,
-            line_height: Some(row_h),
-            ..Default::default()
-        },
-    );
+    let format = |color| egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        line_height: Some(row_h),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let line = code(row.sign, row.text);
+    match row.header.then(|| section_at(&line)).flatten() {
+        Some(at) => {
+            job.append(&line[..at], 0.0, format(row.fg));
+            job.append(&line[at..], 0.0, format(p.fg_secondary));
+        }
+        None => job.append(&line, 0.0, format(row.fg)),
+    }
     if wrap {
         job.wrap.max_width = at.right - at.text;
         job.wrap.break_anywhere = true;
@@ -161,6 +170,13 @@ fn paint(
             pos2(at.right, rect.max.y),
         )))
         .galley(pos2(at.text - scrolled, top.y), galley, row.fg);
+}
+
+/// Where a `@@ … @@ name` header's name starts, if it has one.
+fn section_at(line: &str) -> Option<usize> {
+    let first = line.find("@@")?;
+    let second = line[first + 2..].find("@@")? + first + 4;
+    (second < line.len()).then_some(second)
 }
 
 /// What a row says: its sign, a space, and the line, with tabs set as four
@@ -393,6 +409,7 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff, wrap: boo
                 fill,
                 stripe,
                 fg,
+                header: sign == '@',
             },
             &font,
         );
@@ -642,6 +659,7 @@ pub fn patch_view(
                     fill,
                     stripe,
                     fg,
+                    header: true,
                 },
                 &font,
             );
@@ -707,6 +725,7 @@ pub fn patch_view(
                 fill,
                 stripe,
                 fg,
+                header: sign == '@',
             },
             &font,
         );

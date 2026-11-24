@@ -354,7 +354,37 @@ impl Repo {
         args.push("--".to_owned());
         args.push(crate::work::pathspec(path));
 
-        Ok(Patch::parse(&self.git(&args)?))
+        let mut patch = Patch::parse(&self.git(&args)?);
+        self.name_sections(&mut patch, path, staged);
+        Ok(patch)
+    }
+
+    /// Put the enclosing function in each hunk's header, in place of git's
+    /// guess at it — see [`crate::funcname`].
+    ///
+    /// Read from the new side, which for both halves of the screen is in reach
+    /// without running git: the index, or the file on disk. Where it cannot be
+    /// read — the file is gone — git's own guess stays.
+    fn name_sections(&self, patch: &mut Patch, path: &str, staged: bool) {
+        if patch.binary || patch.hunks.is_empty() {
+            return;
+        }
+        let bytes = if staged {
+            self.index_blob(path).ok().flatten()
+        } else {
+            self.workdir()
+                .and_then(|dir| std::fs::read(dir.join(path)).ok())
+        };
+        let Some(bytes) = bytes else { return };
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+
+        for hunk in &mut patch.hunks {
+            let start = hunk.new_start.saturating_sub(1) as usize;
+            hunk.section = crate::funcname::enclosing(path, &lines, start)
+                .map(|name| format!(" {name}"))
+                .unwrap_or_default();
+        }
     }
 
     /// Stage the chosen parts of a working-tree patch. `false` if nothing was

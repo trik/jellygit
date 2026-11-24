@@ -167,3 +167,25 @@ fn stashing_from_a_detached_head_still_works() {
     assert_eq!(stashes.len(), 1);
     assert_eq!(stashes[0].message, "detached work");
 }
+
+/// A stash is shown as a commit is: by its own commit, against the one it was
+/// made on. Its id is what the list hands over for that.
+#[test]
+fn a_stash_shows_what_it_put_away_like_a_commit() {
+    let f = dirty();
+    let repo = f.repo();
+    assert!(repo.stash_push("half done", false).expect("stash"));
+
+    let stashes = repo.stashes().expect("stashes");
+    let id = stashes[0].id.expect("an id");
+    let changes = repo.changes(id).expect("changes");
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].path, "tracked.txt");
+
+    let diff = repo.file_diff(id, "tracked.txt").expect("diff");
+    let texts: Vec<&str> = diff.lines.iter().map(|l| l.text()).collect();
+    assert!(
+        texts.contains(&"original") && texts.contains(&"edited"),
+        "{texts:?}"
+    );
+}

@@ -989,8 +989,21 @@ impl Repo {
         }
     }
 
+    /// Move the branch to `onto`, which contains it.
+    ///
+    /// `--autostash` so that uncommitted work is not a reason to refuse: it is
+    /// put aside, the branch moves, and it is put back. Where putting it back
+    /// collides with what came down, git leaves the collision in the working
+    /// tree to resolve and keeps the work in the stash list as well — see
+    /// [`Repo::stash_tip`] for telling that happened.
     fn fast_forward(&self, onto: ObjectId) -> Result<Pulled, Error> {
-        self.git(&["merge", "--ff-only", "--quiet", &onto.to_string()])?;
+        self.git(&[
+            "merge",
+            "--ff-only",
+            "--autostash",
+            "--quiet",
+            &onto.to_string(),
+        ])?;
         Ok(Pulled::FastForwarded { to: onto })
     }
 
@@ -1026,13 +1039,24 @@ impl Repo {
             Some(branch) => format!("Merge {named} into {branch}"),
             None => format!("Merge {named}"),
         };
+        // `--autostash` for the same reason as a fast-forward. Where the
+        // integration stops on conflicts, git holds the work until it is
+        // continued or aborted, and puts it back then.
         let args: Vec<&str> = match how {
-            Integrate::Rebase => vec!["rebase", "--quiet", &onto],
+            Integrate::Rebase => vec!["rebase", "--autostash", "--quiet", &onto],
             // `--no-ff` so the commit the user asked for is written even if
             // `onto` turns out to be an ancestor after all. Spelling the
             // message out beats `--no-edit`, which would leave git naming a
             // raw id: a GUI has no terminal to open an editor on either way.
-            Integrate::Merge => vec!["merge", "--no-ff", "--quiet", "-m", &message, &onto],
+            Integrate::Merge => vec![
+                "merge",
+                "--no-ff",
+                "--autostash",
+                "--quiet",
+                "-m",
+                &message,
+                &onto,
+            ],
         };
 
         // A collision is not a failure, and `stoppable` is what tells the two
@@ -1057,6 +1081,7 @@ impl Repo {
         };
 
         Ok(diff_blobs(
+            Some(path),
             before,
             self.index_blob(path)?,
             self.options().diff_context,
@@ -1078,6 +1103,7 @@ impl Repo {
         };
 
         Ok(diff_blobs(
+            Some(path),
             self.index_blob(path)?,
             after,
             self.options().diff_context,
@@ -1085,7 +1111,7 @@ impl Repo {
     }
 
     /// Contents of `path` as it is staged, or `None` if it is not in the index.
-    fn index_blob(&self, path: &str) -> Result<Option<Vec<u8>>, Error> {
+    pub(crate) fn index_blob(&self, path: &str) -> Result<Option<Vec<u8>>, Error> {
         let index = self
             .inner
             .index_or_empty()
