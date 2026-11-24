@@ -316,6 +316,9 @@ struct Tab {
     /// A commit the current branch is about to be replayed onto, waiting on
     /// the user to confirm it.
     rebasing: Option<Rebasing>,
+    /// The commit whose row the history's right-click menu is open on: the
+    /// pointer is on the menu, not the row, once it is open.
+    row_menu: Option<ObjectId>,
     /// A pull waiting on the user to say how to reconcile a divergence.
     diverged: Option<Diverged>,
     /// A push the remote refused, as `(remote, branch)`, waiting on the user
@@ -395,6 +398,7 @@ impl Tab {
             head_line: None,
             resetting: None,
             rebasing: None,
+            row_menu: None,
             diverged: None,
             push_rejected: None,
             stashes: Vec::new(),
@@ -3178,75 +3182,54 @@ impl App {
     fn commit_actions(&mut self, ui: &mut egui::Ui, id: ObjectId) {
         let p = self.palette;
         let ready = !self.tab().busy;
-        let mut write = None;
-        let mut copied = false;
+        let on_branch = self.on_head_line(id);
+        let mut picked = None;
 
         // Wrapped, not a single row: the design's version of this has four
-        // buttons and a 380px pane to put them in, and this port has six. At
-        // that width the last two drew on top of each other.
+        // buttons and a 380px pane to put them in, and this port has eight.
+        // At that width the last ones drew on top of each other.
         ui.horizontal_wrapped(|ui| {
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Check out",
-                ready,
-            )
-            .on_hover_text(
-                "Check this commit out. HEAD detaches, so anything committed \
-                     afterwards sits on no branch until one is made for it.",
-            )
-            .clicked()
-            {
-                write = Some(Write::Checkout(id.to_string()));
+            for action in CommitAction::ALL {
+                let (variant, icon) = match action {
+                    CommitAction::CopyHash => (widgets::Variant::Ghost, None),
+                    CommitAction::Tag => (widgets::Variant::Secondary, Some(Icon::Tag)),
+                    _ => (widgets::Variant::Secondary, None),
+                };
+                let enabled = action.enabled(ready, on_branch);
+                let hint = match action {
+                    // The whole id, where the row shows seven characters.
+                    CommitAction::CopyHash => id.to_string(),
+                    _ => action.hint(on_branch).to_owned(),
+                };
+                if widgets::button(
+                    ui,
+                    &p,
+                    variant,
+                    widgets::Size::Small,
+                    icon,
+                    action.label(),
+                    enabled,
+                )
+                .on_hover_text(hint)
+                .clicked()
+                {
+                    picked = Some(action);
+                }
             }
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Revert",
-                ready,
-            )
-            .on_hover_text("Undo this commit with a new one, leaving it in the history")
-            .clicked()
-            {
-                write = Some(Write::Revert(id));
-            }
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Cherry-pick",
-                ready,
-            )
-            .on_hover_text("Apply what this commit changed on top of the current branch")
-            .clicked()
-            {
-                write = Some(Write::CherryPick(id));
-            }
-            let on_branch = self.on_head_line(id);
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Edit message…",
-                ready && on_branch,
-            )
-            .on_hover_text(if on_branch {
-                "Give this commit a new message"
-            } else {
-                "Only a commit on the checked-out branch can be given a new message"
-            })
-            .clicked()
-            {
+        });
+
+        if let Some(action) = picked {
+            self.commit_action(id, action);
+        }
+    }
+
+    /// Do `action` to the commit `id`: a write, or a dialog that asks first.
+    fn commit_action(&mut self, id: ObjectId, action: CommitAction) {
+        match action {
+            CommitAction::Checkout => self.write(Write::Checkout(id.to_string())),
+            CommitAction::Revert => self.write(Write::Revert(id)),
+            CommitAction::CherryPick => self.write(Write::CherryPick(id)),
+            CommitAction::Reword => {
                 let (summary, body) = self
                     .tab()
                     .repo
@@ -3262,18 +3245,7 @@ impl App {
                     focused: false,
                 });
             }
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                Some(Icon::Tag),
-                "Tag…",
-                ready,
-            )
-            .on_hover_text("Give this commit a name")
-            .clicked()
-            {
+            CommitAction::Tag => {
                 self.tab_mut().tagging = Some(Tagging {
                     target: id,
                     name: String::new(),
@@ -3281,62 +3253,19 @@ impl App {
                     focused: false,
                 });
             }
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Reset…",
-                ready,
-            )
-            .on_hover_text("Move the current branch back to this commit")
-            .clicked()
-            {
-                self.tab_mut().resetting = Some(id);
-            }
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Secondary,
-                widgets::Size::Small,
-                None,
-                "Rebase onto…",
-                ready,
-            )
-            .on_hover_text("Replay the current branch's own commits on top of this one")
-            .clicked()
-            {
+            CommitAction::Reset => self.tab_mut().resetting = Some(id),
+            CommitAction::Rebase => {
                 self.tab_mut().rebasing = Some(Rebasing {
                     onto: id,
                     label: short_hash(&id),
                 });
             }
-
-            if widgets::button(
-                ui,
-                &p,
-                widgets::Variant::Ghost,
-                widgets::Size::Small,
-                None,
-                "Copy hash",
-                true,
-            )
-            .on_hover_text(id.to_string())
-            .clicked()
-            {
+            CommitAction::CopyHash => {
                 // The whole id, not the seven characters on screen: a hash is
                 // copied to paste somewhere that wants all of it.
-                ui.ctx().copy_text(id.to_string());
-                copied = true;
+                self.ctx.copy_text(id.to_string());
+                self.tab_mut().note = Some(format!("Copied {}", short_hash(&id)));
             }
-        });
-
-        if copied {
-            self.tab_mut().note = Some(format!("Copied {}", short_hash(&id)));
-        }
-        if let Some(write) = write {
-            self.write(write);
         }
     }
 
@@ -4441,6 +4370,11 @@ impl App {
         // and cleared, and reading it later would mean holding a mutable
         // borrow of the tab across the whole of the painting below.
         let scroll_to = self.tab_mut().scroll_to.take();
+        let row_menu = self.tab().row_menu;
+        let menu_on_branch = row_menu.is_some_and(|id| self.on_head_line(id));
+        let busy = self.tab().busy;
+        let mut menu_open = None;
+        let mut picked = None;
 
         // Bound once, and everything the painting below needs is read off it
         // here. The closure then captures these rather than `self`, which is
@@ -4606,7 +4540,7 @@ impl App {
                         0,
                         p.accent,
                     );
-                } else if hover == Some(i) {
+                } else if hover == Some(i) || row_menu == Some(commit.id) {
                     painter.rect_filled(rect, radius::XS, p.bg_hover);
                 }
 
@@ -4762,7 +4696,29 @@ impl App {
             {
                 clicked = Some(row);
             }
+
+            // Which commit is taken on the click that opens the menu, and
+            // kept: by the next frame the pointer has left the row for it.
+            let target = if response.secondary_clicked() {
+                hover.and_then(|i| repo.commits.get(i)).map(|c| c.id)
+            } else {
+                row_menu
+            };
+            let shown = response.context_menu(|ui| {
+                if let Some(id) = target
+                    && let Some(action) = commit_menu(ui, busy, menu_on_branch)
+                {
+                    picked = Some((id, action));
+                    ui.close();
+                }
+            });
+            menu_open = shown.and(target);
         });
+
+        self.tab_mut().row_menu = menu_open;
+        if let Some((id, action)) = picked {
+            self.commit_action(id, action);
+        }
 
         self.tab_mut().author_w = (generation, author_w);
 
@@ -5173,6 +5129,108 @@ fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Color32 {
         RefKind::RemoteBranch => p.lanes.get(4),
         RefKind::Tag => p.lanes.get(7),
     }
+}
+
+/// What can be done to a commit: the detail pane's buttons, and the menu on
+/// a history row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitAction {
+    Checkout,
+    Revert,
+    CherryPick,
+    Reword,
+    Tag,
+    Reset,
+    Rebase,
+    CopyHash,
+}
+
+impl CommitAction {
+    /// As the design system's `HistoryScreen` lays them out: the three that
+    /// write, then the ones that ask first, and **Copy hash** on its own.
+    ///
+    /// Revert and cherry-pick are not asked about. Both only ever *add* a
+    /// commit, so the way out of a mistaken one is another click; reset and
+    /// tag are the ones that need a word first, and they have a dialog.
+    const ALL: [CommitAction; 8] = [
+        CommitAction::Checkout,
+        CommitAction::Revert,
+        CommitAction::CherryPick,
+        CommitAction::Reword,
+        CommitAction::Tag,
+        CommitAction::Reset,
+        CommitAction::Rebase,
+        CommitAction::CopyHash,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            CommitAction::Checkout => "Check out",
+            CommitAction::Revert => "Revert",
+            CommitAction::CherryPick => "Cherry-pick",
+            CommitAction::Reword => "Edit message…",
+            CommitAction::Tag => "Tag…",
+            CommitAction::Reset => "Reset…",
+            CommitAction::Rebase => "Rebase onto…",
+            CommitAction::CopyHash => "Copy hash",
+        }
+    }
+
+    /// What it does, for its tooltip. `on_branch` is whether the commit is on
+    /// the checked-out branch, the only place a message can be edited.
+    fn hint(self, on_branch: bool) -> &'static str {
+        match self {
+            CommitAction::Checkout => {
+                "Check this commit out. HEAD detaches, so anything committed \
+                 afterwards sits on no branch until one is made for it."
+            }
+            CommitAction::Revert => "Undo this commit with a new one, leaving it in the history",
+            CommitAction::CherryPick => {
+                "Apply what this commit changed on top of the current branch"
+            }
+            CommitAction::Reword if on_branch => "Give this commit a new message",
+            CommitAction::Reword => {
+                "Only a commit on the checked-out branch can be given a new message"
+            }
+            CommitAction::Tag => "Give this commit a name",
+            CommitAction::Reset => "Move the current branch back to this commit",
+            CommitAction::Rebase => "Replay the current branch's own commits on top of this one",
+            CommitAction::CopyHash => "Copy the whole hash",
+        }
+    }
+
+    /// Whether it can be done now. Copying is not a write, so a write under
+    /// way does not hold it up.
+    fn enabled(self, ready: bool, on_branch: bool) -> bool {
+        match self {
+            CommitAction::CopyHash => true,
+            CommitAction::Reword => ready && on_branch,
+            _ => ready,
+        }
+    }
+}
+
+/// The menu on a history row: what the detail pane's buttons offer, without
+/// having to open the commit first.
+fn commit_menu(ui: &mut egui::Ui, busy: bool, on_branch: bool) -> Option<CommitAction> {
+    let mut picked = None;
+    for action in CommitAction::ALL {
+        if action == CommitAction::CopyHash {
+            ui.separator();
+        }
+        if ui
+            .add_enabled(
+                action.enabled(!busy, on_branch),
+                egui::Button::new(action.label()),
+            )
+            .on_hover_text(action.hint(on_branch))
+            .on_disabled_hover_text(action.hint(on_branch))
+            .clicked()
+        {
+            picked = Some(action);
+        }
+    }
+    picked
 }
 
 /// One stash in the sidebar: its message, cut to the row, and how long ago.
