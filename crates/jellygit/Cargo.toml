@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+build = "build.rs"
+
 [[bin]]
 name = "jellygit"
 path = "src/main.rs"
@@ -22,3 +24,8 @@ egui_extras.workspace = true
 rfd.workspace = true
 directories = "6"
 notify = "8.2"
+
+# The icon, drawn from assets/logo at build time: see build.rs.
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+embed-resource = "3"

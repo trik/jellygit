@@ -41,7 +41,16 @@ fn main() -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_title("jellygit")
                 .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size([720.0, 420.0]),
+                .with_min_inner_size([720.0, 420.0])
+                // The design's mark, rendered by build.rs. Without it the
+                // title bar and taskbar show eframe's own placeholder.
+                .with_icon(std::sync::Arc::new(
+                    eframe::icon_data::from_png_bytes(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/icon-256.png"
+                    )))
+                    .expect("build.rs writes a valid PNG"),
+                )),
             ..Default::default()
         },
         Box::new(|cc| Ok(Box::new(app::App::new(cc, open)))),

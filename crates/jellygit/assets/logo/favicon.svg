@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64"><defs><linearGradient id="bell" x1="8" y1="7" x2="54" y2="40" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#957CFC"></stop><stop offset=".45" stop-color="#7A5AF8"></stop><stop offset="1" stop-color="#FF7A5C"></stop></linearGradient></defs>
+<g>
+<path d="M10 34C10 17 20 7 32 7C44 7 54 17 54 34C48 40.5 44 29 38 34.5C33 39.5 31 39.5 26 34.5C20 29 16 40.5 10 34Z" fill="url(#bell)"></path>
+<path d="M32 38V46" fill="none" stroke="#7A5AF8" stroke-width="3.6" stroke-linecap="round"></path>
+<circle cx="32" cy="51" r="3.6" fill="none" stroke="#7A5AF8" stroke-width="3.2"></circle>
+<path d="M22 37C22 44 16 44.5 16 48" fill="none" stroke="#7A5AF8" stroke-width="3.2" stroke-linecap="round"></path>
+<circle cx="16" cy="52.6" r="2.8" fill="none" stroke="#7A5AF8" stroke-width="2.8"></circle>
+<path d="M42 37C42 44 48 44.5 48 48" fill="none" stroke="#7A5AF8" stroke-width="3.2" stroke-linecap="round"></path>
+<circle cx="48" cy="52.6" r="2.8" fill="none" stroke="#7A5AF8" stroke-width="2.8"></circle></g></svg>
