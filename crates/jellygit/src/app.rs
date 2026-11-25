@@ -21,7 +21,7 @@ use crate::owners;
 use crate::prefs::Prefs;
 use crate::recent::Recent;
 use crate::search::Search;
-use crate::session::{self, Session};
+use crate::session::{self, Place, Session};
 use crate::settings::{DetailSide, Section, Settings};
 use crate::style;
 use crate::tokens::{Palette, Theme, chrome, radius, space, text};
@@ -238,6 +238,11 @@ struct Detail {
 /// the app has always had, rather than a separate case to write twice.
 struct Tab {
     worker: Worker,
+    /// What everything this tab draws is placed under. egui keeps a scroll
+    /// area's position against its id, and without a tab's own the history,
+    /// the sidebar and the diffs would share one: scroll far down one
+    /// repository and the next comes up as far down its own.
+    ui_id: egui::Id,
     /// What this tab was asked to open. Held apart from `repo` because the tab
     /// bar has to have something to call itself while the repository is still
     /// loading, and because the session is saved from these.
@@ -269,6 +274,15 @@ struct Tab {
     /// A row to bring into view on the next frame, set when a search steps to
     /// a match that is somewhere else entirely.
     scroll_to: Option<usize>,
+    /// A row to put at the top of the history, as it was left: where
+    /// `scroll_to` centres what it is sent to, this puts the view back.
+    scroll_top: Option<usize>,
+    /// The commit in the first row on screen, as of the last frame the
+    /// history was drawn: what is saved, so the next run can scroll back to it.
+    top: Option<ObjectId>,
+    /// Where the last run left this tab, until the history it refers to has
+    /// been read and it can be put back.
+    restore: Option<Place>,
     /// Whether the history still has rows with no text — see [`crate::fill`].
     /// Worth saying out loud beside a search: "no matches" out of a history
     /// half of which has not been read is not an answer.
@@ -358,6 +372,21 @@ struct Tab {
 }
 
 impl Tab {
+    /// Where this tab is in its history, to be saved. One whose history has
+    /// not been read yet is still wherever the last run left it.
+    fn place(&self) -> Place {
+        if let Some(place) = self.restore {
+            return place;
+        }
+        Place {
+            selected: self
+                .selected
+                .and_then(|row| self.repo.as_ref()?.commits.get(row))
+                .map(|c| c.id),
+            top: self.top,
+        }
+    }
+
     fn new(ctx: &egui::Context, options: jg_git::Options, limit: usize) -> Self {
         let worker = Worker::spawn({
             let ctx = ctx.clone();
@@ -366,7 +395,13 @@ impl Tab {
         worker.send(Request::Options(options));
         worker.send(Request::HistoryLimit(limit));
 
+        // Never reused, so a tab closed and another opened in its place does
+        // not inherit where the old one was scrolled to.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         Self {
+            ui_id: egui::Id::new(("tab", n)),
             worker,
             path: None,
             repo: None,
@@ -380,6 +415,9 @@ impl Tab {
             selected: None,
             search: Search::default(),
             scroll_to: None,
+            scroll_top: None,
+            top: None,
+            restore: None,
             filling: false,
             filling_from: None,
             author_w: (0, 0.0),
@@ -487,6 +525,7 @@ impl App {
         for path in &restored.paths {
             let mut tab = Tab::new(&cc.egui_ctx, settings.options, settings.history_limit);
             tab.path = Some(path.clone());
+            tab.restore = restored.places.get(path).copied();
             tab.opening = true;
             // Every tab walks its own history on its own thread, so restoring
             // four costs the slowest of the four rather than the sum.
@@ -822,7 +861,13 @@ impl App {
 
     /// Write down what is open, so it comes back next time.
     fn save_session(&self) {
+        let places = self
+            .tabs
+            .iter()
+            .filter_map(|tab| Some((tab.path.clone()?, tab.place())))
+            .collect();
         Session {
+            places,
             paths: self.tabs.iter().filter_map(|t| t.path.clone()).collect(),
             // The index among the tabs that *have* a path, since those are the
             // only ones written: an empty tab is not worth restoring.
@@ -1271,6 +1316,31 @@ impl App {
         }
     }
 
+    /// Put the tab in front back where the last run left it, once its history
+    /// is there to find the commits in. A commit that has gone since — the
+    /// branch it was on deleted, the history limit lowered — is simply not
+    /// found, and the view starts at the top as it would have anyway.
+    fn restore_place(&mut self) {
+        let Some(repo) = &self.tab().repo else { return };
+        if repo.commits.is_empty() {
+            return;
+        }
+        let Some(place) = self.tab_mut().restore.take() else {
+            return;
+        };
+        let repo = self.tab().repo.as_ref().expect("checked above");
+        let row = |id: Option<ObjectId>| {
+            let id = id?;
+            repo.commits.iter().position(|c| c.id == id)
+        };
+        let (selected, top) = (row(place.selected), row(place.top));
+
+        if let Some(row) = selected {
+            self.select(row);
+        }
+        self.tab_mut().scroll_top = top;
+    }
+
     fn select(&mut self, row: usize) {
         let tab = self.tab();
         let Some(repo) = &tab.repo else { return };
@@ -1369,6 +1439,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// The session is otherwise saved when the tabs change. Where each one is
+    /// scrolled to changes every frame, and that is caught here instead.
+    fn on_exit(&mut self) {
+        self.save_session();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_replies();
 
@@ -1504,7 +1580,8 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(chrome::SIDEBAR_W)
                 .show(ui, |ui| {
-                    self.refs_sidebar(ui);
+                    let id = self.tab().ui_id;
+                    ui.push_id(id, |ui| self.refs_sidebar(ui));
                 });
         }
 
@@ -1541,7 +1618,10 @@ impl eframe::App for App {
                             close = true;
                         }
                     },
-                    |ui| app.detail_pane(ui),
+                    |ui| {
+                        let id = app.tab().ui_id;
+                        ui.push_id(id, |ui| app.detail_pane(ui));
+                    },
                 );
             };
 
@@ -1575,113 +1655,117 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(gutter(&p))
             .show(ui, |ui| {
-                if welcome {
-                    // Taken and put back, as the Clone screen does: the screen
-                    // borrows the list while the app it hangs off is borrowed
-                    // mutably to act on what was clicked.
-                    let recent = std::mem::take(&mut self.recent);
-                    let action = welcome::ui(ui, &p, recent.paths());
-                    self.recent = recent;
-                    if let Some(action) = action {
-                        self.act_on_welcome(action);
-                    }
-                    return;
-                }
-                match self.tab().view {
-                    View::History => {
-                        let count = self
-                            .tab()
-                            .repo
-                            .as_ref()
-                            .map(|r| r.commits.len())
-                            .unwrap_or_default();
-                        // Decided in the header, acted on after it: the body
-                        // closure takes `self`, and a panel holds both at once.
-                        let mut scope = self.tab().scope;
-                        widgets::panel(
-                            ui,
-                            &p,
-                            // "shown" rather than a bare count, as the design has
-                            // it — with a scope narrowing the walk it is now a
-                            // meaningful word rather than a decorative one.
-                            widgets::Title::Label(&format!(
-                                "History · {} shown",
-                                clone::thousands(count as u64)
-                            )),
-                            |ui| {
-                                widgets::segmented(
-                                    ui,
-                                    &p,
-                                    &mut scope,
-                                    &[
-                                        (Scope::All, "All"),
-                                        (Scope::Local, "Local"),
-                                        (Scope::Remote, "Remote"),
-                                    ],
-                                );
-                            },
-                            |ui| self.graph_view(ui),
-                        );
-                        if scope != self.tab().scope {
-                            self.set_scope(scope);
-                        }
-                    }
-                    View::Changes => {
-                        let wrap = self.settings.diff_wrap;
-                        let tab = self.tab_mut();
-                        let status = tab.status.take();
-                        let committed = tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
-                        let busy = tab.busy;
-                        tab.changes.wrap = wrap;
-                        let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
-                        tab.status = status;
-                        if let Some(action) = action {
-                            self.act(action);
-                        }
-                    }
-                    View::Conflicts => {
-                        // Copied out before the tab is borrowed: `Settings` is
-                        // `Copy`, and reading it through `self` mid-borrow is not.
-                        let (context, opens) =
-                            (self.settings.conflict_context, self.settings.conflict_view);
-                        let tab = self.tab_mut();
-                        let status = tab.status.take();
-                        let state = tab.in_progress.take();
-                        let busy = tab.busy;
-                        let action = tab.conflicts.ui(
-                            ui,
-                            &p,
-                            status.as_ref(),
-                            state.as_ref(),
-                            busy,
-                            context,
-                            opens,
-                        );
-                        tab.status = status;
-                        tab.in_progress = state;
-                        if let Some(action) = action {
-                            self.act_on_conflict(action);
-                        }
-                    }
-                    View::Settings => {
-                        let mut settings = self.settings.clone();
-                        let why = self.tabs[self.current].watch_error.clone();
-                        if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
-                            self.apply(&ctx, settings);
-                        }
-                    }
-                    View::Clone => {
+                let id = self.tab().ui_id;
+                ui.push_id(id, |ui| {
+                    if welcome {
+                        // Taken and put back, as the Clone screen does: the screen
+                        // borrows the list while the app it hangs off is borrowed
+                        // mutably to act on what was clicked.
                         let recent = std::mem::take(&mut self.recent);
-                        // Refreshed here rather than held: opening something moves
-                        // where the next clone would sensibly land.
-                        self.cloning.base = recent.parent();
-                        let action = self.cloning.ui(ui, &p, recent.paths(), empty);
+                        let action = welcome::ui(ui, &p, recent.paths());
                         self.recent = recent;
                         if let Some(action) = action {
-                            self.act_on_clone(action);
+                            self.act_on_welcome(action);
+                        }
+                        return;
+                    }
+                    match self.tab().view {
+                        View::History => {
+                            let count = self
+                                .tab()
+                                .repo
+                                .as_ref()
+                                .map(|r| r.commits.len())
+                                .unwrap_or_default();
+                            // Decided in the header, acted on after it: the body
+                            // closure takes `self`, and a panel holds both at once.
+                            let mut scope = self.tab().scope;
+                            widgets::panel(
+                                ui,
+                                &p,
+                                // "shown" rather than a bare count, as the design has
+                                // it — with a scope narrowing the walk it is now a
+                                // meaningful word rather than a decorative one.
+                                widgets::Title::Label(&format!(
+                                    "History · {} shown",
+                                    clone::thousands(count as u64)
+                                )),
+                                |ui| {
+                                    widgets::segmented(
+                                        ui,
+                                        &p,
+                                        &mut scope,
+                                        &[
+                                            (Scope::All, "All"),
+                                            (Scope::Local, "Local"),
+                                            (Scope::Remote, "Remote"),
+                                        ],
+                                    );
+                                },
+                                |ui| self.graph_view(ui),
+                            );
+                            if scope != self.tab().scope {
+                                self.set_scope(scope);
+                            }
+                        }
+                        View::Changes => {
+                            let wrap = self.settings.diff_wrap;
+                            let tab = self.tab_mut();
+                            let status = tab.status.take();
+                            let committed =
+                                tab.repo.as_ref().is_some_and(|r| r.head.target.is_some());
+                            let busy = tab.busy;
+                            tab.changes.wrap = wrap;
+                            let action = tab.changes.ui(ui, &p, status.as_ref(), committed, busy);
+                            tab.status = status;
+                            if let Some(action) = action {
+                                self.act(action);
+                            }
+                        }
+                        View::Conflicts => {
+                            // Copied out before the tab is borrowed: `Settings` is
+                            // `Copy`, and reading it through `self` mid-borrow is not.
+                            let (context, opens) =
+                                (self.settings.conflict_context, self.settings.conflict_view);
+                            let tab = self.tab_mut();
+                            let status = tab.status.take();
+                            let state = tab.in_progress.take();
+                            let busy = tab.busy;
+                            let action = tab.conflicts.ui(
+                                ui,
+                                &p,
+                                status.as_ref(),
+                                state.as_ref(),
+                                busy,
+                                context,
+                                opens,
+                            );
+                            tab.status = status;
+                            tab.in_progress = state;
+                            if let Some(action) = action {
+                                self.act_on_conflict(action);
+                            }
+                        }
+                        View::Settings => {
+                            let mut settings = self.settings.clone();
+                            let why = self.tabs[self.current].watch_error.clone();
+                            if self.prefs.ui(ui, &p, &mut settings, why.as_deref()) {
+                                self.apply(&ctx, settings);
+                            }
+                        }
+                        View::Clone => {
+                            let recent = std::mem::take(&mut self.recent);
+                            // Refreshed here rather than held: opening something moves
+                            // where the next clone would sensibly land.
+                            self.cloning.base = recent.parent();
+                            let action = self.cloning.ui(ui, &p, recent.paths(), empty);
+                            self.recent = recent;
+                            if let Some(action) = action {
+                                self.act_on_clone(action);
+                            }
                         }
                     }
-                }
+                });
             });
 
         // `consume_key` rather than `i.modifiers`: a frame carries every event
@@ -4369,7 +4453,9 @@ impl App {
         // Taken before the repository is borrowed. It is read once per frame
         // and cleared, and reading it later would mean holding a mutable
         // borrow of the tab across the whole of the painting below.
+        self.restore_place();
         let scroll_to = self.tab_mut().scroll_to.take();
+        let scroll_top = self.tab_mut().scroll_top.take();
         let row_menu = self.tab().row_menu;
         let menu_on_branch = row_menu.is_some_and(|id| self.on_head_line(id));
         let busy = self.tab().busy;
@@ -4423,9 +4509,14 @@ impl App {
         if let Some(row) = scroll_to {
             area =
                 area.vertical_scroll_offset((m.row_y(row) - ui.available_height() / 2.0).max(0.0));
+        } else if let Some(row) = scroll_top {
+            area = area
+                .vertical_scroll_offset(row as f32 * (m.row_height + ui.spacing().item_spacing.y));
         }
 
+        let mut top_row = None;
         area.show_rows(ui, m.row_height, rows, |ui, range| {
+            top_row = Some(range.start);
             let full = ui.available_width();
             let (response, painter) = ui.allocate_painter(
                 vec2(full, m.row_height * range.len() as f32),
@@ -4721,6 +4812,8 @@ impl App {
         }
 
         self.tab_mut().author_w = (generation, author_w);
+        let top = top_row.and_then(|row| self.tab().repo.as_ref()?.commits.get(row).map(|c| c.id));
+        self.tab_mut().top = top;
 
         if fill_from != self.tab().filling_from {
             self.tab_mut().filling_from = fill_from;

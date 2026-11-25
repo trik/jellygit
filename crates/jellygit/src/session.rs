@@ -8,8 +8,15 @@
 //! A repository that has moved or been deleted since is dropped on load rather
 //! than reported. Coming back to find one tab missing is a smaller surprise
 //! than a dialog about a path nobody remembers opening.
+//!
+//! Each tab also keeps where it was in its history — the commit picked and
+//! the one at the top of the view — so that it comes back looking at what it
+//! was left looking at, not at the top of a list.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use jg_git::ObjectId;
 
 /// The open repositories, and which one was in front.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,6 +24,25 @@ pub struct Session {
     pub paths: Vec<PathBuf>,
     /// Index into `paths`. Always in range once [`Session::parse`] has run.
     pub current: usize,
+    /// Where each repository was in its history, by path. Kept by commit
+    /// rather than by row: a fetch between two runs puts new commits on top,
+    /// and row 40 is then somewhere else entirely.
+    pub places: BTreeMap<PathBuf, Place>,
+}
+
+/// Where a tab was in its history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The commit that was selected.
+    pub selected: Option<ObjectId>,
+    /// The commit in the first row on screen.
+    pub top: Option<ObjectId>,
+}
+
+impl Place {
+    fn is_empty(&self) -> bool {
+        self.selected.is_none() && self.top.is_none()
+    }
 }
 
 impl Session {
@@ -55,36 +81,54 @@ impl Session {
         let current = front
             .and_then(|front| paths.iter().position(|p| *p == front))
             .unwrap_or(0);
+        let places = self
+            .places
+            .iter()
+            .filter(|(path, _)| paths.contains(path))
+            .map(|(path, place)| (path.clone(), *place))
+            .collect();
 
-        Self { paths, current }
+        Self {
+            paths,
+            current,
+            places,
+        }
     }
 
-    /// `current` first, then one path per line — so the file says which was in
-    /// front without a second kind of line to parse, and hand-editing it does
-    /// something sensible.
+    /// `current` first, then one path per line, each followed by where it
+    /// was, indented beneath it — so hand-editing it does something sensible,
+    /// and a file from before places were kept reads as one with none.
     fn render(&self) -> String {
-        let paths: Vec<String> = self
+        let paths: Vec<&PathBuf> = self
             .paths
             .iter()
-            .map(|path| path.to_string_lossy().into_owned())
             // A path with a newline in it cannot go in a line-per-path file.
             // They are legal and essentially never used; the cost is that such
             // a tab does not come back.
-            .filter(|path| !path.contains('\n'))
+            .filter(|path| !path.to_string_lossy().contains('\n'))
             .collect();
 
         let mut out = format!("current = {}\n", self.current.min(paths.len()));
         for path in paths {
-            out.push_str(&path);
+            out.push_str(&path.to_string_lossy());
             out.push('\n');
+            let place = self.places.get(path).copied().unwrap_or_default();
+            if let Some(id) = place.selected {
+                out.push_str(&format!("  selected = {id}\n"));
+            }
+            if let Some(id) = place.top {
+                out.push_str(&format!("  top = {id}\n"));
+            }
         }
         out
     }
 
     fn parse(text: &str) -> Self {
         let mut current = 0;
-        let mut paths = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut places: BTreeMap<PathBuf, Place> = BTreeMap::new();
 
+        let id = |hex: &str| ObjectId::from_hex(hex.trim().as_bytes()).ok();
         for line in text.lines().map(str::trim) {
             if line.is_empty() {
                 continue;
@@ -93,14 +137,35 @@ impl Session {
                 current = n.trim().parse().unwrap_or(0);
                 continue;
             }
+            // Where the path above it was; one with no path above it has
+            // nothing to belong to.
+            let selected = line.strip_prefix("selected = ").map(id);
+            let top = line.strip_prefix("top = ").map(id);
+            if selected.is_some() || top.is_some() {
+                if let Some(path) = paths.last() {
+                    let place = places.entry(path.clone()).or_default();
+                    if let Some(selected) = selected {
+                        place.selected = selected;
+                    }
+                    if let Some(top) = top {
+                        place.top = top;
+                    }
+                }
+                continue;
+            }
             paths.push(PathBuf::from(line));
         }
+        places.retain(|_, place| !place.is_empty());
 
         // A `current` past the end would open a session with nothing in front.
         if current >= paths.len() {
             current = 0;
         }
-        Self { paths, current }
+        Self {
+            paths,
+            current,
+            places,
+        }
     }
 }
 
@@ -141,14 +206,74 @@ mod tests {
         list.iter().map(PathBuf::from).collect()
     }
 
+    fn id(n: u8) -> ObjectId {
+        ObjectId::from_bytes_or_panic(&[n; 20])
+    }
+
     #[test]
     fn what_is_written_is_what_is_read_back() {
         let session = Session {
             paths: paths(&["/home/someone/code/thing", "/tmp/other"]),
             current: 1,
+            ..Default::default()
         };
 
         assert_eq!(Session::parse(&session.render()), session);
+    }
+
+    /// Where each tab was comes back with it, against its own path.
+    #[test]
+    fn where_each_tab_was_is_read_back_with_it() {
+        let mut session = Session {
+            paths: paths(&["/a", "/b", "/c"]),
+            current: 2,
+            ..Default::default()
+        };
+        session.places.insert(
+            PathBuf::from("/a"),
+            Place {
+                selected: Some(id(1)),
+                top: Some(id(2)),
+            },
+        );
+        session.places.insert(
+            PathBuf::from("/c"),
+            Place {
+                selected: None,
+                top: Some(id(3)),
+            },
+        );
+
+        assert_eq!(Session::parse(&session.render()), session);
+    }
+
+    /// A file written before places were kept, or by hand with a hash that is
+    /// not one, opens the tabs all the same.
+    #[test]
+    fn a_place_that_does_not_parse_is_no_place() {
+        let session = Session::parse("current = 0\n/a\n  selected = nonsense\n/b\n");
+
+        assert_eq!(session.paths, paths(&["/a", "/b"]));
+        assert!(session.places.is_empty());
+    }
+
+    #[test]
+    fn a_tab_that_is_dropped_takes_its_place_with_it() {
+        let mut session = Session {
+            paths: paths(&["/gone", "/here"]),
+            ..Default::default()
+        };
+        let place = Place {
+            selected: Some(id(1)),
+            top: None,
+        };
+        session.places.insert(PathBuf::from("/gone"), place);
+        session.places.insert(PathBuf::from("/here"), place);
+
+        let alive = session.existing(|p| p != Path::new("/gone"));
+
+        assert_eq!(alive.places.len(), 1);
+        assert!(alive.places.contains_key(Path::new("/here")));
     }
 
     #[test]
@@ -171,7 +296,7 @@ mod tests {
     fn a_path_with_a_newline_in_it_is_dropped_rather_than_splitting_in_two() {
         let session = Session {
             paths: paths(&["/ok", "/two\nlines"]),
-            current: 0,
+            ..Default::default()
         };
 
         assert_eq!(Session::parse(&session.render()).paths, paths(&["/ok"]));
@@ -182,6 +307,7 @@ mod tests {
         let session = Session {
             paths: paths(&["/gone", "/still-here"]),
             current: 1,
+            ..Default::default()
         };
 
         let alive = session.existing(|p| p != Path::new("/gone"));
@@ -198,6 +324,7 @@ mod tests {
         let session = Session {
             paths: paths(&["/a", "/gone", "/c"]),
             current: 1,
+            ..Default::default()
         };
 
         let alive = session.existing(|p| p != Path::new("/gone"));
