@@ -22,6 +22,19 @@ pub struct Stash {
     pub id: Option<ObjectId>,
 }
 
+/// What a stash takes from the working tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StashScope {
+    /// Every change to a file git tracks, staged or not — what `git stash`
+    /// takes by default.
+    #[default]
+    Tracked,
+    /// That, and the files git does not know about.
+    WithUntracked,
+    /// Only what is staged; everything else stays where it is.
+    Staged,
+}
+
 /// Whether a stash went back cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
@@ -61,6 +74,30 @@ pub(crate) fn parse(out: &str) -> Vec<Stash> {
         .collect()
 }
 
+/// The first git with `git stash push --staged`.
+const STAGED_SINCE: (u32, u32) = (2, 35);
+
+/// The installed git's major and minor version, asked once: it does not change
+/// under a running program. `None` if git cannot say.
+fn git_version() -> Option<(u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .ok()?;
+        parse_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Read `git version 2.45.1.windows.1` as `(2, 45)`.
+fn parse_version(out: &str) -> Option<(u32, u32)> {
+    let mut parts = out.trim().strip_prefix("git version ")?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 impl Repo {
     /// Every stash, newest first.
     pub fn stashes(&self) -> Result<Vec<Stash>, Error> {
@@ -82,17 +119,45 @@ impl Repo {
     ///
     /// git exits successfully having done nothing on a clean tree, which would
     /// otherwise read as "your work is safely stashed" when there was no work.
-    pub fn stash_push(&self, message: &str, untracked: bool) -> Result<bool, Error> {
+    pub fn stash_push(&self, message: &str, scope: StashScope) -> Result<bool, Error> {
         let before = self.stash_tip()?;
 
         let mut args = vec!["stash".to_owned(), "push".to_owned(), "--quiet".to_owned()];
-        if untracked {
-            args.push("--include-untracked".to_owned());
-        }
         let message = message.trim();
         if !message.is_empty() {
             args.push("--message".to_owned());
             args.push(message.to_owned());
+        }
+        match scope {
+            StashScope::Tracked => {}
+            StashScope::WithUntracked => args.push("--include-untracked".to_owned()),
+            StashScope::Staged => {
+                let mut paths = Vec::new();
+                for entry in self.status()?.entries {
+                    if entry.index == crate::FileStatus::Unmodified || entry.conflicted {
+                        continue;
+                    }
+                    // A rename is two paths, and stashing only one half of it
+                    // would leave the other behind.
+                    paths.extend(entry.from.map(crate::work::pathspec));
+                    paths.push(crate::work::pathspec(&entry.path));
+                }
+                // git fails `--staged` with nothing staged, saying nothing;
+                // and for an older git, no paths would be no pathspec, which
+                // is everything.
+                if paths.is_empty() {
+                    return Ok(false);
+                }
+                if git_version().is_some_and(|v| v >= STAGED_SINCE) {
+                    args.push("--staged".to_owned());
+                } else {
+                    // An older git has no `--staged`, so the staged paths are
+                    // named instead. Close, not the same: a path that is staged
+                    // *and* edited since goes with both halves of its change.
+                    args.push("--".to_owned());
+                    args.extend(paths);
+                }
+            }
         }
         self.git(&args)?;
 
@@ -145,7 +210,17 @@ fn split_subject(subject: &str) -> (Option<String>, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_subject;
+    use super::{parse_version, split_subject};
+
+    #[test]
+    fn a_version_is_its_major_and_minor_whatever_follows() {
+        assert_eq!(
+            parse_version("git version 2.45.1.windows.1\n"),
+            Some((2, 45))
+        );
+        assert_eq!(parse_version("git version 2.34.1"), Some((2, 34)));
+        assert_eq!(parse_version("not git"), None);
+    }
 
     #[test]
     fn an_unnamed_stash_names_its_branch_and_the_commit_it_sat_on() {

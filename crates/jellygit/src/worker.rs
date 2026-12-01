@@ -342,7 +342,7 @@ pub enum Write {
     },
     StashPush {
         message: String,
-        untracked: bool,
+        scope: jg_git::StashScope,
     },
     StashApply {
         index: usize,
@@ -991,14 +991,16 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
                 Integrated::Stopped => format!("Rewording {short} stopped on conflicts"),
             }
         }
-        Write::StashPush { message, untracked } => {
-            if repo
-                .stash_push(&message, untracked)
+        Write::StashPush { message, scope } => {
+            let staged = scope == jg_git::StashScope::Staged;
+            match repo
+                .stash_push(&message, scope)
                 .map_err(|e| e.to_string())?
             {
-                "Stashed the working tree".to_owned()
-            } else {
-                "Nothing to stash".to_owned()
+                true if staged => "Stashed the staged changes".to_owned(),
+                true => "Stashed the working tree".to_owned(),
+                false if staged => "Nothing staged to stash".to_owned(),
+                false => "Nothing to stash".to_owned(),
             }
         }
         Write::StashApply { index, pop } => {

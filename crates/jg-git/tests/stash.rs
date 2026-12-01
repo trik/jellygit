@@ -2,7 +2,7 @@
 
 mod support;
 
-use jg_git::Applied;
+use jg_git::{Applied, StashScope};
 use support::Fixture;
 
 /// A repository with one commit and an edit waiting in the working tree.
@@ -20,7 +20,7 @@ fn stashing_puts_the_working_tree_back_and_records_it() {
     let f = dirty();
     let repo = f.repo();
 
-    assert!(repo.stash_push("", false).expect("stash"));
+    assert!(repo.stash_push("", StashScope::Tracked).expect("stash"));
 
     assert_eq!(f.read("tracked.txt"), "original\n", "the edit was put away");
     assert!(repo.status().expect("status").is_clean());
@@ -35,7 +35,7 @@ fn a_clean_tree_has_nothing_to_stash_and_says_so() {
     f.commit("only");
     let repo = f.repo();
 
-    assert!(!repo.stash_push("", false).expect("stash"));
+    assert!(!repo.stash_push("", StashScope::Tracked).expect("stash"));
     assert!(repo.stashes().expect("stashes").is_empty());
 }
 
@@ -43,9 +43,11 @@ fn a_clean_tree_has_nothing_to_stash_and_says_so() {
 fn stashes_come_back_newest_first_with_what_they_were_called() {
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("first put away", false).expect("stash");
+    repo.stash_push("first put away", StashScope::Tracked)
+        .expect("stash");
     f.write("tracked.txt", "edited again\n");
-    repo.stash_push("second put away", false).expect("stash");
+    repo.stash_push("second put away", StashScope::Tracked)
+        .expect("stash");
 
     let stashes = repo.stashes().expect("stashes");
 
@@ -60,7 +62,7 @@ fn stashes_come_back_newest_first_with_what_they_were_called() {
 fn an_unnamed_stash_still_says_where_it_came_from() {
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("", false).expect("stash");
+    repo.stash_push("", StashScope::Tracked).expect("stash");
 
     let stashes = repo.stashes().expect("stashes");
 
@@ -74,7 +76,7 @@ fn an_unnamed_stash_still_says_where_it_came_from() {
 fn popping_brings_the_work_back_and_forgets_the_entry() {
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("", false).expect("stash");
+    repo.stash_push("", StashScope::Tracked).expect("stash");
 
     assert_eq!(repo.stash_apply(0, true).expect("pop"), Applied::Clean);
 
@@ -86,7 +88,7 @@ fn popping_brings_the_work_back_and_forgets_the_entry() {
 fn applying_brings_the_work_back_and_keeps_the_entry() {
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("", false).expect("stash");
+    repo.stash_push("", StashScope::Tracked).expect("stash");
 
     assert_eq!(repo.stash_apply(0, false).expect("apply"), Applied::Clean);
 
@@ -102,9 +104,11 @@ fn applying_brings_the_work_back_and_keeps_the_entry() {
 fn dropping_removes_only_the_one_named() {
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("keep me", false).expect("stash");
+    repo.stash_push("keep me", StashScope::Tracked)
+        .expect("stash");
     f.write("tracked.txt", "edited again\n");
-    repo.stash_push("drop me", false).expect("stash");
+    repo.stash_push("drop me", StashScope::Tracked)
+        .expect("stash");
 
     repo.stash_drop(0).expect("drop the newest");
 
@@ -120,11 +124,12 @@ fn untracked_files_are_left_where_they_are_unless_asked_for() {
     f.write("new.txt", "untracked\n");
     let repo = f.repo();
 
-    repo.stash_push("", false).expect("stash");
+    repo.stash_push("", StashScope::Tracked).expect("stash");
     assert!(f.exists("new.txt"), "an untracked file is not swept up");
 
     repo.stash_apply(0, true).expect("pop");
-    repo.stash_push("", true).expect("stash with untracked");
+    repo.stash_push("", StashScope::WithUntracked)
+        .expect("stash with untracked");
     assert!(!f.exists("new.txt"), "asked for, it goes too");
 
     repo.stash_apply(0, true).expect("pop");
@@ -138,7 +143,7 @@ fn a_stash_that_collides_leaves_the_conflict_to_resolve() {
     // the only copy of the work.
     let f = dirty();
     let repo = f.repo();
-    repo.stash_push("", false).expect("stash");
+    repo.stash_push("", StashScope::Tracked).expect("stash");
 
     f.write("tracked.txt", "someone else got here first\n");
     f.git(&["commit", "--quiet", "-am", "conflicting change"]);
@@ -161,7 +166,10 @@ fn stashing_from_a_detached_head_still_works() {
     f.git(&["checkout", "--quiet", &head]);
     let repo = f.repo();
 
-    assert!(repo.stash_push("detached work", false).expect("stash"));
+    assert!(
+        repo.stash_push("detached work", StashScope::Tracked)
+            .expect("stash")
+    );
 
     let stashes = repo.stashes().expect("stashes");
     assert_eq!(stashes.len(), 1);
@@ -174,7 +182,10 @@ fn stashing_from_a_detached_head_still_works() {
 fn a_stash_shows_what_it_put_away_like_a_commit() {
     let f = dirty();
     let repo = f.repo();
-    assert!(repo.stash_push("half done", false).expect("stash"));
+    assert!(
+        repo.stash_push("half done", StashScope::Tracked)
+            .expect("stash")
+    );
 
     let stashes = repo.stashes().expect("stashes");
     let id = stashes[0].id.expect("an id");
@@ -188,4 +199,37 @@ fn a_stash_shows_what_it_put_away_like_a_commit() {
         texts.contains(&"original") && texts.contains(&"edited"),
         "{texts:?}"
     );
+}
+
+#[test]
+fn stashing_only_what_is_staged_leaves_the_rest_in_place() {
+    let f = dirty();
+    f.write("staged.txt", "new and staged\n");
+    f.git(&["add", "staged.txt"]);
+    f.write("new.txt", "untracked\n");
+    let repo = f.repo();
+
+    assert!(repo.stash_push("", StashScope::Staged).expect("stash"));
+
+    assert!(!f.exists("staged.txt"), "what was staged went");
+    assert_eq!(f.read("tracked.txt"), "edited\n", "an unstaged edit stayed");
+    assert!(f.exists("new.txt"), "an untracked file stayed");
+
+    repo.stash_apply(0, true).expect("pop");
+    assert_eq!(
+        f.read("staged.txt"),
+        "new and staged\n",
+        "and it comes back"
+    );
+}
+
+#[test]
+fn with_nothing_staged_there_is_nothing_to_stash() {
+    // Not "everything": a stash of no paths must not become a stash of all.
+    let f = dirty();
+    let repo = f.repo();
+
+    assert!(!repo.stash_push("", StashScope::Staged).expect("stash"));
+    assert_eq!(f.read("tracked.txt"), "edited\n");
+    assert!(repo.stashes().expect("stashes").is_empty());
 }

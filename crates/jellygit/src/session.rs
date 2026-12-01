@@ -28,6 +28,24 @@ pub struct Session {
     /// rather than by row: a fetch between two runs puts new commits on top,
     /// and row 40 is then somewhere else entirely.
     pub places: BTreeMap<PathBuf, Place>,
+    /// Where the window was and how big, the last time it was neither
+    /// maximized nor minimized.
+    pub window: Option<Window>,
+}
+
+/// The window's place on the desktop, in points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Window {
+    /// The outer top-left corner, title bar included: what the window is
+    /// placed by.
+    pub x: i32,
+    pub y: i32,
+    /// The inside, without the title bar: what it is sized by.
+    pub width: i32,
+    pub height: i32,
+    /// Maximized when it was closed. The size above is still kept, so
+    /// un-maximizing goes back to it rather than to the default.
+    pub maximized: bool,
 }
 
 /// Where a tab was in its history.
@@ -92,6 +110,7 @@ impl Session {
             paths,
             current,
             places,
+            window: self.window,
         }
     }
 
@@ -109,6 +128,16 @@ impl Session {
             .collect();
 
         let mut out = format!("current = {}\n", self.current.min(paths.len()));
+        if let Some(w) = self.window {
+            out.push_str(&format!(
+                "window = {} {} {} {}{}\n",
+                w.x,
+                w.y,
+                w.width,
+                w.height,
+                if w.maximized { " maximized" } else { "" }
+            ));
+        }
         for path in paths {
             out.push_str(&path.to_string_lossy());
             out.push('\n');
@@ -127,6 +156,7 @@ impl Session {
         let mut current = 0;
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut places: BTreeMap<PathBuf, Place> = BTreeMap::new();
+        let mut window = None;
 
         let id = |hex: &str| ObjectId::from_hex(hex.trim().as_bytes()).ok();
         for line in text.lines().map(str::trim) {
@@ -135,6 +165,10 @@ impl Session {
             }
             if let Some(n) = line.strip_prefix("current = ") {
                 current = n.trim().parse().unwrap_or(0);
+                continue;
+            }
+            if let Some(w) = line.strip_prefix("window = ") {
+                window = parse_window(w);
                 continue;
             }
             // Where the path above it was; one with no path above it has
@@ -165,8 +199,25 @@ impl Session {
             paths,
             current,
             places,
+            window,
         }
     }
+}
+
+/// Read `x y width height`, and `maximized` after it if it was.
+fn parse_window(text: &str) -> Option<Window> {
+    let mut words = text.split_whitespace();
+    let mut number = || words.next()?.parse::<i32>().ok();
+    let (x, y, width, height) = (number()?, number()?, number()?, number()?);
+    let maximized = words.next() == Some("maximized");
+    // A window too small to find is no place to put one back.
+    (width >= 100 && height >= 100).then_some(Window {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    })
 }
 
 /// `<config>/jellygit/session`, beside the recent list and the settings.
@@ -274,6 +325,34 @@ mod tests {
 
         assert_eq!(alive.places.len(), 1);
         assert!(alive.places.contains_key(Path::new("/here")));
+    }
+
+    #[test]
+    fn the_window_is_read_back_maximized_or_not() {
+        for maximized in [false, true] {
+            let session = Session {
+                paths: paths(&["/a"]),
+                window: Some(Window {
+                    x: -1200,
+                    y: 40,
+                    width: 1280,
+                    height: 800,
+                    maximized,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(Session::parse(&session.render()), session);
+        }
+    }
+
+    #[test]
+    fn a_window_that_does_not_parse_or_is_too_small_is_no_window() {
+        assert_eq!(Session::parse("window = 1 2 three 4\n").window, None);
+        assert_eq!(Session::parse("window = 0 0 10 10\n").window, None);
+        assert!(
+            Session::parse("window = 0 0 800 600\n/a\n").paths == paths(&["/a"]),
+            "and it is not read as a path"
+        );
     }
 
     #[test]

@@ -310,8 +310,8 @@ struct Tab {
     in_progress: Option<InProgress>,
     changes: Changes,
     conflicts: Conflicts,
-    /// Name being typed into the new-branch dialog, when it is open.
-    naming_branch: Option<String>,
+    /// The new-branch dialog, when it is open.
+    naming_branch: Option<NamingBranch>,
     /// The remote being added or changed, and what is being typed about it.
     editing_remote: Option<RemoteEdit>,
     /// Set with `editing_remote`, cleared on the first frame the dialog draws:
@@ -348,9 +348,8 @@ struct Tab {
     /// place in the list, survives another one being dropped. Exclusive with
     /// `selected`: the pane shows one thing.
     shown_stash: Option<ObjectId>,
-    /// Message being typed into the "put this aside" dialog, when it is open,
-    /// and whether untracked files should go too.
-    stashing: Option<(String, bool)>,
+    /// The "put this aside" dialog, when it is open.
+    stashing: Option<Stashing>,
     /// Watches the repository so that a change made elsewhere shows up without
     /// pressing Refresh. Dropping it stops the watching, so it goes with the
     /// tab. `None` when the setting is off, before a repository has opened, or
@@ -486,6 +485,8 @@ pub struct App {
 
     theme: Theme,
     palette: Palette,
+    /// Where the window is, kept up as it moves, for the session.
+    window: Option<session::Window>,
 }
 
 impl App {
@@ -569,6 +570,7 @@ impl App {
         let current = current.min(tabs.len() - 1);
 
         Self {
+            window: restored.window,
             ctx: cc.egui_ctx.clone(),
             tabs,
             current,
@@ -859,6 +861,37 @@ impl App {
         }
     }
 
+    /// Keep up with where the window is. By the time `on_exit` runs it may
+    /// already be gone, and a maximized or minimized window's rectangle is not
+    /// the one to come back to — so the last ordinary one is kept, with
+    /// whether it was maximized beside it.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized, v.minimized)
+        });
+        if minimized == Some(true) {
+            return;
+        }
+        let maximized = maximized == Some(true);
+        match (outer, inner) {
+            (Some(outer), Some(inner)) if !maximized => {
+                self.window = Some(session::Window {
+                    x: outer.min.x.round() as i32,
+                    y: outer.min.y.round() as i32,
+                    width: inner.width().round() as i32,
+                    height: inner.height().round() as i32,
+                    maximized: false,
+                });
+            }
+            _ => {
+                if let Some(window) = &mut self.window {
+                    window.maximized = maximized;
+                }
+            }
+        }
+    }
+
     /// Write down what is open, so it comes back next time.
     fn save_session(&self) {
         let places = self
@@ -867,6 +900,7 @@ impl App {
             .filter_map(|tab| Some((tab.path.clone()?, tab.place())))
             .collect();
         Session {
+            window: self.window,
             places,
             paths: self.tabs.iter().filter_map(|t| t.path.clone()).collect(),
             // The index among the tabs that *have* a path, since those are the
@@ -1207,7 +1241,7 @@ impl App {
                 }
             }
             Action::Amending(false) => {}
-            Action::Stash => self.tab_mut().stashing = Some((String::new(), false)),
+            Action::Stash => self.tab_mut().stashing = Some(Stashing::default()),
             Action::Hunks {
                 path,
                 chosen,
@@ -1447,6 +1481,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_replies();
+        self.track_window(ui.ctx());
 
         let p = self.palette;
         let ctx = ui.ctx().clone();
@@ -1948,7 +1983,7 @@ impl App {
                         (kind == RefKind::Tag).then_some(all_hidden),
                     );
                     if heading.acted {
-                        self.tab_mut().naming_branch = Some(String::new());
+                        self.name_branch_here();
                     }
                     if heading.toggled {
                         self.set_hidden(tags, !all_hidden);
@@ -2260,6 +2295,14 @@ impl App {
                 self.write(Write::Checkout(name.clone()));
                 ui.close();
             }
+            if ui
+                .button("New branch from here…")
+                .on_hover_text(format!("Start a branch where {name} is"))
+                .clicked()
+            {
+                self.name_branch(name.clone(), name.clone());
+                ui.close();
+            }
             if !is_head
                 && matches!(kind, RefKind::LocalBranch | RefKind::RemoteBranch)
                 && ui
@@ -2504,7 +2547,7 @@ impl App {
             None,
         );
         if heading.acted {
-            self.tab_mut().stashing = Some((String::new(), false));
+            self.tab_mut().stashing = Some(Stashing::default());
         }
         if heading.folded {
             self.fold(Section::Stashes);
@@ -2845,10 +2888,10 @@ impl App {
                     });
                 }
             }
-            commands::Action::NewBranch => self.tab_mut().naming_branch = Some(String::new()),
+            commands::Action::NewBranch => self.name_branch_here(),
             commands::Action::Checkout(name) => self.write(Write::Checkout(name)),
             commands::Action::Stashes => self.tab_mut().showing_stashes = true,
-            commands::Action::Stash => self.tab_mut().stashing = Some((String::new(), false)),
+            commands::Action::Stash => self.tab_mut().stashing = Some(Stashing::default()),
             commands::Action::ToggleTheme => self.set_theme(ctx, self.theme.toggled()),
             commands::Action::Find => {
                 self.tab_mut().view = View::History;
@@ -3313,6 +3356,7 @@ impl App {
             CommitAction::Checkout => self.write(Write::Checkout(id.to_string())),
             CommitAction::Revert => self.write(Write::Revert(id)),
             CommitAction::CherryPick => self.write(Write::CherryPick(id)),
+            CommitAction::Branch => self.name_branch(id.to_string(), short_hash(&id)),
             CommitAction::Reword => {
                 let (summary, body) = self
                     .tab()
@@ -3556,18 +3600,49 @@ impl App {
         }
     }
 
-    fn new_branch_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(mut name) = self.tab().naming_branch.clone() else {
-            return;
-        };
-        let p = self.palette;
+    /// Open the new-branch dialog on what the history is showing: the
+    /// selected commit, or HEAD with nothing selected. For the sidebar's `+`
+    /// and the palette, which are not about any one commit.
+    fn name_branch_here(&mut self) {
         // Branching from what is selected is what the graph is for; with
         // nothing selected, HEAD is the only sensible default.
         let start = self
             .tab()
             .selected
             .and_then(|row| self.tab().repo.as_ref()?.commits.get(row))
-            .map(|commit| commit.id.to_string());
+            .map(|commit| commit.id);
+        match start {
+            Some(id) => self.name_branch(id.to_string(), short_hash(&id)),
+            None => {
+                self.tab_mut().naming_branch = Some(NamingBranch {
+                    name: String::new(),
+                    start: None,
+                    from: "HEAD".to_owned(),
+                });
+            }
+        }
+    }
+
+    /// Open the new-branch dialog to start at `start` — a commit id or a ref
+    /// name, whatever git takes — called `from` in the dialog.
+    fn name_branch(&mut self, start: String, from: String) {
+        self.tab_mut().naming_branch = Some(NamingBranch {
+            name: String::new(),
+            start: Some(start),
+            from,
+        });
+    }
+
+    fn new_branch_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(NamingBranch {
+            mut name,
+            start,
+            from,
+        }) = self.tab().naming_branch.clone()
+        else {
+            return;
+        };
+        let p = self.palette;
 
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("new-branch")).show(ui.ctx(), |ui| {
@@ -3579,12 +3654,9 @@ impl App {
             );
             ui.add_space(space::SP_3);
             ui.label(
-                RichText::new(match &start {
-                    Some(id) => format!("from {}", &id[..7]),
-                    None => "from HEAD".to_owned(),
-                })
-                .font(style::mono(text::FS_11))
-                .color(p.fg_muted),
+                RichText::new(format!("from {from}"))
+                    .font(style::mono(text::FS_11))
+                    .color(p.fg_muted),
             );
             ui.add_space(space::SP_3);
 
@@ -3638,7 +3710,7 @@ impl App {
         if close || modal.should_close() {
             self.tab_mut().naming_branch = None;
         } else {
-            self.tab_mut().naming_branch = Some(name);
+            self.tab_mut().naming_branch = Some(NamingBranch { name, start, from });
         }
     }
 
@@ -4266,7 +4338,12 @@ impl App {
     fn stash_dialogs(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
 
-        if let Some((mut message, mut untracked)) = self.tab().stashing.clone() {
+        if let Some(Stashing {
+            mut message,
+            mut untracked,
+            mut staged,
+        }) = self.tab().stashing.clone()
+        {
             let mut close = false;
             let modal = egui::Modal::new(egui::Id::new("stash-push")).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
@@ -4288,10 +4365,21 @@ impl App {
 
                 ui.add_space(space::SP_3);
                 ui.checkbox(
-                    &mut untracked,
-                    RichText::new("Take untracked files too").font(style::ui(text::FS_12)),
+                    &mut staged,
+                    RichText::new("Only what is staged").font(style::ui(text::FS_12)),
                 )
-                .on_hover_text("Files git does not know about are left alone by default");
+                .on_hover_text("Leave unstaged edits and untracked files in the working tree");
+                // git takes one or the other: what is staged is, by
+                // definition, nothing untracked.
+                ui.add_enabled(
+                    !staged,
+                    egui::Checkbox::new(
+                        &mut untracked,
+                        RichText::new("Take untracked files too").font(style::ui(text::FS_12)),
+                    ),
+                )
+                .on_hover_text("Files git does not know about are left alone by default")
+                .on_disabled_hover_text("Untracked files are never staged");
                 ui.add_space(space::SP_5);
 
                 ui.horizontal(|ui| {
@@ -4307,9 +4395,16 @@ impl App {
                         )
                         .clicked();
                         if go || confirmed {
+                            let scope = if staged {
+                                jg_git::StashScope::Staged
+                            } else if untracked {
+                                jg_git::StashScope::WithUntracked
+                            } else {
+                                jg_git::StashScope::Tracked
+                            };
                             self.write(Write::StashPush {
                                 message: message.trim().to_owned(),
-                                untracked,
+                                scope,
                             });
                             close = true;
                         }
@@ -4333,7 +4428,11 @@ impl App {
             if close || modal.should_close() {
                 self.tab_mut().stashing = None;
             } else {
-                self.tab_mut().stashing = Some((message, untracked));
+                self.tab_mut().stashing = Some(Stashing {
+                    message,
+                    untracked,
+                    staged,
+                });
             }
         }
 
@@ -5224,6 +5323,29 @@ fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Color32 {
     }
 }
 
+/// The stash dialog's state.
+#[derive(Clone, Debug, Default)]
+struct Stashing {
+    /// What is being typed, to know the stash by later.
+    message: String,
+    /// Take the files git does not know about too.
+    untracked: bool,
+    /// Take only what is staged.
+    staged: bool,
+}
+
+/// The new-branch dialog's state.
+#[derive(Clone, Debug)]
+struct NamingBranch {
+    /// What is being typed.
+    name: String,
+    /// Where the branch starts, as git takes it: a commit id or a ref name.
+    /// `None` is HEAD.
+    start: Option<String>,
+    /// What the dialog calls that: a short hash, or the branch's name.
+    from: String,
+}
+
 /// What can be done to a commit: the detail pane's buttons, and the menu on
 /// a history row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5231,6 +5353,7 @@ enum CommitAction {
     Checkout,
     Revert,
     CherryPick,
+    Branch,
     Reword,
     Tag,
     Reset,
@@ -5245,10 +5368,11 @@ impl CommitAction {
     /// Revert and cherry-pick are not asked about. Both only ever *add* a
     /// commit, so the way out of a mistaken one is another click; reset and
     /// tag are the ones that need a word first, and they have a dialog.
-    const ALL: [CommitAction; 8] = [
+    const ALL: [CommitAction; 9] = [
         CommitAction::Checkout,
         CommitAction::Revert,
         CommitAction::CherryPick,
+        CommitAction::Branch,
         CommitAction::Reword,
         CommitAction::Tag,
         CommitAction::Reset,
@@ -5261,6 +5385,7 @@ impl CommitAction {
             CommitAction::Checkout => "Check out",
             CommitAction::Revert => "Revert",
             CommitAction::CherryPick => "Cherry-pick",
+            CommitAction::Branch => "New branch…",
             CommitAction::Reword => "Edit message…",
             CommitAction::Tag => "Tag…",
             CommitAction::Reset => "Reset…",
@@ -5281,6 +5406,7 @@ impl CommitAction {
             CommitAction::CherryPick => {
                 "Apply what this commit changed on top of the current branch"
             }
+            CommitAction::Branch => "Start a branch at this commit",
             CommitAction::Reword if on_branch => "Give this commit a new message",
             CommitAction::Reword => {
                 "Only a commit on the checked-out branch can be given a new message"

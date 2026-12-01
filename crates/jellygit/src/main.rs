@@ -35,12 +35,20 @@ fn main() -> eframe::Result {
     // comes up on what was open last time, or on the welcome screen.
     let open: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
+    // Where the window was last time, if anywhere.
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
+    if let Some(w) = session::Session::load().window {
+        viewport = viewport
+            .with_position([w.x as f32, w.y as f32])
+            .with_inner_size([w.width as f32, w.height as f32])
+            .with_maximized(w.maximized);
+    }
+
     eframe::run_native(
         "jellygit",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+            viewport: viewport
                 .with_title("jellygit")
-                .with_inner_size([1280.0, 800.0])
                 .with_min_inner_size([720.0, 420.0])
                 // The design's mark, rendered by build.rs. Without it the
                 // title bar and taskbar show eframe's own placeholder.

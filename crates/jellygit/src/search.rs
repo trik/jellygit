@@ -149,8 +149,9 @@ fn find(commits: &[Commit], query: &str, rows: Range<usize>) -> Vec<usize> {
 
 /// Whether one commit matches an already-lowercased `needle`.
 ///
-/// Summary and author are matched anywhere inside — a subject is a sentence and
-/// an author is looked for by surname as often as by first name. A hash is
+/// Summary, body and author are matched anywhere inside — a message is
+/// sentences, what was meant is as often in the body as in the subject, and an
+/// author is looked for by surname as often as by first name. A hash is
 /// matched only from its **start**, because that is the only part of one anybody
 /// types or pastes; a substring match would have `abc` hitting a thousand
 /// commits in a large repository and drown the two rows that were meant.
@@ -163,6 +164,9 @@ fn hit(commit: &Commit, needle: &str) -> bool {
         || commit
             .summary()
             .is_some_and(|s| s.to_lowercase().contains(needle))
+        || commit
+            .body()
+            .is_some_and(|b| b.to_lowercase().contains(needle))
         || commit
             .author_name()
             .is_some_and(|a| a.to_lowercase().contains(needle))
@@ -246,6 +250,20 @@ mod tests {
     #[test]
     fn a_summary_is_matched_whatever_case_it_was_typed_in() {
         assert_eq!(searching("ADD THE").matches, [0, 2]);
+    }
+
+    #[test]
+    fn a_body_is_matched_as_well_as_a_summary() {
+        let mut commits = history();
+        if let Some(d) = commits[1].details.as_mut() {
+            d.body = "Fixes the Frobnicator on boot.\n\nSee ticket 42.".to_owned();
+        }
+        let mut search = Search {
+            query: "frobnicator".to_owned(),
+            ..Default::default()
+        };
+        search.run(&commits);
+        assert_eq!(search.matches, [1]);
     }
 
     #[test]

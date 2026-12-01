@@ -23,7 +23,7 @@ pub use conflict::{
     SubmoduleConflict, Take, conflict_starts, parse as parse_conflicts,
 };
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
-pub use stash::{Applied, Stash};
+pub use stash::{Applied, Stash, StashScope};
 pub use work::{
     FileStatus, Integrate, Integrated, Lines, Pulled, Pushed, Reset, Status, StatusEntry, Submodule,
 };

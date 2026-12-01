@@ -70,6 +70,11 @@ struct Row<'a> {
     /// A `@@` header, whose function name, after the second `@@`, is set
     /// brighter than the line counts ahead of it: the name is what is read.
     header: bool,
+    /// The columns of it that are selected; see [`Selection::on`].
+    selected: Option<(usize, usize)>,
+    /// Room kept clear at the right for something placed over the row — a
+    /// hunk header's button — which the text would otherwise run under.
+    keep_clear: f32,
 }
 
 impl Row<'_> {
@@ -164,12 +169,46 @@ fn paint(
     // Clipped on the left at the stripe, so code scrolled sideways slides under
     // the gutter rather than over the numbers, and on the right where the
     // padding starts, so the end of a line keeps a margin from the frame.
-    painter
-        .with_clip_rect(painter.clip_rect().intersect(egui::Rect::from_min_max(
+    let code_painter =
+        painter.with_clip_rect(painter.clip_rect().intersect(egui::Rect::from_min_max(
             pos2(at.stripe + STRIPE_W, top.y),
-            pos2(at.right, rect.max.y),
-        )))
-        .galley(pos2(at.text - scrolled, top.y), galley, row.fg);
+            pos2(at.right - row.keep_clear, rect.max.y),
+        )));
+
+    // Behind the text, over the tint. Monospaced, so a column is a width; a
+    // selected line break shows as half a character past the end.
+    if let Some((start, end)) = row.selected {
+        let char_w = char_w_of(painter, font);
+        let width = width_of(row.text);
+        let fill = p.accent.gamma_multiply(0.35);
+        // Unwrapped, a line is one row as long as it is.
+        let cols = if wrap {
+            columns_in(at.right - at.text, char_w)
+        } else {
+            width + 1
+        };
+        for k in 0..rows_needed(width + 1, cols) {
+            let (lo, hi) = (k * cols, (k + 1) * cols);
+            let (from, to) = (start.max(lo), end.min(hi));
+            if from >= to {
+                continue;
+            }
+            let x = |col: usize| at.text - scrolled + (col - lo) as f32 * char_w;
+            let right = if to > width {
+                x(width) + char_w / 2.0
+            } else {
+                x(to)
+            };
+            let y = top.y + k as f32 * row_h;
+            code_painter.rect_filled(
+                egui::Rect::from_min_max(pos2(x(from), y), pos2(right, y + row_h)),
+                0,
+                fill,
+            );
+        }
+    }
+
+    code_painter.galley(pos2(at.text - scrolled, top.y), galley, row.fg);
 }
 
 /// Where a `@@ … @@ name` header's name starts, if it has one.
@@ -208,34 +247,278 @@ fn rows_needed(chars: usize, cols: usize) -> usize {
 /// room [`paint`] wraps in, so the rows counted here are the rows drawn.
 fn columns(width: f32, char_w: f32) -> usize {
     let at = Columns::of(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 0.0)));
-    ((at.right - at.text) / char_w).floor().max(1.0) as usize
+    columns_in(at.right - at.text, char_w)
+}
+
+/// How many whole characters fit in `room`.
+fn columns_in(room: f32, char_w: f32) -> usize {
+    (room / char_w).floor().max(1.0) as usize
 }
 
 /// One character's width in the diff's font, which is monospaced.
 fn char_w(ui: &egui::Ui, font: &egui::FontId) -> f32 {
-    ui.painter()
+    char_w_of(ui.painter(), font)
+}
+
+fn char_w_of(painter: &egui::Painter, font: &egui::FontId) -> f32 {
+    painter
         .layout_no_wrap("M".to_owned(), font.clone(), Color32::PLACEHOLDER)
         .size()
         .x
 }
 
-/// The rows of a diff, scrolled both ways or wrapped, calling `each` with the
-/// on-screen rectangle of every row that is visible.
+/// A place in a diff's text: a row, and a column of [`code`]'s rendering of
+/// it — so the sign and its space are columns 0 and 1, and a tab is four.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Spot {
+    row: usize,
+    col: usize,
+}
+
+/// Where a drag across a diff started and where it has got to. Kept in egui's
+/// memory rather than by the callers: the diff views are drawn from borrowed
+/// data, and a selection is only about what is on screen.
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    anchor: Spot,
+    head: Spot,
+    /// What the selection was made in, so another file shown in the same
+    /// place does not come up with a selection that means nothing in it.
+    of: u64,
+}
+
+impl Selection {
+    /// The two ends in reading order.
+    fn span(&self) -> (Spot, Spot) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    /// The columns of row `row` that are selected, end exclusive, if any. An
+    /// end past the row's `width` means its line break is selected too.
+    fn on(&self, row: usize, width: usize) -> Option<(usize, usize)> {
+        let (from, to) = self.span();
+        if self.is_empty() || row < from.row || row > to.row {
+            return None;
+        }
+        let start = if row == from.row { from.col } else { 2 };
+        let end = if row == to.row { to.col } else { width + 1 };
+        (start < end).then_some((start, end))
+    }
+
+    /// The selected text, as the lines say it: no signs, and tabs as tabs.
+    fn text(&self, line: impl Fn(usize) -> String) -> String {
+        let (from, to) = self.span();
+        let mut out = String::new();
+        for row in from.row..=to.row {
+            let text = line(row);
+            // The sign and its space are not part of the line.
+            let start = if row == from.row {
+                from.col.saturating_sub(2)
+            } else {
+                0
+            };
+            let end = if row == to.row {
+                to.col.saturating_sub(2)
+            } else {
+                usize::MAX
+            };
+            let (start, end) = (byte_at(&text, start), byte_at(&text, end));
+            out.push_str(&text[start..end.max(start)]);
+            if row != to.row {
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+/// The columns of [`code`]'s rendering of `text` that make up the word at
+/// column `col`, end exclusive: a run of letters, digits and underscores, or
+/// of white space; a mark of punctuation is a word of one.
+fn word_at(text: &str, col: usize) -> (usize, usize) {
+    // Each character's columns: a tab is four of them.
+    let mut cells = Vec::new();
+    let mut at = 2;
+    for c in text.chars() {
+        let w = if c == '\t' { 4 } else { 1 };
+        cells.push((at, at + w, c));
+        at += w;
+    }
+    let Some(last) = cells.len().checked_sub(1) else {
+        return (2, 2);
+    };
+    let i = cells
+        .iter()
+        .position(|&(_, end, _)| col < end)
+        .unwrap_or(last);
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let kind = class(cells[i].2);
+    if kind == 2 {
+        return (cells[i].0, cells[i].1);
+    }
+    let mut from = i;
+    while from > 0 && class(cells[from - 1].2) == kind {
+        from -= 1;
+    }
+    let mut to = i;
+    while to < last && class(cells[to + 1].2) == kind {
+        to += 1;
+    }
+    (cells[from].0, cells[to].1)
+}
+
+/// Where in `text` its `col`th column of [`code`]'s rendering falls, not
+/// counting the sign: a column inside a tab takes the tab with it.
+fn byte_at(text: &str, col: usize) -> usize {
+    let mut at = 0;
+    for (byte, c) in text.char_indices() {
+        if at >= col {
+            return byte;
+        }
+        at += if c == '\t' { 4 } else { 1 };
+    }
+    text.len()
+}
+
+/// What the menu on a diff asked for, done by [`rows`] the frame after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Copy,
+    SelectAll,
+}
+
+/// One visible row, as [`rows`] hands it over to be painted.
+struct At {
+    /// The part of the row on screen.
+    rect: egui::Rect,
+    /// How far the code has been scrolled sideways.
+    scrolled: f32,
+    /// Which row it is.
+    i: usize,
+    /// The columns of it that are selected; see [`Selection::on`].
+    selected: Option<(usize, usize)>,
+    /// What the diff's selection is kept under, for [`copy_menu`].
+    selection: egui::Id,
+    /// Whether anything is selected at all.
+    any: bool,
+}
+
+/// The menu that copies from a diff, for a row that takes clicks of its own:
+/// the diff's menu is underneath it, out of reach.
+fn copy_menu(response: &egui::Response, at: &At) {
+    response.context_menu(|ui| menu_items(ui, at.selection, at.any));
+}
+
+fn menu_items(ui: &mut egui::Ui, selection: egui::Id, any: bool) {
+    let mut asked = None;
+    if ui.add_enabled(any, egui::Button::new("Copy")).clicked() {
+        asked = Some(Asked::Copy);
+    }
+    if ui.button("Select all").clicked() {
+        asked = Some(Asked::SelectAll);
+    }
+    if let Some(asked) = asked {
+        ui.data_mut(|d| d.insert_temp(selection.with("asked"), Some(asked)));
+        ui.ctx().request_repaint();
+        ui.close();
+    }
+}
+
+/// Which diff was last selected in, so Ctrl+C with two on screen copies from
+/// the one that was being read.
+fn last_selected() -> egui::Id {
+    egui::Id::new("diff-last-selected")
+}
+
+/// Says which [`Spot`] a point on the rows is.
+type SpotAt = Box<dyn Fn(egui::Pos2) -> Spot>;
+
+/// The rows of a diff, scrolled both ways or wrapped, calling `each` with every
+/// row that is visible.
 ///
-/// `widths` is each row's [`width_of`]. Scrolled, every row is one high and
-/// the content is as wide as the longest; wrapped, it is as wide as the pane
-/// and each row as tall as its line needs. Only the visible rows are painted
-/// either way — a diff can be a hundred thousand lines.
+/// `widths` is each row's [`width_of`], and `line` its text, which is what a
+/// selection copies. Scrolled, every row is one high and the content is as
+/// wide as the longest; wrapped, it is as wide as the pane and each row as tall
+/// as its line needs. Only the visible rows are painted either way — a diff can
+/// be a hundred thousand lines.
+///
+/// Dragging across the code selects it; Ctrl+C or the menu copies it.
 fn rows(
     ui: &mut egui::Ui,
     id: &str,
     wrap: bool,
     widths: &[usize],
-    mut each: impl FnMut(&mut egui::Ui, &egui::Painter, egui::Rect, f32, usize),
+    line: impl Fn(usize) -> String,
+    mut each: impl FnMut(&mut egui::Ui, &egui::Painter, &At),
 ) {
     let font = style::mono(text::FS_12);
     let row_h = row_h();
     let char_w = char_w(ui, &font);
+    let selection_id = ui.make_persistent_id((id, "selection"));
+
+    // Only hashed while there is a selection to check against it.
+    let of = || {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        widths.hash(&mut h);
+        h.finish()
+    };
+    let mut selection = ui
+        .data(|d| d.get_temp::<Option<Selection>>(selection_id))
+        .flatten()
+        .filter(|s| s.of == of());
+    let asked = ui
+        .data_mut(|d| d.remove_temp::<Option<Asked>>(selection_id.with("asked")))
+        .flatten();
+    if asked == Some(Asked::SelectAll) && !widths.is_empty() {
+        let last = widths.len() - 1;
+        selection = Some(Selection {
+            anchor: Spot { row: 0, col: 2 },
+            head: Spot {
+                row: last,
+                col: widths[last],
+            },
+            of: of(),
+        });
+        ui.data_mut(|d| d.insert_temp(last_selected(), selection_id));
+    }
+    let any = selection.is_some_and(|s| !s.is_empty());
+
+    let mut spot_at: Option<SpotAt> = None;
+    let mut hit: Option<egui::Response> = None;
+
+    // The drag that selects is sensed under the rows, so a row that takes a
+    // click of its own — picking a line to stage — still gets it.
+    let mut sense = |ui: &mut egui::Ui, rect: egui::Rect| {
+        hit = Some(ui.interact(
+            rect.intersect(ui.clip_rect()),
+            selection_id.with("drag"),
+            Sense::click_and_drag(),
+        ));
+    };
+
+    // Past either end of the rows is the start of the first or the end of the
+    // last, so a drag can run off the top or the bottom.
+    let first_spot = Spot { row: 0, col: 2 };
+    let last_spot = {
+        let row = widths.len().saturating_sub(1);
+        Spot {
+            row,
+            col: widths.get(row).copied().unwrap_or(2),
+        }
+    };
 
     if !wrap {
         let longest = widths.iter().copied().max().unwrap_or(0);
@@ -250,56 +533,200 @@ fn rows(
                 let view = ui.clip_rect();
                 let (response, painter) =
                     ui.allocate_painter(vec2(width, row_h * range.len() as f32), Sense::hover());
+                sense(ui, response.rect);
                 let top = response.rect.min;
                 let scrolled = view.min.x - top.x;
+                let text_x = Columns::of(view).text - scrolled;
+
+                let first = range.start;
+                let lens = widths.to_vec();
+                spot_at = Some(Box::new(move |pos| {
+                    let down = first as f32 + ((pos.y - top.y) / row_h).floor();
+                    if down < 0.0 {
+                        return first_spot;
+                    }
+                    let row = down as usize;
+                    if row >= lens.len() {
+                        return last_spot;
+                    }
+                    let col = ((pos.x - text_x) / char_w).round().max(0.0) as usize;
+                    Spot {
+                        row,
+                        col: col.clamp(2, lens[row].max(2)),
+                    }
+                }));
 
                 for (n, i) in range.enumerate() {
                     let y = top.y + row_h * n as f32;
                     let rect =
                         egui::Rect::from_min_max(pos2(view.min.x, y), pos2(view.max.x, y + row_h));
-                    each(ui, &painter, rect, scrolled, i);
+                    let at = At {
+                        rect,
+                        scrolled,
+                        i,
+                        selected: selection.and_then(|s| s.on(i, widths[i])),
+                        selection: selection_id,
+                        any,
+                    };
+                    each(ui, &painter, &at);
                 }
             });
-        return;
+    } else {
+        // Wrapped: the id differs, so each mode keeps its own scroll position
+        // rather than one inheriting an offset that means something else in it.
+        egui::ScrollArea::vertical()
+            .id_salt((id, "wrapped"))
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                let width = ui.available_width().max(320.0);
+                let cols = columns(width, char_w);
+                // Where each row starts, in rows, and where the last one ends.
+                let mut starts = Vec::with_capacity(widths.len() + 1);
+                let mut at = 0;
+                for &chars in widths {
+                    starts.push(at);
+                    at += rows_needed(chars, cols);
+                }
+                starts.push(at);
+
+                let (response, painter) =
+                    ui.allocate_painter(vec2(width, row_h * at as f32), Sense::hover());
+                sense(ui, response.rect);
+                let origin = response.rect.min;
+                let text_x = Columns::of(response.rect).text;
+
+                {
+                    let starts = starts.clone();
+                    let widths = widths.to_vec();
+                    spot_at = Some(Box::new(move |pos| {
+                        let down = ((pos.y - origin.y) / row_h).floor();
+                        if down < 0.0 {
+                            return first_spot;
+                        }
+                        let down = down as usize;
+                        if down >= starts[widths.len()] {
+                            return last_spot;
+                        }
+                        let row = starts.partition_point(|&start| start <= down) - 1;
+                        let across = ((pos.x - text_x) / char_w).round().clamp(0.0, cols as f32);
+                        // The code's own columns start after the sign and its
+                        // space, which wrap along with it.
+                        let col = (down - starts[row]) * cols + across as usize;
+                        Spot {
+                            row,
+                            col: col.clamp(2, widths[row].max(2)),
+                        }
+                    }));
+                }
+
+                // `viewport` is in the content's own coordinates.
+                let first = starts
+                    .partition_point(|&start| (start as f32 + 1.0) * row_h <= viewport.min.y)
+                    .saturating_sub(1);
+                for i in first..widths.len() {
+                    let y = starts[i] as f32 * row_h;
+                    if y > viewport.max.y {
+                        break;
+                    }
+                    let rect = egui::Rect::from_min_size(
+                        pos2(origin.x, origin.y + y),
+                        vec2(width, (starts[i + 1] - starts[i]) as f32 * row_h),
+                    );
+                    let at = At {
+                        rect,
+                        scrolled: 0.0,
+                        i,
+                        selected: selection.and_then(|s| s.on(i, widths[i])),
+                        selection: selection_id,
+                        any,
+                    };
+                    each(ui, &painter, &at);
+                }
+            });
     }
 
-    // Wrapped: the id differs, so each mode keeps its own scroll position
-    // rather than one inheriting an offset that means something else in it.
-    egui::ScrollArea::vertical()
-        .id_salt((id, "wrapped"))
-        .auto_shrink([false, false])
-        .show_viewport(ui, |ui, viewport| {
-            let width = ui.available_width().max(320.0);
-            let cols = columns(width, char_w);
-            // Where each row starts, in rows, and where the last one ends.
-            let mut starts = Vec::with_capacity(widths.len() + 1);
-            let mut at = 0;
-            for &chars in widths {
-                starts.push(at);
-                at += rows_needed(chars, cols);
-            }
-            starts.push(at);
-
-            let (response, painter) =
-                ui.allocate_painter(vec2(width, row_h * at as f32), Sense::hover());
-            let origin = response.rect.min;
-
-            // `viewport` is in the content's own coordinates.
-            let first = starts
-                .partition_point(|&start| (start as f32 + 1.0) * row_h <= viewport.min.y)
-                .saturating_sub(1);
-            for i in first..widths.len() {
-                let y = starts[i] as f32 * row_h;
-                if y > viewport.max.y {
-                    break;
-                }
-                let rect = egui::Rect::from_min_size(
-                    pos2(origin.x, origin.y + y),
-                    vec2(width, (starts[i + 1] - starts[i]) as f32 * row_h),
-                );
-                each(ui, &painter, rect, 0.0, i);
-            }
+    let (Some(hit), Some(spot_at)) = (hit, spot_at) else {
+        return;
+    };
+    if hit.drag_started()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        let at = spot_at(origin);
+        selection = Some(Selection {
+            anchor: at,
+            head: at,
+            of: of(),
         });
+        ui.data_mut(|d| d.insert_temp(last_selected(), selection_id));
+    }
+    if hit.dragged()
+        && let (Some(pos), Some(s)) = (hit.interact_pointer_pos(), selection.as_mut())
+    {
+        s.head = spot_at(pos);
+    }
+    // A click that was not a drag lets go of what was selected.
+    if hit.clicked() {
+        selection = None;
+    }
+    // A double click takes the word under the pointer and a triple the line,
+    // as in an editor. Asked of the pointer rather than of `hit`, which a row
+    // that takes clicks of its own sits on top of.
+    let (double, triple) = ui.input(|i| {
+        (
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary),
+            i.pointer
+                .button_triple_clicked(egui::PointerButton::Primary),
+        )
+    });
+    if (double || triple)
+        && hit.contains_pointer()
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        // Half a character back, so the column is the character under the
+        // pointer rather than the edge nearest it.
+        let at = spot_at(pos - vec2(char_w / 2.0, 0.0));
+        let text = line(at.row);
+        let (from, to) = if triple {
+            (2, width_of(&text))
+        } else {
+            word_at(&text, at.col)
+        };
+        selection = Some(Selection {
+            anchor: Spot {
+                row: at.row,
+                col: from,
+            },
+            head: Spot {
+                row: at.row,
+                col: to,
+            },
+            of: of(),
+        });
+        ui.data_mut(|d| d.insert_temp(last_selected(), selection_id));
+    }
+    if hit.hovered() || hit.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    hit.context_menu(|ui| menu_items(ui, selection_id, any));
+
+    // Ctrl+C copies from the diff last selected in, unless something that
+    // takes typing — the commit message, a search — has the keyboard.
+    let typing = ui.memory(|m| m.focused().is_some());
+    let copy = asked == Some(Asked::Copy)
+        || (!typing
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+            && ui.data(|d| d.get_temp(last_selected())) == Some(selection_id));
+    if copy && let Some(s) = selection.filter(|s| !s.is_empty()) {
+        ui.ctx().copy_text(s.text(&line));
+    }
+    if hit.hovered() && !typing && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+    {
+        ui.data_mut(|d| d.insert_temp(selection_id.with("asked"), Some(Asked::SelectAll)));
+        ui.ctx().request_repaint();
+    }
+
+    ui.data_mut(|d| d.insert_temp(selection_id, selection));
 }
 
 /// Paint `+42 −8` ending at `right`, and say how wide it was.
@@ -385,7 +812,9 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff, wrap: boo
     let font = style::mono(text::FS_12);
     let widths: Vec<usize> = diff.lines.iter().map(|l| width_of(l.text())).collect();
 
-    rows(ui, id, wrap, &widths, |_, painter, rect, scrolled, i| {
+    let text = |i: usize| diff.lines[i].text().to_owned();
+    rows(ui, id, wrap, &widths, text, |_, painter, at| {
+        let (rect, scrolled, i) = (at.rect, at.scrolled, at.i);
         let line = &diff.lines[i];
         let sign = match line {
             DiffLine::Added { .. } => '+',
@@ -410,6 +839,8 @@ pub fn view(ui: &mut egui::Ui, p: &Palette, id: &str, diff: &FileDiff, wrap: boo
                 stripe,
                 fg,
                 header: sign == '@',
+                selected: at.selected,
+                keep_clear: 0.0,
             },
             &font,
         );
@@ -442,7 +873,93 @@ pub fn wrap_toggle(ui: &mut egui::Ui, p: &Palette, wrap: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Columns, PAD_X, Picked};
+    use super::{Columns, PAD_X, Picked, Selection, Spot, byte_at, word_at};
+
+    fn selection(anchor: (usize, usize), head: (usize, usize)) -> Selection {
+        Selection {
+            anchor: Spot {
+                row: anchor.0,
+                col: anchor.1,
+            },
+            head: Spot {
+                row: head.0,
+                col: head.1,
+            },
+            of: 0,
+        }
+    }
+
+    const LINES: [&str; 3] = ["fn main() {", "\tlet x = 1;", "}"];
+
+    fn line(i: usize) -> String {
+        LINES[i].to_owned()
+    }
+
+    #[test]
+    fn a_selection_copies_the_lines_without_their_signs() {
+        // From the start of the first line's code to the end of the last.
+        let s = selection((0, 2), (2, 3));
+        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
+    }
+
+    #[test]
+    fn a_selection_dragged_backwards_copies_the_same() {
+        let s = selection((2, 3), (0, 2));
+        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
+    }
+
+    #[test]
+    fn part_of_a_line_is_that_part() {
+        // `main`: columns 5 to 9, the sign and its space being 0 and 1.
+        assert_eq!(selection((0, 5), (0, 9)).text(line), "main");
+    }
+
+    #[test]
+    fn a_tab_is_four_columns_on_screen_and_one_in_the_copy() {
+        // `let` sits after the tab, at column 2 + 4.
+        assert_eq!(selection((1, 6), (1, 9)).text(line), "let");
+        assert_eq!(selection((1, 2), (1, 9)).text(line), "\tlet");
+        assert_eq!(byte_at("\tlet", 2), 1, "inside a tab takes the tab");
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_it_lands_in() {
+        // "fn main() {": `main` is columns 5 to 9.
+        assert_eq!(word_at("fn main() {", 5), (5, 9));
+        assert_eq!(word_at("fn main() {", 8), (5, 9));
+        assert_eq!(
+            word_at("x = some_name1;", 7),
+            (6, 16),
+            "underscores and digits too"
+        );
+    }
+
+    #[test]
+    fn punctuation_is_a_word_of_one_and_space_a_run() {
+        assert_eq!(word_at("fn main() {", 9), (9, 10), "the `(`");
+        assert_eq!(word_at("a   b", 4), (3, 6));
+    }
+
+    #[test]
+    fn a_tab_counts_its_four_columns_and_past_the_end_is_the_last_word() {
+        assert_eq!(word_at("\tlet", 7), (6, 9), "`let`, after a tab");
+        assert_eq!(word_at("\tlet", 3), (2, 6), "the tab itself");
+        assert_eq!(word_at("end", 40), (2, 5));
+        assert_eq!(word_at("", 2), (2, 2));
+    }
+
+    #[test]
+    fn a_line_in_the_middle_is_lit_from_its_code_to_past_its_end() {
+        let s = selection((0, 5), (2, 3));
+        assert_eq!(s.on(1, 13), Some((2, 14)));
+        assert_eq!(s.on(0, 13), Some((5, 14)));
+        assert_eq!(s.on(2, 3), Some((2, 3)));
+        assert_eq!(
+            selection((1, 4), (1, 4)).on(1, 13),
+            None,
+            "a click is no selection"
+        );
+    }
     use jg_git::Chosen;
 
     /// Every column is measured from the padded content edge, not from the
@@ -638,7 +1155,12 @@ pub fn patch_view(
     let row_h = row_h();
     let mut clicked = None;
 
-    rows(ui, id, wrap, &widths, |ui, painter, rect, scrolled, i| {
+    let text = |i: usize| match flat[i] {
+        (h, None) => header(h),
+        (h, Some(l)) => patch.hunks[h].lines[l].text.clone(),
+    };
+    rows(ui, id, wrap, &widths, text, |ui, painter, row_at| {
+        let (rect, scrolled, i) = (row_at.rect, row_at.scrolled, row_at.i);
         let (h, line) = flat[i];
         let hunk = &patch.hunks[h];
         let y = rect.min.y;
@@ -660,6 +1182,8 @@ pub fn patch_view(
                     stripe,
                     fg,
                     header: true,
+                    selected: row_at.selected,
+                    keep_clear: BUTTON_W + space::SP_3,
                 },
                 &font,
             );
@@ -726,6 +1250,8 @@ pub fn patch_view(
                 stripe,
                 fg,
                 header: sign == '@',
+                selected: row_at.selected,
+                keep_clear: 0.0,
             },
             &font,
         );
@@ -737,6 +1263,7 @@ pub fn patch_view(
         }
 
         let hit = ui.interact(rect, egui::Id::new((id, h, at)), Sense::click());
+        copy_menu(&hit, row_at);
         // On the first row of a wrapped line, beside its numbers.
         let tick = pos2(Columns::of(rect).tick, y + row_h / 2.0);
         if picked.has(h, at) {
