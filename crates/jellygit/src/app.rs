@@ -95,6 +95,10 @@ fn acting_on<'a>(
 const FILE_LIST_W: f32 = 260.0;
 const FILE_ROW_H: f32 = 22.0;
 
+/// How long since the last fetch before a tab brought to the front fetches
+/// again on its own.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// What is being done to a remote, and what has been typed about it so far.
 ///
 /// One state for the four, because they are one dialog: the same box, with a
@@ -368,6 +372,10 @@ struct Tab {
     /// The remote the user picked, if they have. Resolved against what is
     /// actually configured every time it is used — see [`acting_on`].
     chosen_remote: Option<String>,
+    /// Whether to look, once the tab is free to, at how long ago its remote
+    /// was fetched — set when the tab comes to the front. See
+    /// [`App::fetch_if_stale`].
+    fetch_due: bool,
 }
 
 impl Tab {
@@ -448,6 +456,7 @@ impl Tab {
             watch_error: None,
             was_conflicted: false,
             chosen_remote: None,
+            fetch_due: false,
         }
     }
     /// What the tab bar shows: the repository's folder name, or a word for the
@@ -568,6 +577,9 @@ impl App {
             current = 0;
         }
         let current = current.min(tabs.len() - 1);
+        // The tab in front at startup has been reopened as much as one
+        // switched to; the others wait until they are.
+        tabs[current].fetch_due = true;
 
         Self {
             window: restored.window,
@@ -706,6 +718,7 @@ impl App {
         tab.opening = true;
         tab.error = None;
         tab.no_repository = None;
+        tab.fetch_due = true;
         tab.worker.send(Request::Open(path));
 
         self.save_session();
@@ -725,7 +738,41 @@ impl App {
     fn focus(&mut self, at: usize) {
         if at < self.tabs.len() && at != self.current {
             self.current = at;
+            self.tabs[at].fetch_due = true;
             self.save_session();
+        }
+    }
+
+    /// Fetch the tab in front if its remote has not been fetched for a while,
+    /// so a repository come back to after a break shows what has happened on
+    /// the remote meanwhile. Waits for the history to be read and for any
+    /// write to finish, then looks once.
+    ///
+    /// How long ago is read off `FETCH_HEAD`, which git rewrites on every
+    /// fetch — so a fetch from a terminal, or from another tool, counts as
+    /// much as one from here, and it is still known after a restart.
+    fn fetch_if_stale(&mut self) {
+        let tab = self.tab();
+        if !tab.fetch_due || tab.opening || tab.busy {
+            return;
+        }
+        let Some(repo) = &tab.repo else { return };
+        let remote = acting_on(
+            &repo.remotes,
+            repo.default_remote.as_deref(),
+            tab.chosen_remote.as_deref(),
+        )
+        .map(str::to_owned);
+        let fetched_at = std::fs::metadata(repo.git_dir.join("FETCH_HEAD"))
+            .and_then(|m| m.modified())
+            .ok();
+        self.tab_mut().fetch_due = false;
+
+        let stale = fetched_at
+            .and_then(|at| at.elapsed().ok())
+            .is_none_or(|ago| ago >= STALE_AFTER);
+        if let Some(remote) = remote.filter(|_| stale) {
+            self.write(Write::Fetch(remote));
         }
     }
 
@@ -1482,6 +1529,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_replies();
         self.track_window(ui.ctx());
+        self.fetch_if_stale();
 
         let p = self.palette;
         let ctx = ui.ctx().clone();

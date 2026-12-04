@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::time::Duration;
 
 use jg_git::{
     Applied, Chosen, Commit, ConflictFile, Details, FileChange, FileDiff, Head, InProgress,
@@ -542,13 +543,37 @@ impl Worker {
                     // What has queued up behind the request being served. See
                     // `fold`.
                     let mut backlog: VecDeque<Request> = VecDeque::new();
+                    // A fetch running on a thread of its own, and where it says
+                    // how it went. See `Write::Fetch` below.
+                    let mut fetching: Option<Receiver<Fetched>> = None;
 
                     loop {
+                        // A fetch that has finished is answered as a write done
+                        // here would have been: its outcome, then what it moved.
+                        if let Some(done) = fetching.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                            fetching = None;
+                            let mut out = Vec::new();
+                            fetched(done, &mut open, &mut history, limit, &mut view, &mut out);
+                            let gone = out.into_iter().any(|reply| replies.send(reply).is_err());
+                            if gone {
+                                break;
+                            }
+                            wake();
+                        }
+
                         // With text still to read, an empty channel is not a
                         // reason to sleep — it is the chance to read some. With
-                        // nothing left, block, so an idle worker costs nothing.
+                        // nothing left, block, so an idle worker costs nothing —
+                        // except while a fetch is out, whose end has to be
+                        // noticed without a request arriving to notice it.
                         let request = if let Some(request) = backlog.pop_front() {
                             request
+                        } else if fetching.is_some() && history.fill.is_done() {
+                            match requests.recv_timeout(FETCH_POLL) {
+                                Ok(request) => request,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
                         } else if history.fill.is_done() {
                             match requests.recv() {
                                 Ok(request) => request,
@@ -618,6 +643,33 @@ impl Worker {
                             }
                             Request::Fill { from } => {
                                 history.fill.prioritise(from);
+                                continue;
+                            }
+                            // The one write that waits on the network, so run
+                            // where waiting holds nothing up: on this thread it
+                            // kept every diff and status read queued behind it
+                            // for as long as the remote took to answer. It
+                            // touches only remote-tracking refs, which nothing
+                            // read meanwhile depends on.
+                            Request::Write(Write::Fetch(remote)) => {
+                                let Some((_, path)) = &open else { continue };
+                                let (done, rx) = channel();
+                                fetching = Some(rx);
+                                let path = path.clone();
+                                let wake = Arc::clone(&wake);
+                                std::thread::Builder::new()
+                                    .name("jellygit-fetch".into())
+                                    .spawn(move || {
+                                        let result = Repo::open(&path)
+                                            .and_then(|mut repo| {
+                                                repo.set_options(options);
+                                                repo.fetch(&remote)
+                                            })
+                                            .map_err(|e| e.to_string());
+                                        let _ = done.send(Fetched { remote, result });
+                                        wake();
+                                    })
+                                    .expect("spawn the fetch thread");
                                 continue;
                             }
                             request => request,
@@ -830,6 +882,44 @@ fn handle(
                 out.push(Reply::Failed(e));
             }
         }
+    }
+}
+
+/// How often the worker looks up from an empty queue while a fetch is out.
+const FETCH_POLL: Duration = Duration::from_millis(50);
+
+/// How a fetch run off the worker thread went.
+struct Fetched {
+    remote: String,
+    result: Result<(), String>,
+}
+
+/// Answer a finished fetch as [`handle`] answers a write: the outcome, then
+/// the history read again, since the remote's branches may have moved.
+fn fetched(
+    done: Fetched,
+    open: &mut Option<(Repo, PathBuf)>,
+    history: &mut History,
+    limit: usize,
+    view: &mut View,
+    out: &mut Vec<Reply>,
+) {
+    if done.result.is_ok() {
+        out.push(Reply::Done(format!("Fetched {}", done.remote)));
+    }
+    if let Some((repo, path)) = open.as_mut() {
+        refresh(repo, out);
+        match reload(repo, path.clone(), limit, view) {
+            Ok(mut loaded) => {
+                history.adopt(&mut loaded);
+                out.push(Reply::Opened(Box::new(loaded)));
+            }
+            Err(e) => out.push(Reply::Failed(e)),
+        }
+    }
+    // After the reload, as in `handle`: `Opened` clears the tab's error.
+    if let Err(e) = done.result {
+        out.push(Reply::Failed(e));
     }
 }
 
