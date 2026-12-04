@@ -174,8 +174,13 @@ pub fn status_color(p: &Palette, entry: &StatusEntry, side: Side) -> Color32 {
 const ROW_H: f32 = 26.0;
 const BOX_W: f32 = 13.0;
 const STATUS_W: f32 = 12.0;
-/// Width of the working-tree column, from the design system's commit screen.
+/// Width of the working-tree column, from the design system's commit screen:
+/// where it starts, and where a double-click on its edge puts it back.
 const PANEL_W: f32 = 340.0;
+/// The narrowest the column can be dragged: a file name and its checkbox.
+const PANEL_MIN_W: f32 = 220.0;
+/// What the column leaves the diff beside it, however wide it is dragged.
+const DIFF_MIN_W: f32 = 320.0;
 /// Room for the message box below the file lists.
 const COMMIT_H: f32 = 196.0;
 /// What a panel costs before any content: its header band, the rule under it,
@@ -227,6 +232,8 @@ pub struct Changes {
     /// Whether the diff wraps long lines. The app's setting, handed in each
     /// frame rather than owned here: it is one choice for every diff.
     pub wrap: bool,
+    /// The working-tree column's width, once its edge has been dragged.
+    column_w: Option<f32>,
 }
 
 /// How many paths the discard dialog lists before saying how many more.
@@ -367,13 +374,20 @@ impl Changes {
 
         let mut action = None;
         let height = ui.available_height();
+        // Clamped every frame rather than when dragged, so a window made
+        // narrower afterwards still leaves the diff its room.
+        // The handle has item spacing on either side of it as well as its own
+        // width.
+        let between = GAP + 2.0 * ui.spacing().item_spacing.x;
+        let widest = (ui.available_width() - between - DIFF_MIN_W).max(PANEL_MIN_W);
+        let panel_w = self.column_w.unwrap_or(PANEL_W).clamp(PANEL_MIN_W, widest);
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(PANEL_W, height), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(PANEL_W);
+            ui.allocate_ui_with_layout(vec2(panel_w, height), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(panel_w);
                 let (list_h, commit_h) = column_split(height);
 
-                ui.allocate_ui(vec2(PANEL_W, list_h), |ui| {
+                ui.allocate_ui(vec2(panel_w, list_h), |ui| {
                     // The header's own actions land here rather than in
                     // `action`: a panel holds both closures at once, and both
                     // writing to the same place is two mutable borrows.
@@ -440,7 +454,7 @@ impl Changes {
                 });
 
                 ui.add_space(GAP);
-                ui.allocate_ui(vec2(PANEL_W, commit_h), |ui| {
+                ui.allocate_ui(vec2(panel_w, commit_h), |ui| {
                     widgets::panel(
                         ui,
                         p,
@@ -457,7 +471,27 @@ impl Changes {
                 });
             });
 
-            ui.add_space(GAP);
+            // The gap between the column and the diff is the handle that
+            // resizes it, as a side panel's edge is.
+            let (gap, handle) = ui.allocate_exact_size(vec2(GAP, height), Sense::click_and_drag());
+            let handle = handle.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            // Following the pointer rather than adding up deltas, so the edge
+            // stays under it after being dragged past either limit.
+            if let Some(pos) = handle.interact_pointer_pos().filter(|_| handle.dragged()) {
+                let w = panel_w + pos.x - gap.center().x;
+                self.column_w = Some(w.clamp(PANEL_MIN_W, widest));
+            }
+            if handle.double_clicked() {
+                self.column_w = None;
+            }
+            if handle.hovered() || handle.dragged() {
+                ui.painter().vline(
+                    gap.center().x,
+                    gap.y_range(),
+                    egui::Stroke::new(2.0, p.accent),
+                );
+            }
+
             // Given the column's full height rather than left to size itself:
             // a panel is a frame around its content, and an empty one would
             // otherwise be a short box floating in the middle of the screen.
