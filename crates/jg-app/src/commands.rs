@@ -6,7 +6,7 @@
 //! port's, and the parts worth arguing about are kept as plain functions with
 //! tests rather than buried in a frame callback.
 //!
-//! Named `commands` rather than `palette` because [`crate::tokens::Palette`] is
+//! Named `commands` rather than `palette` because the front ends' `Palette` is
 //! the colour one, and two Palettes in one binary is a coin flip at every call
 //! site.
 

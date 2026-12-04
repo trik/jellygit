@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 jg-git.workspace = true
 jg-graph.workspace = true
-anyhow.workspace = true
+jg-app.workspace = true
 egui.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true

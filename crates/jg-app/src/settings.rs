@@ -16,8 +16,43 @@ use std::path::PathBuf;
 
 use jg_git::Options;
 
-use crate::conflicts::FileView;
-use crate::tokens::{Theme, chrome};
+/// The design system's `--row-h` and `--row-h-comfortable`.
+pub const ROW_H: f32 = 28.0;
+pub const ROW_H_COMFORTABLE: f32 = 34.0;
+
+/// Which of the two themes is in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    #[default]
+    Dark,
+}
+
+impl Theme {
+    pub fn toggled(self) -> Self {
+        match self {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Light => "Light",
+            Theme::Dark => "Dark",
+        }
+    }
+}
+
+/// How the Conflicts screen lays out the selected file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileView {
+    /// Each conflict on its own, both sides next to each other.
+    #[default]
+    SideBySide,
+    /// The whole file in one column, conflicts highlighted in place.
+    Inline,
+}
 
 /// How tall a row in the commit list is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,8 +67,8 @@ pub enum Density {
 impl Density {
     pub fn row_height(self) -> f32 {
         match self {
-            Density::Compact => chrome::ROW_H,
-            Density::Comfortable => chrome::ROW_H_COMFORTABLE,
+            Density::Compact => ROW_H,
+            Density::Comfortable => ROW_H_COMFORTABLE,
         }
     }
 
@@ -603,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_density_is_the_row_height_the_design_system_names() {
-        assert_eq!(Density::Compact.row_height(), chrome::ROW_H);
-        assert_eq!(Density::Comfortable.row_height(), chrome::ROW_H_COMFORTABLE);
+        assert_eq!(Density::Compact.row_height(), 28.0);
+        assert_eq!(Density::Comfortable.row_height(), 34.0);
     }
 }

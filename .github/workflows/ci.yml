@@ -42,7 +42,7 @@ jobs:
       # Every target, so the test files are linted too — they are most of the
       # code that describes what this thing is meant to do.
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     name: test on ${{ matrix.os }}

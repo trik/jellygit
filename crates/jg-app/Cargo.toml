@@ -1,0 +1,15 @@
+[package]
+name = "jg-app"
+description = "jellygit's application layer: the git worker, settings, session and search, shared by its front ends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+jg-git.workspace = true
+jg-graph.workspace = true
+directories = "6"
+notify = "8.2"

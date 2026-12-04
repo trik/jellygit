@@ -1,0 +1,28 @@
+[package]
+name = "jellygit-gpui"
+description = "jellygit drawn with GPUI: the port under way, beside the egui app until it does everything that one does"
+version.workspace = true
+edition.workspace = true
+# GPUI's macros need `str::trim_prefix`.
+rust-version = "1.100"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "jellygit-gpui"
+path = "src/main.rs"
+
+[dependencies]
+jg-git.workspace = true
+jg-graph.workspace = true
+jg-app.workspace = true
+# Pinned exactly: GPUI's API still moves between releases, and gpui-kit pins
+# the GPUI it is built against.
+gpui-kit = "=0.12.0"
+# The channel a worker's wake-ups reach the window through.
+futures = "0.3"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }

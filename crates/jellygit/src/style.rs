@@ -286,7 +286,10 @@ mod tests {
     /// them silently renders with the other's surfaces.
     #[test]
     fn visuals_follow_the_palette_they_were_built_from() {
-        for palette in [Palette::light(), Palette::dark()] {
+        for palette in [
+            Palette::new(crate::tokens::Theme::Light),
+            Palette::new(crate::tokens::Theme::Dark),
+        ] {
             let v = visuals(&palette);
 
             assert_eq!(v.panel_fill, palette.bg_surface);
@@ -298,8 +301,8 @@ mod tests {
     #[test]
     fn the_two_themes_produce_different_visuals() {
         assert_ne!(
-            visuals(&Palette::light()).panel_fill,
-            visuals(&Palette::dark()).panel_fill
+            visuals(&Palette::new(crate::tokens::Theme::Light)).panel_fill,
+            visuals(&Palette::new(crate::tokens::Theme::Dark)).panel_fill
         );
     }
 

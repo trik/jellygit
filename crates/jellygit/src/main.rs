@@ -2,27 +2,20 @@
 
 mod app;
 mod clone;
-mod commands;
 mod commit;
 mod conflicts;
 mod diff;
-mod fill;
 mod graph;
-mod hidden;
 mod icons;
-mod owners;
 mod prefs;
-mod recent;
-mod search;
-mod session;
-mod settings;
 mod style;
 mod tokens;
-mod tree;
-mod watch;
 mod welcome;
 mod widgets;
-mod worker;
+
+// The layer under the UI, shared with the GPUI front end. Brought in at the
+// root so the `crate::worker`-style paths it was written with still resolve.
+use jg_app::{commands, hidden, owners, recent, search, session, settings, tree, watch, worker};
 
 use std::path::PathBuf;
 

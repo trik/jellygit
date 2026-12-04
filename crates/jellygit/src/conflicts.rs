@@ -63,15 +63,8 @@ struct Hunk<'a> {
     busy: bool,
 }
 
-/// How the selected file is laid out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FileView {
-    /// Each conflict on its own, both sides next to each other.
-    #[default]
-    SideBySide,
-    /// The whole file in one column, conflicts highlighted in place.
-    Inline,
-}
+/// How the selected file is laid out: a setting, so kept with the settings.
+pub use jg_app::settings::FileView;
 
 /// The two views of the selected file, rebuilt only when something changes.
 ///
