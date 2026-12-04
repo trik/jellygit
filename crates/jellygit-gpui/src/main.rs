@@ -5,8 +5,17 @@
 //! `jellygit-gpui [path]`
 
 mod app;
+mod assets;
+mod detail;
+mod history;
+mod patch;
+mod screen;
+mod sidebar;
 mod tab;
+#[cfg(test)]
+mod testing;
 mod theme;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -18,26 +27,29 @@ fn main() {
     let open: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
     let startup = app::Startup::from_disk(open);
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        theme::load_fonts(cx);
-        theme::apply(startup.settings.theme, cx);
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            history::bind_keys(cx);
+            theme::load_fonts(cx);
+            theme::apply(startup.settings.theme, cx);
 
-        // One window, and the app is that window.
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+            // One window, and the app is that window.
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-        let options = WindowOptions {
-            window_bounds: Some(app::window_bounds(startup.session.window, cx)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("jellygit".into()),
+            let options = WindowOptions {
+                window_bounds: Some(app::window_bounds(startup.session.window, cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("jellygit".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(720.), px(420.))),
                 ..Default::default()
-            }),
-            window_min_size: Some(size(px(720.), px(420.))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| app::JellyApp::new(startup, window, cx))
-        })
-        .expect("open the window");
-    });
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| app::JellyApp::new(startup, window, cx))
+            })
+            .expect("open the window");
+        });
 }

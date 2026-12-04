@@ -13,6 +13,7 @@ use egui::{Align, Align2, Color32, Layout, Response, RichText, Sense, Ui, Vec2, 
 use crate::icons::{self, Icon};
 use crate::style;
 use crate::tokens::{Palette, radius, space, text};
+pub use jg_app::present::{author_lane, initials};
 
 /// The design system's `Button` variants, which differ in how loudly they ask
 /// to be pressed rather than in what they do.
@@ -259,26 +260,6 @@ pub fn pill(ui: &Ui, at: egui::Rect, text: &str, tone: Color32, soft: Color32) -
         tone,
     );
     w
-}
-
-/// Initials for an author, as the design system's `Avatar` derives them: the
-/// first letter of the first two words.
-pub fn initials(name: &str) -> String {
-    name.split_whitespace()
-        .take(2)
-        .filter_map(|word| word.chars().next())
-        .flat_map(char::to_uppercase)
-        .collect()
-}
-
-/// Which lane colour an author gets, from the design system's own hash — so the
-/// same person is the same colour in every list, without storing anything.
-pub fn author_lane(name: &str) -> u16 {
-    let mut h: u32 = 0;
-    for byte in name.bytes() {
-        h = h.wrapping_mul(31).wrapping_add(byte as u32);
-    }
-    (h % 8) as u16
 }
 
 /// A circle of initials, in `color` — which the caller resolves so that a row

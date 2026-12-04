@@ -8,8 +8,10 @@
 
 pub mod commands;
 pub mod fill;
+pub mod graph;
 pub mod hidden;
 pub mod owners;
+pub mod present;
 pub mod recent;
 pub mod search;
 pub mod session;

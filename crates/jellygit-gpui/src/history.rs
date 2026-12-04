@@ -1,0 +1,445 @@
+//! The commit list and its graph.
+//!
+//! Every row is the same height, so the list is a `uniform_list`: only the
+//! rows on screen are built, which is what keeps a hundred-thousand-commit
+//! history as quick as a small one. Each row paints its own slice of the
+//! graph, from the shared geometry in `jg_app::graph`.
+
+use std::ops::Range;
+
+use gpui_kit::component::h_flex;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use jg_app::graph::{Metrics, Node, Point as GraphPoint, Segment, segments};
+use jg_app::present::{author_lane, format_age, initials, now, short_hash};
+use jg_app::tokens::{chrome, radius, space, text};
+use jg_git::{RefEntry, RefKind, Scope};
+use jg_graph::Row;
+
+use crate::assets::Icon;
+use crate::tab::Tab;
+use crate::theme::{ActivePalette as _, CODE_FONT, Palette};
+use crate::ui::{self, Title};
+
+actions!(history, [SelectUp, SelectDown]);
+
+/// The arrow keys, while the list has focus.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectUp, Some("History")),
+        KeyBinding::new("down", SelectDown, Some("History")),
+    ]);
+}
+
+/// Fixed columns at the right, so the eye can scan straight down them.
+const HASH_W: f32 = 62.0;
+const AGE_W: f32 = 44.0;
+const AVATAR: f32 = 16.0;
+/// The author column is as wide as the names in it, within these.
+const AUTHOR_W: f32 = 150.0;
+const AUTHOR_MIN_W: f32 = 72.0;
+/// Ref chips shown before the rest are counted as `+N`.
+const CHIPS: usize = 3;
+const CHIP_MAX_W: f32 = 170.0;
+/// How far a row the search does not match is taken down.
+const FADED: f32 = 0.35;
+const SKELETON_W: f32 = 220.0;
+
+impl Tab {
+    pub fn history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *cx.palette();
+        let count = self.loaded().map_or(0, |l| l.commits.len());
+        let scope = self.scope;
+        let scopes = [
+            ("All", Scope::All),
+            ("Local", Scope::Local),
+            ("Remote", Scope::Remote),
+        ]
+        .into_iter()
+        .map(|(label, s)| {
+            div()
+                .id(SharedString::from(format!("scope-{label}")))
+                .test_support()
+                .px(px(space::SP_4))
+                .py(px(space::SP_1))
+                .rounded(px(f32::from(radius::SM)))
+                .text_color(if s == scope { p.fg_primary } else { p.fg_muted })
+                .when(s == scope, |b| b.bg(p.bg_active))
+                .hover(|b| b.text_color(p.fg_primary))
+                .on_click(cx.listener(move |tab, _, _, cx| tab.set_scope(s, cx)))
+                .child(label)
+        });
+
+        let list = uniform_list("history", count, cx.processor(Self::rows))
+            .track_scroll(&self.scroll)
+            .size_full();
+
+        ui::panel(
+            Title::Label(format!("History · {count} shown").into()),
+            h_flex()
+                .gap(px(space::SP_1))
+                .text_size(px(text::FS_12))
+                .children(scopes),
+            div()
+                .id("history-list")
+                .key_context("History")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_action(cx.listener(|tab, _: &SelectUp, _, cx| tab.move_selection(false, cx)))
+                .on_action(cx.listener(|tab, _: &SelectDown, _, cx| tab.move_selection(true, cx)))
+                .child(list),
+            cx,
+        )
+    }
+
+    fn rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = *cx.palette();
+        let Some(loaded) = self.loaded() else {
+            return Vec::new();
+        };
+
+        // The rows on screen are the ones worth having words for.
+        let unread = range
+            .clone()
+            .any(|i| loaded.commits.get(i).is_some_and(|c| c.details.is_none()));
+
+        let m = Metrics::default();
+        let graph_w = m.width(loaded.layout.lane_count.max(1));
+        let author_w = range
+            .clone()
+            .filter_map(|i| loaded.commits.get(i)?.author_name())
+            .map(|name| name.chars().count() as f32 * 6.4)
+            .fold(0.0f32, f32::max);
+        let author_col =
+            (AVATAR + space::SP_2 + author_w + space::SP_5).clamp(AUTHOR_MIN_W, AUTHOR_W);
+        // Hovering a row fades every branch line but the one it sits on.
+        let focus = self
+            .hovered
+            .and_then(|i| loaded.layout.rows.get(i))
+            .map(|row| row.color);
+        let searching = self.search.is_active();
+        let now = now();
+
+        let rows: Vec<AnyElement> = range
+            .clone()
+            .filter_map(|i| {
+                let commit = loaded.commits.get(i)?;
+                let selected = self.selected == Some(i);
+                let faded = searching && !self.search.is_hit(i);
+                let is_head = loaded.head.target == Some(commit.id);
+                let node = Node::of(is_head, commit.parents.len());
+                let refs = loaded
+                    .refs_by_row
+                    .get(&i)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let head_branch = loaded.head.branch.as_deref();
+
+                let graph = graph_cell(&loaded.layout.rows, i, node, focus, &p)
+                    .w(px(graph_w))
+                    .h_full()
+                    .flex_none();
+
+                let summary = match commit.summary() {
+                    Some(s) => div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.fg_primary)
+                        .child(SharedString::from(s.to_owned()))
+                        .into_any_element(),
+                    None => ui::skeleton(SKELETON_W, cx),
+                };
+                let author = match commit.author_name() {
+                    Some(name) => h_flex()
+                        .gap(px(space::SP_2))
+                        .min_w_0()
+                        .child(avatar(name, p.lanes.get(author_lane(name))))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(text::FS_12))
+                                .text_color(p.fg_secondary)
+                                .child(SharedString::from(name.to_owned())),
+                        )
+                        .into_any_element(),
+                    None => ui::skeleton(author_col - AVATAR - space::SP_4, cx),
+                };
+
+                Some(
+                    h_flex()
+                        .id(("commit", i))
+                        .test_support()
+                        .relative()
+                        .h(px(chrome::ROW_H))
+                        .w_full()
+                        .pr(px(space::SP_5))
+                        .rounded(px(f32::from(radius::XS)))
+                        .when(selected, |r| {
+                            // A jelly fill and a rule inside the left edge —
+                            // never a border, which would fight the graph.
+                            r.bg(p.bg_selected).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(2.))
+                                    .bg(p.accent),
+                            )
+                        })
+                        .when(!selected, |r| r.hover(|r| r.bg(p.bg_hover)))
+                        .on_hover(cx.listener(move |tab, hovered: &bool, _, cx| {
+                            let was = tab.hovered;
+                            if *hovered {
+                                tab.hovered = Some(i);
+                            } else if tab.hovered == Some(i) {
+                                tab.hovered = None;
+                            }
+                            if tab.hovered != was {
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |tab, _, window, cx| {
+                            window.focus(&tab.focus, cx);
+                            tab.select(i, cx);
+                        }))
+                        .child(graph)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .gap(px(space::SP_5))
+                                .when(faded, |r| r.opacity(FADED))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(space::SP_2))
+                                        .overflow_hidden()
+                                        .children(chips(refs, head_branch, &p))
+                                        .child(summary),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(HASH_W))
+                                        .flex_none()
+                                        .font_family(CODE_FONT)
+                                        .text_size(px(text::FS_11))
+                                        .text_color(p.fg_muted)
+                                        .child(SharedString::from(short_hash(&commit.id))),
+                                )
+                                .child(div().w(px(author_col)).flex_none().child(author))
+                                .child(
+                                    div()
+                                        .w(px(AGE_W))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_end()
+                                        .font_family(CODE_FONT)
+                                        .text_size(px(text::FS_11))
+                                        .text_color(p.fg_muted)
+                                        .children(
+                                            commit
+                                                .time()
+                                                .map(|t| SharedString::from(format_age(t, now))),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        if unread {
+            self.fill_from(range.start);
+        }
+        rows
+    }
+}
+
+/// Colour for a ref, from the lane ramp rather than the semantic one: a red
+/// branch name would read as an error.
+fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Hsla {
+    match kind {
+        // The checked-out branch takes the brand hue; other locals are dimmed
+        // from it so the current one stands out in a long list.
+        RefKind::LocalBranch if is_head => p.lanes.get(0),
+        RefKind::LocalBranch => p.lanes.get(0).opacity(0.75),
+        RefKind::RemoteBranch => p.lanes.get(4),
+        RefKind::Tag => p.lanes.get(7),
+    }
+}
+
+/// The design system's `RefLabel`s for a row: a glyph, the name, and `HEAD`
+/// after the checked-out branch. Past [`CHIPS`], the rest are counted.
+fn chips(refs: &[RefEntry], head: Option<&str>, p: &Palette) -> Vec<AnyElement> {
+    let chip = |color: Hsla| {
+        h_flex()
+            .flex_none()
+            .h(px(18.))
+            .px(px(5.))
+            .gap(px(space::SP_2))
+            .rounded(px(f32::from(radius::SM)))
+            .bg(color.opacity(0.14))
+            .border_1()
+            .border_color(color.opacity(0.34))
+            .font_family(CODE_FONT)
+            .text_size(px(text::FS_11))
+            .text_color(color)
+    };
+    let mut out: Vec<AnyElement> = refs
+        .iter()
+        .take(CHIPS)
+        .map(|r| {
+            let is_head = r.kind == RefKind::LocalBranch && head == Some(r.name.as_str());
+            let color = ref_color(p, r.kind, is_head);
+            let icon = match r.kind {
+                RefKind::LocalBranch => Icon::Branch,
+                RefKind::RemoteBranch => Icon::Cloud,
+                RefKind::Tag => Icon::Tag,
+            };
+            chip(color)
+                .max_w(px(CHIP_MAX_W))
+                .child(icon.el(11.0, color))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(r.name.clone())),
+                )
+                .when(is_head, |c| {
+                    c.child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("HEAD"),
+                    )
+                })
+                .into_any_element()
+        })
+        .collect();
+    if refs.len() > CHIPS {
+        out.push(
+            chip(p.fg_muted)
+                .child(format!("+{}", refs.len() - CHIPS))
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// A circle of initials: the same person is the same colour in every list.
+fn avatar(name: &str, color: Hsla) -> impl IntoElement {
+    div()
+        .size(px(AVATAR))
+        .flex_none()
+        .rounded_full()
+        .bg(color.opacity(0.22))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(7.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(SharedString::from(initials(name)))
+}
+
+/// Row `i`'s slice of the graph. Segments cross row boundaries, so the rows
+/// on either side are laid out too, and everything is clipped to this row.
+fn graph_cell(rows: &[Row], i: usize, node: Node, focus: Option<u16>, p: &Palette) -> Canvas<()> {
+    let near: Vec<(usize, Row)> = (i.saturating_sub(1)..(i + 2).min(rows.len()))
+        .map(|k| (k, rows[k].clone()))
+        .collect();
+    let lanes = p.lanes;
+    let dim = p.lane_dim;
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let m = Metrics::default();
+            // Content space has row 0 at the top of the whole list.
+            let origin = point(
+                bounds.origin.x,
+                bounds.origin.y - px(m.row_height * i as f32),
+            );
+            let at = |q: GraphPoint| point(origin.x + px(q.x), origin.y + px(q.y));
+            let color = |c: u16| {
+                let lane = lanes.get(c);
+                match focus {
+                    Some(f) if f % 8 != c % 8 => lane.opacity(dim),
+                    _ => lane,
+                }
+            };
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let mut segs = Vec::new();
+                for (k, row) in &near {
+                    segments(*k, row, &m, &mut segs);
+                }
+                for seg in segs {
+                    let mut path = PathBuilder::stroke(px(m.line_width));
+                    let c = match seg {
+                        Segment::Straight { from, to, color } => {
+                            path.move_to(at(from));
+                            path.line_to(at(to));
+                            color
+                        }
+                        Segment::Curve {
+                            from,
+                            c1,
+                            c2,
+                            to,
+                            color,
+                        } => {
+                            path.move_to(at(from));
+                            path.cubic_bezier_to(at(to), at(c1), at(c2));
+                            color
+                        }
+                    };
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color(c));
+                    }
+                }
+
+                let Some((_, row)) = near.iter().find(|(k, _)| *k == i) else {
+                    return;
+                };
+                let center = at(jg_app::graph::dot(i, row, &m));
+                let fill_color = color(row.color);
+                let circle = |r: f32| Bounds::centered_at(center, size(px(r * 2.), px(r * 2.)));
+                match node {
+                    Node::Commit => {
+                        window.paint_quad(
+                            fill(circle(m.dot_radius), fill_color).corner_radii(px(m.dot_radius)),
+                        );
+                    }
+                    // Hollow, so a merge reads as the same weight as the
+                    // lines meeting at it.
+                    Node::Merge => window.paint_quad(
+                        fill(circle(m.dot_radius), transparent_black())
+                            .corner_radii(px(m.dot_radius))
+                            .border_widths(px(m.line_width))
+                            .border_color(fill_color),
+                    ),
+                    // Haloed, so HEAD is findable while scrolling.
+                    Node::Head => {
+                        window.paint_quad(
+                            fill(circle(m.head_radius), fill_color.opacity(0.30))
+                                .corner_radii(px(m.head_radius)),
+                        );
+                        window.paint_quad(
+                            fill(circle(m.dot_radius), fill_color).corner_radii(px(m.dot_radius)),
+                        );
+                    }
+                }
+            });
+        },
+    )
+}

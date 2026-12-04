@@ -10,7 +10,7 @@ use gpui_kit::*;
 use jg_app::recent::Recent;
 use jg_app::session::{self, Place, Session};
 use jg_app::settings::Settings;
-use jg_app::tokens::{chrome, space, text};
+use jg_app::tokens::{space, text};
 
 use crate::tab::{self, State, Tab};
 use crate::theme::{ActivePalette as _, CODE_FONT, UI_FONT};
@@ -20,8 +20,8 @@ const TAB_BAR_H: f32 = 30.0;
 const TAB_MAX_W: f32 = 190.0;
 
 pub struct JellyApp {
-    tabs: Vec<Entity<Tab>>,
-    current: usize,
+    pub(crate) tabs: Vec<Entity<Tab>>,
+    pub(crate) current: usize,
     settings: Settings,
     recent: Recent,
     /// Where each repository was scrolled to and what was selected, as the
@@ -104,12 +104,16 @@ impl JellyApp {
 
     fn add_tab(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         let settings = self.settings.clone();
-        let tab = cx.new(|cx| Tab::new(path, &settings, cx));
+        // Where the last session left this repository, to be put back.
+        let restore = path.as_ref().and_then(|p| self.places.get(p)).copied();
+        let tab = cx.new(|cx| Tab::new(path, restore, &settings, cx));
         self._subscriptions
             .push(cx.observe(&tab, |_, _, cx| cx.notify()));
         self._subscriptions
             .push(cx.subscribe(&tab, |app, tab, event, cx| match event {
                 tab::Event::Opened(path) => app.opened(&tab, path.clone(), cx),
+                tab::Event::OpenAnother => app.pick_folder(cx),
+                tab::Event::ToggleTheme => app.toggle_theme(cx),
             }));
         self.tabs.push(tab);
         self.current = self.tabs.len() - 1;
@@ -184,6 +188,15 @@ impl JellyApp {
         cx.notify();
     }
 
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.theme = self.settings.theme.toggled();
+        if self.saves {
+            self.settings.save();
+        }
+        crate::theme::apply(self.settings.theme, cx);
+        cx.notify();
+    }
+
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -213,10 +226,18 @@ impl JellyApp {
             .collect();
         let before = Session::load();
         let window = bounds.map(to_session).or(before.window);
+        // Each tab's place as it is now, over what the session had.
+        let mut places = self.places.clone();
+        for tab in &self.tabs {
+            let tab = tab.read(cx);
+            if let Some(path) = &tab.path {
+                places.insert(path.clone(), tab.place());
+            }
+        }
         Session {
             paths,
             current: self.current,
-            places: self.places.clone(),
+            places,
             window,
         }
         .save();
@@ -279,40 +300,6 @@ impl JellyApp {
                     }))
                     .child("+"),
             )
-    }
-
-    /// What the tab in front shows, until the screens are ported.
-    fn screen(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = *cx.palette();
-        let note = |s: SharedString, color: Hsla| {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(color)
-                .child(s)
-                .into_any_element()
-        };
-        let tab = self.tabs[self.current].read(cx);
-        match &tab.state {
-            State::Empty => self.welcome(cx),
-            State::Opening => note("Reading the history…".into(), p.fg_muted),
-            State::NotARepository(at) => note(
-                format!("There is no repository at {}.", at.display()).into(),
-                p.fg_secondary,
-            ),
-            State::Failed(message) => note(message.clone(), p.danger),
-            State::Open(loaded) => note(
-                format!(
-                    "{} commits on {}",
-                    loaded.commits.len(),
-                    loaded.head.branch.as_deref().unwrap_or("a detached HEAD")
-                )
-                .into(),
-                p.fg_secondary,
-            ),
-        }
     }
 
     /// The empty tab: open a folder, or one of the recent repositories.
@@ -381,35 +368,16 @@ impl JellyApp {
             )
             .into_any_element()
     }
-
-    fn status_bar(&self, cx: &App) -> impl IntoElement {
-        let p = *cx.palette();
-        let tab = self.tabs[self.current].read(cx);
-        let summary: SharedString = match &tab.state {
-            State::Open(loaded) => format!(
-                "{}  ·  {} commits",
-                loaded.head.branch.as_deref().unwrap_or("detached"),
-                loaded.commits.len()
-            )
-            .into(),
-            _ => "".into(),
-        };
-        h_flex()
-            .h(px(chrome::STATUSBAR_H))
-            .flex_none()
-            .px(px(space::SP_5))
-            .bg(p.bg_surface)
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .text_size(px(text::FS_11))
-            .text_color(p.fg_muted)
-            .child(div().font_family(CODE_FONT).child(summary))
-    }
 }
 
 impl Render for JellyApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
+        let tab = self.tabs[self.current].clone();
+        let screen = match tab.read(cx).state {
+            State::Empty => self.welcome(cx),
+            _ => tab.into_any_element(),
+        };
         v_flex()
             .size_full()
             .bg(p.bg_app)
@@ -417,8 +385,7 @@ impl Render for JellyApp {
             .font_family(UI_FONT)
             .text_size(px(text::FS_13))
             .child(self.tab_bar(cx))
-            .child(div().flex_1().min_h_0().child(self.screen(cx)))
-            .child(self.status_bar(cx))
+            .child(div().flex_1().min_h_0().child(screen))
     }
 }
 

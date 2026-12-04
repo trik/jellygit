@@ -5,13 +5,28 @@
 //! goes; GPUI draws only when told something changed, so the worker's wake-up
 //! is a message on a channel that a task on the UI thread waits on, and each
 //! one drains whatever has arrived and redraws once.
+//!
+//! How each part of the tab is drawn lives beside the part: the history in
+//! `history.rs`, the sidebar in `sidebar.rs`, the commit in `detail.rs`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt as _;
-use gpui_kit::{Context, EventEmitter, SharedString, Task};
+use gpui_kit::component::diff::{DiffFile, DiffState};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window,
+};
+use jg_app::search::Search;
+use jg_app::session::Place;
 use jg_app::settings::Settings;
+use jg_app::watch::{Change, Watch};
 use jg_app::worker::{Loaded, Reply, Request, Worker};
+use jg_git::{FileChange, FileDiff, ObjectId, Scope, Stash};
+
+use crate::patch;
 
 /// Where a tab is in opening its repository.
 pub enum State {
@@ -24,26 +39,81 @@ pub enum State {
     Failed(SharedString),
 }
 
+/// The commit open in the detail pane, and what has been read of it.
+#[derive(Default)]
+pub struct Detail {
+    pub commit: Option<ObjectId>,
+    /// `None` until they arrive.
+    pub changes: Option<Vec<FileChange>>,
+    pub file: Option<String>,
+    pub diff: Option<Shown>,
+    /// Diffs already read for this commit, so going back to a file is free.
+    cache: HashMap<String, FileDiff>,
+}
+
+/// One file's diff, as the pane shows it.
+pub enum Shown {
+    Diff(Entity<DiffState>),
+    Binary,
+    /// Nothing changed in the text: a mode change, or an empty file added.
+    Empty,
+}
+
 pub struct Tab {
     /// What the tab is on: asked for until the worker says where the
     /// repository actually is, which is often a directory or two above.
     pub path: Option<PathBuf>,
     pub state: State,
-    worker: Worker,
+    pub selected: Option<usize>,
+    pub scope: Scope,
+    pub search: Search,
+    /// The search box. Made on first draw: a text input needs the window.
+    pub search_input: Option<Entity<InputState>>,
+    pub scroll: UniformListScrollHandle,
+    /// The row under the pointer, whose branch line the graph keeps bright.
+    pub hovered: Option<usize>,
+    /// The history list's, for the arrow keys.
+    pub focus: FocusHandle,
+    pub detail: Detail,
+    pub stashes: Vec<Stash>,
+    /// Sidebar sections and folders folded away, by name.
+    pub folded: HashSet<String>,
+    /// Whether diffs wrap long lines: the app's setting.
+    pub wrap: bool,
+    /// Where the last session left this repository, put back once its
+    /// history has been read, and then forgotten.
+    restore: Option<Place>,
+    /// The row the background read was last pointed at, so drawing the same
+    /// unread rows again does not ask again.
+    filling_from: Option<usize>,
+    watch_files: bool,
+    watch: Option<Watch>,
+    watching: Option<PathBuf>,
+    pub(crate) worker: Worker,
     /// Waits on the worker's wake-ups for as long as the tab lives.
     _replies: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// What the app needs to hear about from a tab, beyond redrawing it.
 pub enum Event {
     /// A repository opened, at this root.
     Opened(PathBuf),
+    /// The toolbar's Open button.
+    OpenAnother,
+    /// The toolbar's theme switch.
+    ToggleTheme,
 }
 
 impl EventEmitter<Event> for Tab {}
 
 impl Tab {
-    pub fn new(path: Option<PathBuf>, settings: &Settings, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: Option<PathBuf>,
+        restore: Option<Place>,
+        settings: &Settings,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
         let worker = Worker::spawn(move || {
             let _ = wake.unbounded_send(());
@@ -73,8 +143,25 @@ impl Tab {
         Self {
             path,
             state,
+            selected: None,
+            scope: Scope::default(),
+            search: Search::default(),
+            search_input: None,
+            scroll: UniformListScrollHandle::new(),
+            hovered: None,
+            focus: cx.focus_handle(),
+            detail: Detail::default(),
+            stashes: Vec::new(),
+            folded: HashSet::new(),
+            wrap: settings.diff_wrap,
+            restore,
+            filling_from: None,
+            watch_files: settings.watch_files,
+            watch: None,
+            watching: None,
             worker,
             _replies: replies,
+            _subscriptions: Vec::new(),
         }
     }
 
@@ -84,6 +171,13 @@ impl Tab {
         self.state = State::Opening;
         self.worker.send(Request::Open(path.to_path_buf()));
         cx.notify();
+    }
+
+    pub fn loaded(&self) -> Option<&Loaded> {
+        match &self.state {
+            State::Open(loaded) => Some(loaded),
+            _ => None,
+        }
     }
 
     /// The name the tab bar shows: the repository's folder.
@@ -98,17 +192,229 @@ impl Tab {
         }
     }
 
+    /// Where this tab is in its history, for the session: the selected commit
+    /// and the one at the top of the view, by id so a fetch in between does
+    /// not move them. One not read yet is still wherever it was left.
+    pub fn place(&self) -> Place {
+        if let Some(place) = self.restore {
+            return place;
+        }
+        let Some(loaded) = self.loaded() else {
+            return Place::default();
+        };
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        let top = (-f32::from(offset.y) / jg_app::tokens::chrome::ROW_H).max(0.0) as usize;
+        Place {
+            selected: self
+                .selected
+                .and_then(|i| loaded.commits.get(i))
+                .map(|c| c.id),
+            top: loaded.commits.get(top).map(|c| c.id),
+        }
+    }
+
+    /// The search box, made the first time the tab is drawn.
+    pub fn search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = &self.search_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
+        self._subscriptions
+            .push(cx.subscribe_in(&input, window, Self::on_search));
+        self.search_input = Some(input.clone());
+        input
+    }
+
+    /// Typing runs the search; Enter and Shift+Enter step through it.
+    fn on_search(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.search.query = input.read(cx).value().to_string();
+                if let State::Open(loaded) = &self.state {
+                    self.search.run(&loaded.commits);
+                }
+                if let Some(row) = self.search.current() {
+                    self.go_to(row, cx);
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } => self.step_search(!shift, cx),
+            _ => {}
+        }
+    }
+
+    pub fn step_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(row) = self.search.step(forward) {
+            self.go_to(row, cx);
+        }
+        cx.notify();
+    }
+
+    /// Select `row` and bring it into view.
+    pub fn go_to(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.select(row, cx);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+
+    /// Open the commit at `row` in the detail pane.
+    pub fn select(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.loaded().and_then(|l| l.commits.get(row)).map(|c| c.id) else {
+            return;
+        };
+        if self.selected == Some(row) {
+            return;
+        }
+        self.selected = Some(row);
+        self.detail = Detail {
+            commit: Some(id),
+            ..Default::default()
+        };
+        self.worker.send(Request::Changes(id));
+        cx.notify();
+    }
+
+    /// Go to the commit `id`, if it is in the history that is loaded.
+    pub fn go_to_commit(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        let row = self
+            .loaded()
+            .and_then(|l| l.commits.iter().position(|c| c.id == id));
+        if let Some(row) = row {
+            self.go_to(row, cx);
+        }
+    }
+
+    /// Fold a sidebar section or folder away, or open it again.
+    pub fn toggle_folded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Move the selection up or down a row, as the arrow keys do.
+    pub fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(count) = self.loaded().map(|l| l.commits.len()) else {
+            return;
+        };
+        let row = match (self.selected, down) {
+            (None, _) => 0,
+            (Some(row), true) => (row + 1).min(count.saturating_sub(1)),
+            (Some(row), false) => row.saturating_sub(1),
+        };
+        self.select(row, cx);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+    }
+
+    pub fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(id) = self.detail.commit else { return };
+        self.detail.file = Some(path.clone());
+        match self.detail.cache.get(&path).cloned() {
+            Some(diff) => self.show_diff(&path, &diff, cx),
+            None => {
+                self.detail.diff = None;
+                self.worker.send(Request::Diff(id, path));
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_diff(&mut self, path: &str, diff: &FileDiff, cx: &mut Context<Self>) {
+        self.detail.diff = Some(if diff.binary {
+            Shown::Binary
+        } else if diff.lines.is_empty() {
+            Shown::Empty
+        } else {
+            match DiffFile::parse(&patch::text(path, diff)) {
+                Ok(files) => Shown::Diff(cx.new(|cx| DiffState::new(files, cx))),
+                Err(_) => Shown::Empty,
+            }
+        });
+    }
+
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if scope == self.scope {
+            return;
+        }
+        // Row numbers mean nothing in the history about to replace this one.
+        self.scope = scope;
+        self.selected = None;
+        self.detail = Detail::default();
+        self.worker.send(Request::Scope(scope));
+        cx.notify();
+    }
+
+    pub fn reload(&mut self) {
+        self.worker.send(Request::Reload);
+        self.worker.send(Request::Status);
+    }
+
+    /// Point the background read at `row`, if it is not there already.
+    pub fn fill_from(&mut self, row: usize) {
+        if self.filling_from != Some(row) {
+            self.filling_from = Some(row);
+            self.worker.send(Request::Fill { from: row });
+        }
+    }
+
     fn take_replies(&mut self, cx: &mut Context<Self>) {
         let replies: Vec<Reply> = self.worker.drain().collect();
         for reply in replies {
             match reply {
-                Reply::Opened(loaded) => {
-                    // The root git found, not the folder that was picked.
-                    self.path = Some(loaded.path.clone());
-                    cx.emit(Event::Opened(loaded.path.clone()));
-                    self.state = State::Open(loaded);
-                }
+                Reply::Opened(loaded) => self.opened(loaded, cx),
                 Reply::NotARepository(at) => self.state = State::NotARepository(at),
+                Reply::Details {
+                    generation,
+                    from,
+                    details,
+                } => {
+                    // Rows are numbered within one walk; text still in flight
+                    // from before the history was read again is about commits
+                    // that are no longer there.
+                    let State::Open(loaded) = &mut self.state else {
+                        continue;
+                    };
+                    if loaded.generation != generation {
+                        continue;
+                    }
+                    let rows = from..from + details.len();
+                    for (row, one) in rows.clone().zip(details) {
+                        if let Some(commit) = loaded.commits.get_mut(row) {
+                            commit.details = Some(one);
+                        }
+                    }
+                    self.search.extend(&loaded.commits, rows);
+                }
+                Reply::Changes(id, changes) => {
+                    if self.detail.commit == Some(id) {
+                        // The first file straight away: opening a commit to
+                        // then have to click again is a wasted step.
+                        if let Some(first) = changes.first() {
+                            let path = first.path.clone();
+                            self.detail.file = Some(path.clone());
+                            self.worker.send(Request::Diff(id, path));
+                        }
+                        self.detail.changes = Some(changes);
+                    }
+                }
+                Reply::Diff(id, path, diff) => {
+                    if self.detail.commit == Some(id) {
+                        if self.detail.file.as_deref() == Some(path.as_str()) {
+                            self.show_diff(&path, &diff, cx);
+                        }
+                        self.detail.cache.insert(path, diff);
+                    }
+                }
+                Reply::Stashes(stashes) => self.stashes = stashes,
                 Reply::Failed(message) => {
                     // A failure while open is about one action, not the
                     // repository: it gets shown with the action, later.
@@ -120,5 +426,56 @@ impl Tab {
             }
         }
         cx.notify();
+    }
+
+    fn opened(&mut self, loaded: Box<Loaded>, cx: &mut Context<Self>) {
+        // The root git found, not the folder that was picked.
+        self.path = Some(loaded.path.clone());
+        cx.emit(Event::Opened(loaded.path.clone()));
+        self.filling_from = None;
+
+        // A history read again is not necessarily a different one: the
+        // watcher re-reads whenever a ref moves, and dropping the selection
+        // then would take the commit out from under somebody reading it.
+        let row_of = |id: ObjectId| loaded.commits.iter().position(|c| c.id == id);
+        let restore = self.restore.take();
+        let keep = self.detail.commit.or(restore.and_then(|p| p.selected));
+        let row = keep.and_then(row_of);
+        let top = restore.and_then(|p| p.top).and_then(row_of);
+
+        self.search.run(&loaded.commits);
+        self.watch(&loaded);
+        self.state = State::Open(loaded);
+
+        self.selected = None;
+        match row {
+            Some(row) if self.detail.commit.is_some() => self.selected = Some(row),
+            Some(row) => self.select(row, cx),
+            None => self.detail = Detail::default(),
+        }
+        if let Some(top) = top {
+            self.scroll.scroll_to_item(top, ScrollStrategy::Top);
+        }
+    }
+
+    /// Watch the repository for changes made outside the app — an editor
+    /// saving, a commit in a terminal — and read it again when they happen.
+    fn watch(&mut self, loaded: &Loaded) {
+        if !self.watch_files || self.watching.as_deref() == Some(loaded.path.as_path()) {
+            return;
+        }
+        // The tab's own sender: a file changing in a background repository
+        // has to reach the worker that holds it. The reply wakes the window.
+        let sender = self.worker.sender();
+        let started = Watch::spawn(&loaded.path, &loaded.git_dir, move |change| {
+            let _ = sender.send(Request::Status);
+            if change == Change::Refs {
+                let _ = sender.send(Request::Reload);
+            }
+        });
+        if let Ok(watch) = started {
+            self.watch = Some(watch);
+            self.watching = Some(loaded.path.clone());
+        }
     }
 }

@@ -1,78 +1,15 @@
 //! The window's tabs, driven in a headless window: real clicks on the tab
 //! strip, and real repositories opened by real workers.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
 // Named rather than globbed: a glob brings in gpui-kit's own `test`, which
 // `#[gpui_kit::test]`'s `#[test]` then resolves to, and expands forever.
-use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{
-    AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
-    WindowOptions, px, size,
-};
-use jg_app::recent::Recent;
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use jg_app::session::Session;
-use jg_app::settings::{Settings, Theme};
 
-use super::{JellyApp, Startup};
+use super::JellyApp;
 use crate::tab::State;
-
-/// jellygit's own repository: always there, and with history to read.
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// A start that reads nothing from the user's files and writes nothing back.
-fn startup(open: Option<PathBuf>, session: Session) -> Startup {
-    Startup {
-        open,
-        session,
-        settings: Settings::default(),
-        recent: Recent::default(),
-        saves: false,
-    }
-}
-
-fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>, Entity<JellyApp>) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::apply(Theme::Dark, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: Point::default(),
-                size: size(px(1200.), px(800.)),
-            })),
-            ..Default::default()
-        };
-        let (window, app) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| JellyApp::new(startup, window, cx))
-        })
-        .expect("open the window");
-        (window.downcast::<Root>().expect("gpui-kit's root"), app)
-    })
-}
-
-/// Wait, in real time, until `done` — for a worker, which is a real thread
-/// doing real git work. `wait_for` cannot: it runs on the test's own clock,
-/// which races through thirty seconds without the thread getting any of them.
-fn until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    // The worker's wake-ups arrive from outside the test executor.
-    cx.executor().allow_parking();
-    let started = Instant::now();
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "waited 30s for {what}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
+use crate::testing::{launch, repo, startup, until};
 
 /// Each tab's path's folder name, and whether it has its repository open.
 fn tabs(app: &Entity<JellyApp>, cx: &mut TestAppContext) -> Vec<(String, bool)> {
