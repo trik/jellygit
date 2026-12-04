@@ -168,6 +168,29 @@ impl Node {
     }
 }
 
+/// The line at `at`, in content space, as [`jg_graph::Layout::line_at`] has
+/// it: on a dot, the dot's own commit; between two rows, whatever runs down
+/// that lane.
+pub fn track_at(layout: &jg_graph::Layout, m: &Metrics, at: Point) -> Option<(usize, u16)> {
+    let lane = ((at.x - m.margin) / m.lane_width).floor();
+    if lane < 0.0 || at.y < 0.0 || lane >= f32::from(layout.lane_count) {
+        return None;
+    }
+    let lane = lane as u16;
+    let row = (at.y / m.row_height).floor() as usize;
+    let centre = m.row_y(row);
+    let dot = layout.rows.get(row)?;
+    if dot.lane == lane && (at.y - centre).abs() <= m.head_radius {
+        return Some((row, dot.color));
+    }
+    let band = if at.y >= centre {
+        row
+    } else {
+        row.checked_sub(1)?
+    };
+    layout.line_at(band, lane)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

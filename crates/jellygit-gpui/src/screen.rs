@@ -2,10 +2,11 @@
 //! status bar under them.
 
 use gpui_kit::component::input::Input;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jg_app::settings::DetailSide;
 use jg_app::tokens::{chrome, radius, space, text};
 
 use crate::assets::Icon;
@@ -17,39 +18,53 @@ use crate::ui;
 const SEARCH_W: f32 = 230.0;
 /// The commit pane, at the width `HistoryScreen.jsx` gives it.
 const DETAIL_W: f32 = 380.0;
+/// The commit pane's height when it sits under the history.
+const DETAIL_H: f32 = 280.0;
 
 impl Render for Tab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let body = match &self.state {
             State::Open(_) => {
-                let detail = self.selected.is_some();
-                h_resizable("panes")
-                    .child(
-                        resizable_panel().size(px(chrome::SIDEBAR_W)).child(
-                            div()
-                                .size_full()
-                                .p(px(space::SP_4))
-                                .pr_0()
-                                .child(self.sidebar(cx)),
-                        ),
-                    )
-                    .child(
-                        resizable_panel()
-                            .child(div().size_full().p(px(space::SP_4)).child(self.history(cx))),
-                    )
-                    .when(detail, |panes| {
-                        panes.child(
-                            resizable_panel().size(px(DETAIL_W)).child(
-                                div()
-                                    .size_full()
-                                    .p(px(space::SP_4))
-                                    .pl_0()
-                                    .child(self.detail_pane(cx)),
+                let detail = (self.selected.is_some() || self.shown_stash.is_some())
+                    .then(|| self.detail_pane(cx));
+                let sidebar = resizable_panel().size(px(chrome::SIDEBAR_W)).child(
+                    div()
+                        .size_full()
+                        .p(px(space::SP_4))
+                        .pr_0()
+                        .child(self.sidebar(cx)),
+                );
+                let history = div().size_full().p(px(space::SP_4)).child(self.history(cx));
+                // Each placement keeps its own group id: a width restored as a
+                // height would make the pane swallow the screen.
+                match (detail, self.detail_side) {
+                    (Some(detail), DetailSide::Bottom) => h_resizable("panes")
+                        .child(sidebar)
+                        .child(
+                            resizable_panel().child(
+                                v_resizable("history-over-detail")
+                                    .child(resizable_panel().child(history))
+                                    .child(resizable_panel().size(px(DETAIL_H)).child(
+                                        div().size_full().p(px(space::SP_4)).pt_0().child(detail),
+                                    )),
                             ),
                         )
-                    })
-                    .into_any_element()
+                        .into_any_element(),
+                    (detail, _) => {
+                        h_resizable("panes")
+                            .child(sidebar)
+                            .child(resizable_panel().child(history))
+                            // `child`, not `children`: on a resizable group the
+                            // latter replaces the panels already added.
+                            .when_some(detail, |panes, detail| {
+                                panes.child(resizable_panel().size(px(DETAIL_W)).child(
+                                    div().size_full().p(px(space::SP_4)).pl_0().child(detail),
+                                ))
+                            })
+                            .into_any_element()
+                    }
+                }
             }
             State::Opening => note("Reading the history…", p.fg_muted),
             State::NotARepository(at) => note(

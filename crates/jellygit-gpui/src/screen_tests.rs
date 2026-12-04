@@ -2,12 +2,14 @@
 //! repository: real clicks on rows, real keys, real diffs from the worker.
 
 // Named rather than globbed: see `testing`.
+use gpui_kit::test::TestEventExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use jg_app::settings::Section;
 use jg_git::{RefKind, Scope};
 
 use crate::tab::{Shown, State, Tab};
-use crate::testing::{opened, until};
+use crate::testing::{opened, opened_at, until, with_a_stash};
 
 fn selected(tab: &Entity<Tab>, cx: &mut TestAppContext) -> Option<usize> {
     cx.read(|cx| tab.read(cx).selected)
@@ -146,4 +148,104 @@ fn a_branch_in_the_sidebar_goes_to_its_commit(cx: &mut TestAppContext) {
             .map(|c| c.id)
     });
     assert_eq!(id, Some(target));
+}
+
+/// The eye beside a branch keeps it out of the history: the set the worker
+/// walks with changes, and the history is read again.
+#[gpui_kit::test]
+fn the_eye_beside_a_branch_hides_it(cx: &mut TestAppContext) {
+    let (window, _app, tab) = opened(cx);
+    // Whichever branch is not checked out: that one has no eye.
+    let other = cx.read(|cx| {
+        let l = tab.read(cx).loaded().unwrap();
+        l.refs
+            .iter()
+            .find(|r| r.kind == RefKind::LocalBranch && l.head.branch.as_deref() != Some(&r.name))
+            .map(|r| r.full_name())
+    });
+    let Some(other) = other else {
+        // A clone with a single branch has nothing to hide.
+        return;
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("eye-{other}"), cx);
+    })
+    .unwrap();
+    until(cx, "the history without it", |cx| {
+        cx.read(|cx| {
+            tab.read(cx)
+                .loaded()
+                .is_some_and(|l| l.hidden.contains(&other))
+        })
+    });
+}
+
+/// Folding a section is the app's setting: every tab folds it, and the
+/// branches under it go.
+#[gpui_kit::test]
+fn folding_a_section_is_the_apps_setting(cx: &mut TestAppContext) {
+    let (window, app, tab) = opened(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("section-branches", cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        assert!(tab.read(cx).collapsed.is(Section::Branches));
+        assert!(app.read(cx).settings.collapsed.is(Section::Branches));
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ref-branches-main").is_none(),
+            "folded away"
+        );
+    })
+    .unwrap();
+}
+
+/// Over a line in the graph, the tab knows whose line it is, which is what
+/// the name beside the pointer is drawn from.
+#[gpui_kit::test]
+fn the_line_under_the_pointer_is_named(cx: &mut TestAppContext) {
+    let (window, _app, tab) = opened(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cell = window.find(("graph", 3usize)).bounds();
+        let m = jg_app::graph::Metrics::default();
+        let lane = tab.read(cx).loaded().unwrap().layout.rows[3].lane;
+        let at = gpui_kit::point(
+            cell.origin.x + gpui_kit::px(m.lane_x(lane)),
+            cell.origin.y + cell.size.height / 2.,
+        );
+        window.pointer_move(at, None, cx);
+    })
+    .unwrap();
+    let track = cx.read(|cx| tab.read(cx).track.map(|(owner, _, _)| owner));
+    assert_eq!(track, Some(3), "on a dot, the dot's own commit");
+}
+
+/// A stash opens in the commit pane, shown as the commit it is.
+#[gpui_kit::test]
+fn a_stash_opens_in_the_commit_pane(cx: &mut TestAppContext) {
+    let (window, _app, tab) = opened_at(cx, with_a_stash("stash-pane"));
+    until(cx, "the stash list", |cx| {
+        cx.read(|cx| !tab.read(cx).stashes.is_empty())
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stash-0", cx);
+    })
+    .unwrap();
+    until(cx, "the stash's changes", |cx| {
+        cx.read(|cx| {
+            let t = tab.read(cx);
+            t.shown_stash.is_some()
+                && t.detail
+                    .changes
+                    .as_ref()
+                    .is_some_and(|c| c.iter().any(|f| f.path == "a.txt"))
+        })
+    });
 }

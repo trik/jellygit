@@ -22,7 +22,7 @@ const TAB_MAX_W: f32 = 190.0;
 pub struct JellyApp {
     pub(crate) tabs: Vec<Entity<Tab>>,
     pub(crate) current: usize,
-    settings: Settings,
+    pub(crate) settings: Settings,
     recent: Recent,
     /// Where each repository was scrolled to and what was selected, as the
     /// session last recorded it. Not tracked here yet, but kept: the egui app
@@ -106,7 +106,8 @@ impl JellyApp {
         let settings = self.settings.clone();
         // Where the last session left this repository, to be put back.
         let restore = path.as_ref().and_then(|p| self.places.get(p)).copied();
-        let tab = cx.new(|cx| Tab::new(path, restore, &settings, cx));
+        let saves = self.saves;
+        let tab = cx.new(|cx| Tab::new(path, restore, &settings, saves, cx));
         self._subscriptions
             .push(cx.observe(&tab, |_, _, cx| cx.notify()));
         self._subscriptions
@@ -114,6 +115,7 @@ impl JellyApp {
                 tab::Event::Opened(path) => app.opened(&tab, path.clone(), cx),
                 tab::Event::OpenAnother => app.pick_folder(cx),
                 tab::Event::ToggleTheme => app.toggle_theme(cx),
+                tab::Event::Folded(collapsed) => app.folded(collapsed.clone(), cx),
             }));
         self.tabs.push(tab);
         self.current = self.tabs.len() - 1;
@@ -186,6 +188,21 @@ impl JellyApp {
         self.current = session::after_closing(count, self.current, at).min(self.tabs.len() - 1);
         self.save_session(None, cx);
         cx.notify();
+    }
+
+    /// What is folded in the sidebar is one setting for every tab: one tab
+    /// folding a section folds it in all of them, and for next time.
+    fn folded(&mut self, collapsed: jg_app::settings::Collapsed, cx: &mut Context<Self>) {
+        self.settings.collapsed = collapsed.clone();
+        if self.saves {
+            self.settings.save();
+        }
+        for tab in &self.tabs {
+            tab.update(cx, |tab, cx| {
+                tab.collapsed = collapsed.clone();
+                cx.notify();
+            });
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {

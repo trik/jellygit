@@ -5,9 +5,11 @@
 //! history as quick as a small one. Each row paints its own slice of the
 //! graph, from the shared geometry in `jg_app::graph`.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::graph::{Metrics, Node, Point as GraphPoint, Segment, segments};
@@ -15,6 +17,8 @@ use jg_app::present::{author_lane, format_age, initials, now, short_hash};
 use jg_app::tokens::{chrome, radius, space, text};
 use jg_git::{RefEntry, RefKind, Scope};
 use jg_graph::Row;
+
+use gpui_kit::component::tooltip::Tooltip;
 
 use crate::assets::Icon;
 use crate::tab::Tab;
@@ -87,9 +91,92 @@ impl Tab {
                 .size_full()
                 .on_action(cx.listener(|tab, _: &SelectUp, _, cx| tab.move_selection(false, cx)))
                 .on_action(cx.listener(|tab, _: &SelectDown, _, cx| tab.move_selection(true, cx)))
-                .child(list),
+                .child(list)
+                .children(self.track_tip(cx)),
             cx,
         )
+    }
+
+    /// The branch a graph line belongs to, named beside the pointer: far down
+    /// a history, the chip that said whose line it is has long scrolled away.
+    fn track_tip(&self, cx: &App) -> Option<AnyElement> {
+        let p = cx.palette();
+        let (owner, color, at) = self.track?;
+        let loaded = self.loaded()?;
+        let line = loaded.owners.name(owner, &loaded.commits)?;
+        let kind = match line.kind {
+            Some(RefKind::LocalBranch) => Some("local branch".to_owned()),
+            Some(RefKind::RemoteBranch) => Some("remote branch".to_owned()),
+            Some(RefKind::Tag) => Some("tag".to_owned()),
+            None => line
+                .merged_into
+                .as_ref()
+                .map(|into| format!("merged into {into}")),
+        };
+        let color = p.lanes.get(color);
+        let tip = v_flex()
+            .px(px(space::SP_4))
+            .py(px(space::SP_3))
+            .gap(px(space::SP_1))
+            .bg(p.bg_raised)
+            .border_1()
+            .border_color(p.border_default)
+            .rounded(px(f32::from(radius::MD)))
+            .shadow_md()
+            .child(
+                h_flex()
+                    .gap(px(space::SP_3))
+                    .child(div().size(px(8.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_size(px(text::FS_12))
+                            .text_color(if line.name.is_some() {
+                                p.fg_primary
+                            } else {
+                                p.fg_muted
+                            })
+                            .child(SharedString::from(
+                                line.name
+                                    .clone()
+                                    .unwrap_or_else(|| "unnamed branch".to_owned()),
+                            )),
+                    ),
+            )
+            .children(kind.map(|k| {
+                div()
+                    .text_size(px(text::FS_11))
+                    .text_color(p.fg_muted)
+                    .child(SharedString::from(k))
+            }));
+        Some(
+            deferred(anchored().position(at + point(px(14.), px(14.))).child(tip))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
+    /// The pointer moved over row `i`'s graph, whose cell is at `cell`.
+    fn hover_graph(
+        &mut self,
+        i: usize,
+        at: Point<Pixels>,
+        cell: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(loaded) = self.loaded() else { return };
+        let m = Metrics::default();
+        let local = at - cell.origin;
+        let content = jg_app::graph::point(
+            f32::from(local.x),
+            m.row_height * i as f32 + f32::from(local.y),
+        );
+        let track = jg_app::graph::track_at(&loaded.layout, &m, content);
+        let was = self.track.map(|(owner, color, _)| (owner, color));
+        self.track = track.map(|(owner, color)| (owner, color, at));
+        if was.is_some() || track.is_some() {
+            cx.notify();
+        }
     }
 
     fn rows(
@@ -117,11 +204,13 @@ impl Tab {
             .fold(0.0f32, f32::max);
         let author_col =
             (AVATAR + space::SP_2 + author_w + space::SP_5).clamp(AUTHOR_MIN_W, AUTHOR_W);
-        // Hovering a row fades every branch line but the one it sits on.
-        let focus = self
-            .hovered
-            .and_then(|i| loaded.layout.rows.get(i))
-            .map(|row| row.color);
+        // Hovering a line fades every line but that one; hovering a row,
+        // every line but the one it sits on.
+        let focus = self.track.map(|(_, color, _)| color).or_else(|| {
+            self.hovered
+                .and_then(|i| loaded.layout.rows.get(i))
+                .map(|row| row.color)
+        });
         let searching = self.search.is_active();
         let now = now();
 
@@ -140,10 +229,26 @@ impl Tab {
                     .unwrap_or_default();
                 let head_branch = loaded.head.branch.as_deref();
 
-                let graph = graph_cell(&loaded.layout.rows, i, node, focus, &p)
+                // The cell keeps where it was painted, for the pointer.
+                let cell = Rc::new(Cell::new(Bounds::default()));
+                let graph = div()
+                    .id(("graph", i))
+                    .test_support()
                     .w(px(graph_w))
                     .h_full()
-                    .flex_none();
+                    .flex_none()
+                    .on_mouse_move(cx.listener({
+                        let cell = cell.clone();
+                        move |tab, e: &MouseMoveEvent, _, cx| {
+                            tab.hover_graph(i, e.position, cell.get(), cx)
+                        }
+                    }))
+                    .on_hover(cx.listener(|tab, hovered: &bool, _, cx| {
+                        if !*hovered && tab.track.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(graph_cell(&loaded.layout.rows, i, node, focus, &p, cell).size_full());
 
                 let summary = match commit.summary() {
                     Some(s) => div()
@@ -224,7 +329,7 @@ impl Tab {
                                         .min_w_0()
                                         .gap(px(space::SP_2))
                                         .overflow_hidden()
-                                        .children(chips(refs, head_branch, &p))
+                                        .children(chips(refs, head_branch, i, &p))
                                         .child(summary),
                                 )
                                 .child(
@@ -280,7 +385,7 @@ fn ref_color(p: &Palette, kind: RefKind, is_head: bool) -> Hsla {
 
 /// The design system's `RefLabel`s for a row: a glyph, the name, and `HEAD`
 /// after the checked-out branch. Past [`CHIPS`], the rest are counted.
-fn chips(refs: &[RefEntry], head: Option<&str>, p: &Palette) -> Vec<AnyElement> {
+fn chips(refs: &[RefEntry], head: Option<&str>, row: usize, p: &Palette) -> Vec<AnyElement> {
     let chip = |color: Hsla| {
         h_flex()
             .flex_none()
@@ -327,8 +432,16 @@ fn chips(refs: &[RefEntry], head: Option<&str>, p: &Palette) -> Vec<AnyElement> 
         })
         .collect();
     if refs.len() > CHIPS {
+        // Named under the pointer: what is counted is still there.
+        let names = refs[CHIPS..]
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         out.push(
             chip(p.fg_muted)
+                .id(("more-refs", row))
+                .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
                 .child(format!("+{}", refs.len() - CHIPS))
                 .into_any_element(),
         );
@@ -354,14 +467,21 @@ fn avatar(name: &str, color: Hsla) -> impl IntoElement {
 
 /// Row `i`'s slice of the graph. Segments cross row boundaries, so the rows
 /// on either side are laid out too, and everything is clipped to this row.
-fn graph_cell(rows: &[Row], i: usize, node: Node, focus: Option<u16>, p: &Palette) -> Canvas<()> {
+fn graph_cell(
+    rows: &[Row],
+    i: usize,
+    node: Node,
+    focus: Option<u16>,
+    p: &Palette,
+    painted: Rc<Cell<Bounds<Pixels>>>,
+) -> Canvas<()> {
     let near: Vec<(usize, Row)> = (i.saturating_sub(1)..(i + 2).min(rows.len()))
         .map(|k| (k, rows[k].clone()))
         .collect();
     let lanes = p.lanes;
     let dim = p.lane_dim;
     canvas(
-        |_, _, _| (),
+        move |bounds, _, _| painted.set(bounds),
         move |bounds, (), window, _| {
             let m = Metrics::default();
             // Content space has row 0 at the top of the whole list.

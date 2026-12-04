@@ -79,6 +79,36 @@ pub fn until(
     }
 }
 
+/// A fresh repository with two commits and one stash on top, made with the
+/// real `git`, in a folder of its own under the temp directory.
+pub fn with_a_stash(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&["commit", "-q", "-am", "second"]);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(&["stash", "push", "-q", "-m", "put aside"]);
+    dir
+}
+
 /// The tab in front.
 pub fn front(app: &Entity<JellyApp>, cx: &mut TestAppContext) -> Entity<Tab> {
     cx.read(|cx| {
@@ -89,7 +119,15 @@ pub fn front(app: &Entity<JellyApp>, cx: &mut TestAppContext) -> Entity<Tab> {
 
 /// Open jellygit's own repository and wait for its history.
 pub fn opened(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<JellyApp>, Entity<Tab>) {
-    let (window, app) = launch(cx, startup(Some(repo()), Session::default()));
+    opened_at(cx, repo())
+}
+
+/// Open the repository at `path` and wait for its history.
+pub fn opened_at(
+    cx: &mut TestAppContext,
+    path: PathBuf,
+) -> (WindowHandle<Root>, Entity<JellyApp>, Entity<Tab>) {
+    let (window, app) = launch(cx, startup(Some(path), Session::default()));
     let tab = front(&app, cx);
     until(cx, "the history is read", |cx| {
         cx.read(|cx| matches!(tab.read(cx).state, State::Open(_)))

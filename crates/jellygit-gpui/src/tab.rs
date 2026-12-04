@@ -9,24 +9,25 @@
 //! How each part of the tab is drawn lives beside the part: the history in
 //! `history.rs`, the sidebar in `sidebar.rs`, the commit in `detail.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt as _;
 use gpui_kit::component::diff::{DiffFile, DiffState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Pixels, Point, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window,
 };
 use jg_app::search::Search;
 use jg_app::session::Place;
-use jg_app::settings::Settings;
+use jg_app::settings::{Collapsed, DetailSide, Settings};
 use jg_app::watch::{Change, Watch};
 use jg_app::worker::{Loaded, Reply, Request, Worker};
 use jg_git::{FileChange, FileDiff, ObjectId, Scope, Stash};
 
 use crate::patch;
+use crate::sidebar::Fold;
 
 /// Where a tab is in opening its repository.
 pub enum State {
@@ -76,10 +77,18 @@ pub struct Tab {
     pub focus: FocusHandle,
     pub detail: Detail,
     pub stashes: Vec<Stash>,
-    /// Sidebar sections and folders folded away, by name.
-    pub folded: HashSet<String>,
+    /// The stash open in the commit pane, by its commit.
+    pub shown_stash: Option<ObjectId>,
+    /// What is folded in the sidebar: the app's setting, a copy kept here
+    /// and sent back up when it changes.
+    pub collapsed: Collapsed,
+    /// The graph line under the pointer: the row of the commit it belongs
+    /// to, its colour, and where the pointer is, to name it there.
+    pub track: Option<(usize, u16, Point<Pixels>)>,
     /// Whether diffs wrap long lines: the app's setting.
     pub wrap: bool,
+    /// Where the commit pane goes: the app's setting.
+    pub detail_side: DetailSide,
     /// Where the last session left this repository, put back once its
     /// history has been read, and then forgotten.
     restore: Option<Place>,
@@ -87,6 +96,8 @@ pub struct Tab {
     /// unread rows again does not ask again.
     filling_from: Option<usize>,
     watch_files: bool,
+    /// Whether hiding a ref is written to disk. Off in tests.
+    saves: bool,
     watch: Option<Watch>,
     watching: Option<PathBuf>,
     pub(crate) worker: Worker,
@@ -103,6 +114,8 @@ pub enum Event {
     OpenAnother,
     /// The toolbar's theme switch.
     ToggleTheme,
+    /// The sidebar folded or unfolded something: the setting, as it now is.
+    Folded(Collapsed),
 }
 
 impl EventEmitter<Event> for Tab {}
@@ -112,6 +125,7 @@ impl Tab {
         path: Option<PathBuf>,
         restore: Option<Place>,
         settings: &Settings,
+        saves: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
@@ -152,11 +166,15 @@ impl Tab {
             focus: cx.focus_handle(),
             detail: Detail::default(),
             stashes: Vec::new(),
-            folded: HashSet::new(),
+            shown_stash: None,
+            collapsed: settings.collapsed.clone(),
+            track: None,
             wrap: settings.diff_wrap,
+            detail_side: settings.detail_side,
             restore,
             filling_from: None,
             watch_files: settings.watch_files,
+            saves,
             watch: None,
             watching: None,
             worker,
@@ -275,6 +293,7 @@ impl Tab {
             return;
         }
         self.selected = Some(row);
+        self.shown_stash = None;
         self.detail = Detail {
             commit: Some(id),
             ..Default::default()
@@ -293,11 +312,78 @@ impl Tab {
         }
     }
 
-    /// Fold a sidebar section or folder away, or open it again.
-    pub fn toggle_folded(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.folded.remove(&key) {
-            self.folded.insert(key);
+    /// Fold a sidebar section, remote or folder away, or open it again.
+    pub fn toggle_fold(&mut self, fold: Fold, cx: &mut Context<Self>) {
+        match fold {
+            Fold::Section(section) => self.collapsed.toggle(section),
+            Fold::Remote(name) => self.collapsed.toggle_remote(&name),
+            Fold::Folder(key) => self.collapsed.toggle_folder(&key),
         }
+        cx.emit(Event::Folded(self.collapsed.clone()));
+        cx.notify();
+    }
+
+    /// Whether the ref `full` (`refs/heads/main`) is kept out of the history.
+    pub fn is_hidden(&self, full: &str) -> bool {
+        self.loaded().is_some_and(|l| l.hidden.contains(full))
+    }
+
+    /// Keep `names` out of the history, or let them back in, and remember it
+    /// for this repository. The selection and the search go, as they do when
+    /// the scope changes: both are row numbers in a history about to be
+    /// walked again.
+    pub fn set_hidden(
+        &mut self,
+        names: Vec<String>,
+        hide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Open(loaded) = &mut self.state else {
+            return;
+        };
+        for name in names {
+            if hide {
+                loaded.hidden.insert(name);
+            } else {
+                loaded.hidden.remove(&name);
+            }
+        }
+        if self.saves {
+            jg_app::hidden::save(&loaded.path, &loaded.hidden);
+        }
+        let set = loaded.hidden.clone();
+        self.selected = None;
+        self.detail = Detail::default();
+        self.search.clear();
+        if let Some(input) = &self.search_input {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.worker.send(Request::Hidden(set));
+        cx.notify();
+    }
+
+    /// Open a stash in the commit pane. It is a commit on top of the one it
+    /// was made on, so below its own header it is shown as one.
+    pub fn show_stash(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        if self.shown_stash == Some(id) {
+            return;
+        }
+        self.selected = None;
+        self.shown_stash = Some(id);
+        self.detail = Detail {
+            commit: Some(id),
+            ..Default::default()
+        };
+        self.worker.send(Request::Changes(id));
+        cx.notify();
+    }
+
+    /// Close the commit pane.
+    pub fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.shown_stash = None;
+        self.detail = Detail::default();
         cx.notify();
     }
 
@@ -414,7 +500,14 @@ impl Tab {
                         self.detail.cache.insert(path, diff);
                     }
                 }
-                Reply::Stashes(stashes) => self.stashes = stashes,
+                Reply::Stashes(stashes) => {
+                    if let Some(shown) = self.shown_stash
+                        && !stashes.iter().any(|s| s.id == Some(shown))
+                    {
+                        self.close_detail(cx);
+                    }
+                    self.stashes = stashes;
+                }
                 Reply::Failed(message) => {
                     // A failure while open is about one action, not the
                     // repository: it gets shown with the action, later.

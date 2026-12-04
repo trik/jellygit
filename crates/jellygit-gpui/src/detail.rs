@@ -6,9 +6,9 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jg_app::present::format_date;
+use jg_app::present::{format_date, short_hash};
 use jg_app::tokens::{space, text};
-use jg_git::ChangeKind;
+use jg_git::{ChangeKind, Commit, Stash};
 
 use crate::assets::Icon;
 use crate::tab::{Shown, Tab};
@@ -20,23 +20,44 @@ const FILE_ROW_H: f32 = 22.0;
 impl Tab {
     pub fn detail_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
-        let Some(commit) = self
-            .selected
-            .and_then(|i| self.loaded()?.commits.get(i).cloned())
-        else {
-            return div().into_any_element();
-        };
-
         let close = ui::icon_button("close-detail", Icon::X, cx)
             .test_support()
-            .on_click(cx.listener(|tab, _, _, cx| {
-                tab.selected = None;
-                tab.detail = Default::default();
-                cx.notify();
-            }));
+            .on_click(cx.listener(|tab, _, _, cx| tab.close_detail(cx)));
 
+        // A stash is a commit on top of the one it was made on, so below its
+        // own header it is shown exactly as a commit is.
+        let stash = self
+            .shown_stash
+            .and_then(|id| self.stashes.iter().find(|s| s.id == Some(id)).cloned());
+        let (title, header) = match (
+            &stash,
+            self.selected
+                .and_then(|i| self.loaded()?.commits.get(i).cloned()),
+        ) {
+            (Some(stash), _) => ("Stash", self.stash_header(stash, cx)),
+            (None, Some(commit)) => ("Commit", self.commit_header(&commit, cx)),
+            (None, None) => return div().into_any_element(),
+        };
+
+        let body = v_flex()
+            .size_full()
+            .child(header)
+            .child(div().h(px(1.)).flex_none().bg(p.border_subtle))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_resizable("detail-split")
+                        .child(resizable_panel().size(px(160.)).child(self.file_list(cx)))
+                        .child(resizable_panel().child(self.diff_view(cx))),
+                ),
+            );
+
+        ui::panel(Title::Label(title.into()), close, body, cx).into_any_element()
+    }
+
+    fn commit_header(&self, commit: &Commit, cx: &App) -> AnyElement {
+        let p = cx.palette();
         let details = commit.details.clone();
-        let header = v_flex()
+        v_flex()
             .flex_none()
             .p(px(space::SP_6))
             .gap(px(space::SP_3))
@@ -59,7 +80,7 @@ impl Tab {
                         div()
                             .font_family(CODE_FONT)
                             .text_color(p.accent)
-                            .child(SharedString::from(commit.id.to_hex_with_len(7).to_string())),
+                            .child(SharedString::from(short_hash(&commit.id))),
                     )
                     .children(details.as_ref().map(|d| {
                         div()
@@ -86,21 +107,47 @@ impl Tab {
                         .text_color(p.fg_secondary)
                         .child(SharedString::from(d.body)),
                 )
-            });
+            })
+            .into_any_element()
+    }
 
-        let body = v_flex()
-            .size_full()
-            .child(header)
-            .child(div().h(px(1.)).flex_none().bg(p.border_subtle))
+    /// What a stash is: its message, the branch it was made on, and when.
+    fn stash_header(&self, stash: &Stash, cx: &App) -> AnyElement {
+        let p = cx.palette();
+        v_flex()
+            .flex_none()
+            .p(px(space::SP_6))
+            .gap(px(space::SP_3))
             .child(
-                div().flex_1().min_h_0().child(
-                    v_resizable("detail-split")
-                        .child(resizable_panel().size(px(160.)).child(self.file_list(cx)))
-                        .child(resizable_panel().child(self.diff_view(cx))),
-                ),
-            );
-
-        ui::panel(Title::Label("Commit".into()), close, body, cx).into_any_element()
+                div()
+                    .text_size(px(text::FS_15))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(stash.message.clone())),
+            )
+            .child(
+                h_flex()
+                    .gap(px(space::SP_4))
+                    .flex_wrap()
+                    .text_size(px(text::FS_12))
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_color(p.accent)
+                            .child(SharedString::from(format!("stash@{{{}}}", stash.index))),
+                    )
+                    .children(stash.branch.clone().map(|b| {
+                        div()
+                            .text_color(p.fg_secondary)
+                            .child(SharedString::from(format!("on {b}")))
+                    }))
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_color(p.fg_muted)
+                            .child(SharedString::from(format_date(stash.time))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn file_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
