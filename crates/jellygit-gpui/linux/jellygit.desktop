@@ -1,0 +1,20 @@
+# The desktop entry Wayland takes jellygit's icon and name from: a Wayland
+# window has no icon of its own, only the app id it opens with ("jellygit"),
+# which the compositor matches to this file's name. X11 needs none of this;
+# the window hands its icon over as it opens.
+#
+# To install for one user, with the binary on PATH:
+#
+#   install -Dm644 crates/jellygit-gpui/linux/jellygit.desktop \
+#       ~/.local/share/applications/jellygit.desktop
+#   install -Dm644 crates/jellygit/assets/logo/logo.svg \
+#       ~/.local/share/icons/hicolor/scalable/apps/jellygit.svg
+[Desktop Entry]
+Type=Application
+Name=jellygit
+Comment=A git client that draws the history as a graph
+Exec=jellygit-gpui %f
+Icon=jellygit
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=jellygit

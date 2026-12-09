@@ -25,6 +25,7 @@ mod clone;
 mod conflicts;
 mod detail;
 mod history;
+mod icon;
 mod palette;
 mod patch;
 mod prefs;
@@ -60,6 +61,8 @@ fn main() {
             changes::bind_keys(cx);
             app::bind_keys(cx);
             theme::load_fonts(cx);
+            #[cfg(target_os = "macos")]
+            icon::show_in_dock();
             theme::apply(startup.settings.theme, cx);
 
             // One window, and the app is that window.
@@ -72,6 +75,8 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(720.), px(420.))),
+                app_id: Some(icon::APP_ID.to_owned()),
+                icon: icon::pixels(),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

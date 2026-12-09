@@ -5245,11 +5245,17 @@ dependencies = [
 name = "jellygit-gpui"
 version = "0.2.0"
 dependencies = [
+ "embed-resource",
  "futures",
  "gpui-kit",
+ "image",
  "jg-app",
  "jg-git",
  "jg-graph",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "resvg 0.45.1",
 ]
 
 [[package]]

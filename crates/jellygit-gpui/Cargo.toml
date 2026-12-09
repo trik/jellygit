@@ -23,6 +23,20 @@ jg-app.workspace = true
 gpui-kit = "=0.12.0"
 # The channel a worker's wake-ups reach the window through.
 futures = "0.3"
+# The window icon's pixels, for X11: the version GPUI's own option takes.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The Dock icon: a bare binary outside an .app bundle has none of its own.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
+# The icon, drawn from the egui app's assets/logo at build time: see build.rs.
+# On Windows GPUI takes the window's icon from the one embedded here.
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+embed-resource = "3"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
