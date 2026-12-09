@@ -9,7 +9,7 @@ use gpui_kit::{
 use jg_app::tokens::{radius, space, text};
 
 use crate::assets::Icon;
-use crate::theme::ActivePalette as _;
+use crate::theme::{ActivePalette as _, CODE_FONT};
 
 /// The height of a panel's header band.
 pub const HEADER_H: f32 = 34.0;
@@ -18,6 +18,8 @@ pub const HEADER_H: f32 = 34.0;
 pub enum Title {
     /// A name for a region: capsed, as the design system draws it.
     Label(SharedString),
+    /// Something the user typed — a path — shown as written.
+    Path(SharedString),
 }
 
 /// The design system's `Panel`: a bordered, rounded surface with a title band
@@ -28,6 +30,7 @@ pub fn panel(title: Title, actions: impl IntoElement, body: impl IntoElement, cx
         Title::Label(text) => div()
             .font_weight(FontWeight::SEMIBOLD)
             .child(SharedString::from(text.to_uppercase())),
+        Title::Path(path) => div().font_family(CODE_FONT).child(path),
     };
     div()
         .size_full()

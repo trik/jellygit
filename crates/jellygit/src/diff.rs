@@ -5,6 +5,7 @@
 //! two are the same picture and should be the same code.
 
 use egui::{Align, Color32, Layout, RichText, Sense, pos2, vec2};
+pub use jg_app::changes::Picked;
 use jg_git::{DiffLine, FileDiff, Patch, PatchLineKind};
 
 use crate::style;
@@ -871,177 +872,6 @@ pub fn wrap_toggle(ui: &mut egui::Ui, p: &Palette, wrap: bool) -> bool {
     .clicked()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Columns, PAD_X, Picked, Selection, Spot, byte_at, word_at};
-
-    fn selection(anchor: (usize, usize), head: (usize, usize)) -> Selection {
-        Selection {
-            anchor: Spot {
-                row: anchor.0,
-                col: anchor.1,
-            },
-            head: Spot {
-                row: head.0,
-                col: head.1,
-            },
-            of: 0,
-        }
-    }
-
-    const LINES: [&str; 3] = ["fn main() {", "\tlet x = 1;", "}"];
-
-    fn line(i: usize) -> String {
-        LINES[i].to_owned()
-    }
-
-    #[test]
-    fn a_selection_copies_the_lines_without_their_signs() {
-        // From the start of the first line's code to the end of the last.
-        let s = selection((0, 2), (2, 3));
-        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
-    }
-
-    #[test]
-    fn a_selection_dragged_backwards_copies_the_same() {
-        let s = selection((2, 3), (0, 2));
-        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
-    }
-
-    #[test]
-    fn part_of_a_line_is_that_part() {
-        // `main`: columns 5 to 9, the sign and its space being 0 and 1.
-        assert_eq!(selection((0, 5), (0, 9)).text(line), "main");
-    }
-
-    #[test]
-    fn a_tab_is_four_columns_on_screen_and_one_in_the_copy() {
-        // `let` sits after the tab, at column 2 + 4.
-        assert_eq!(selection((1, 6), (1, 9)).text(line), "let");
-        assert_eq!(selection((1, 2), (1, 9)).text(line), "\tlet");
-        assert_eq!(byte_at("\tlet", 2), 1, "inside a tab takes the tab");
-    }
-
-    #[test]
-    fn a_double_click_takes_the_word_it_lands_in() {
-        // "fn main() {": `main` is columns 5 to 9.
-        assert_eq!(word_at("fn main() {", 5), (5, 9));
-        assert_eq!(word_at("fn main() {", 8), (5, 9));
-        assert_eq!(
-            word_at("x = some_name1;", 7),
-            (6, 16),
-            "underscores and digits too"
-        );
-    }
-
-    #[test]
-    fn punctuation_is_a_word_of_one_and_space_a_run() {
-        assert_eq!(word_at("fn main() {", 9), (9, 10), "the `(`");
-        assert_eq!(word_at("a   b", 4), (3, 6));
-    }
-
-    #[test]
-    fn a_tab_counts_its_four_columns_and_past_the_end_is_the_last_word() {
-        assert_eq!(word_at("\tlet", 7), (6, 9), "`let`, after a tab");
-        assert_eq!(word_at("\tlet", 3), (2, 6), "the tab itself");
-        assert_eq!(word_at("end", 40), (2, 5));
-        assert_eq!(word_at("", 2), (2, 2));
-    }
-
-    #[test]
-    fn a_line_in_the_middle_is_lit_from_its_code_to_past_its_end() {
-        let s = selection((0, 5), (2, 3));
-        assert_eq!(s.on(1, 13), Some((2, 14)));
-        assert_eq!(s.on(0, 13), Some((5, 14)));
-        assert_eq!(s.on(2, 3), Some((2, 3)));
-        assert_eq!(
-            selection((1, 4), (1, 4)).on(1, 13),
-            None,
-            "a click is no selection"
-        );
-    }
-    use jg_git::Chosen;
-
-    /// Every column is measured from the padded content edge, not from the
-    /// row's own, or the numbers sit against the panel border and the code runs
-    /// under it — which is what "the diff panel has no padding" was.
-    #[test]
-    fn a_diff_rows_columns_keep_clear_of_the_row_edges() {
-        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 40.0), egui::vec2(400.0, 18.0));
-        let c = Columns::of(rect);
-
-        assert!(c.tick - rect.min.x >= PAD_X, "the tick is against the edge");
-        assert!(c.text - rect.min.x >= PAD_X, "the code is against the edge");
-        assert!(
-            rect.max.x - c.right >= PAD_X,
-            "nothing stops short of the right edge"
-        );
-    }
-
-    /// And they stay in the order they are read in, whatever the numbers above
-    /// are changed to.
-    #[test]
-    fn a_diff_rows_columns_are_in_reading_order() {
-        let c = Columns::of(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(400.0, 18.0),
-        ));
-
-        assert!(c.tick < c.old, "the tick is drawn over the old numbers");
-        assert!(c.old < c.new && c.new < c.stripe && c.stripe < c.text);
-        assert!(c.text < c.right);
-    }
-
-    /// A wrapped line takes as many rows as its characters need, and never
-    /// none — an empty line is still a row.
-    #[test]
-    fn a_wrapped_line_takes_the_rows_its_length_needs() {
-        use super::{rows_needed, width_of};
-
-        assert_eq!(rows_needed(width_of(""), 80), 1);
-        assert_eq!(rows_needed(80, 80), 1);
-        assert_eq!(rows_needed(81, 80), 2);
-        assert_eq!(
-            rows_needed(10, 0),
-            10,
-            "a pane too narrow for one still draws"
-        );
-        assert_eq!(
-            width_of("\tx"),
-            2 + 4 + 1,
-            "a tab is counted as it is drawn"
-        );
-    }
-
-    #[test]
-    fn picked_lines_are_grouped_under_the_hunk_they_belong_to() {
-        let mut picked = Picked::default();
-        picked.toggle(0, 3);
-        picked.toggle(2, 1);
-        picked.toggle(0, 7);
-
-        assert_eq!(
-            picked.chosen(3),
-            [
-                Chosen::Lines(vec![3, 7]),
-                // A hunk nobody picked from is left alone rather than emptied.
-                Chosen::Nothing,
-                Chosen::Lines(vec![1]),
-            ]
-        );
-    }
-
-    #[test]
-    fn picking_the_same_line_twice_puts_it_back() {
-        let mut picked = Picked::default();
-        picked.toggle(1, 4);
-        picked.toggle(1, 4);
-
-        assert!(picked.is_empty());
-        assert_eq!(picked.chosen(2), [Chosen::Nothing, Chosen::Nothing]);
-    }
-}
-
 /// Which row of a patch a click landed on.
 pub enum Clicked {
     /// The stage/unstage button on hunk `n`'s header.
@@ -1051,58 +881,6 @@ pub enum Clicked {
     Line { hunk: usize, line: usize },
     /// The button that acts on whatever lines are selected.
     Selection,
-}
-
-/// Which lines of which hunks the user has picked out.
-///
-/// Empty means "no line selection", which is what makes the per-hunk buttons
-/// the plain reading of the screen until someone starts choosing lines.
-#[derive(Default)]
-pub struct Picked {
-    lines: std::collections::BTreeSet<(usize, usize)>,
-}
-
-impl Picked {
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.lines.len()
-    }
-
-    pub fn clear(&mut self) {
-        self.lines.clear();
-    }
-
-    pub fn toggle(&mut self, hunk: usize, line: usize) {
-        if !self.lines.remove(&(hunk, line)) {
-            self.lines.insert((hunk, line));
-        }
-    }
-
-    fn has(&self, hunk: usize, line: usize) -> bool {
-        self.lines.contains(&(hunk, line))
-    }
-
-    /// The selection as the patch layer wants it: one entry per hunk.
-    pub fn chosen(&self, hunks: usize) -> Vec<jg_git::Chosen> {
-        (0..hunks)
-            .map(|h| {
-                let lines: Vec<usize> = self
-                    .lines
-                    .iter()
-                    .filter(|(hunk, _)| *hunk == h)
-                    .map(|(_, line)| *line)
-                    .collect();
-                if lines.is_empty() {
-                    jg_git::Chosen::Nothing
-                } else {
-                    jg_git::Chosen::Lines(lines)
-                }
-            })
-            .collect()
-    }
 }
 
 /// Paint `patch`, with a button on each hunk header to stage or unstage that
@@ -1292,4 +1070,146 @@ pub fn patch_view(
     });
 
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, PAD_X, Selection, Spot, byte_at, word_at};
+
+    fn selection(anchor: (usize, usize), head: (usize, usize)) -> Selection {
+        Selection {
+            anchor: Spot {
+                row: anchor.0,
+                col: anchor.1,
+            },
+            head: Spot {
+                row: head.0,
+                col: head.1,
+            },
+            of: 0,
+        }
+    }
+
+    const LINES: [&str; 3] = ["fn main() {", "\tlet x = 1;", "}"];
+
+    fn line(i: usize) -> String {
+        LINES[i].to_owned()
+    }
+
+    #[test]
+    fn a_selection_copies_the_lines_without_their_signs() {
+        // From the start of the first line's code to the end of the last.
+        let s = selection((0, 2), (2, 3));
+        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
+    }
+
+    #[test]
+    fn a_selection_dragged_backwards_copies_the_same() {
+        let s = selection((2, 3), (0, 2));
+        assert_eq!(s.text(line), "fn main() {\n\tlet x = 1;\n}");
+    }
+
+    #[test]
+    fn part_of_a_line_is_that_part() {
+        // `main`: columns 5 to 9, the sign and its space being 0 and 1.
+        assert_eq!(selection((0, 5), (0, 9)).text(line), "main");
+    }
+
+    #[test]
+    fn a_tab_is_four_columns_on_screen_and_one_in_the_copy() {
+        // `let` sits after the tab, at column 2 + 4.
+        assert_eq!(selection((1, 6), (1, 9)).text(line), "let");
+        assert_eq!(selection((1, 2), (1, 9)).text(line), "\tlet");
+        assert_eq!(byte_at("\tlet", 2), 1, "inside a tab takes the tab");
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_it_lands_in() {
+        // "fn main() {": `main` is columns 5 to 9.
+        assert_eq!(word_at("fn main() {", 5), (5, 9));
+        assert_eq!(word_at("fn main() {", 8), (5, 9));
+        assert_eq!(
+            word_at("x = some_name1;", 7),
+            (6, 16),
+            "underscores and digits too"
+        );
+    }
+
+    #[test]
+    fn punctuation_is_a_word_of_one_and_space_a_run() {
+        assert_eq!(word_at("fn main() {", 9), (9, 10), "the `(`");
+        assert_eq!(word_at("a   b", 4), (3, 6));
+    }
+
+    #[test]
+    fn a_tab_counts_its_four_columns_and_past_the_end_is_the_last_word() {
+        assert_eq!(word_at("\tlet", 7), (6, 9), "`let`, after a tab");
+        assert_eq!(word_at("\tlet", 3), (2, 6), "the tab itself");
+        assert_eq!(word_at("end", 40), (2, 5));
+        assert_eq!(word_at("", 2), (2, 2));
+    }
+
+    #[test]
+    fn a_line_in_the_middle_is_lit_from_its_code_to_past_its_end() {
+        let s = selection((0, 5), (2, 3));
+        assert_eq!(s.on(1, 13), Some((2, 14)));
+        assert_eq!(s.on(0, 13), Some((5, 14)));
+        assert_eq!(s.on(2, 3), Some((2, 3)));
+        assert_eq!(
+            selection((1, 4), (1, 4)).on(1, 13),
+            None,
+            "a click is no selection"
+        );
+    }
+
+    /// Every column is measured from the padded content edge, not from the
+    /// row's own, or the numbers sit against the panel border and the code runs
+    /// under it — which is what "the diff panel has no padding" was.
+    #[test]
+    fn a_diff_rows_columns_keep_clear_of_the_row_edges() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 40.0), egui::vec2(400.0, 18.0));
+        let c = Columns::of(rect);
+
+        assert!(c.tick - rect.min.x >= PAD_X, "the tick is against the edge");
+        assert!(c.text - rect.min.x >= PAD_X, "the code is against the edge");
+        assert!(
+            rect.max.x - c.right >= PAD_X,
+            "nothing stops short of the right edge"
+        );
+    }
+
+    /// And they stay in the order they are read in, whatever the numbers above
+    /// are changed to.
+    #[test]
+    fn a_diff_rows_columns_are_in_reading_order() {
+        let c = Columns::of(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(400.0, 18.0),
+        ));
+
+        assert!(c.tick < c.old, "the tick is drawn over the old numbers");
+        assert!(c.old < c.new && c.new < c.stripe && c.stripe < c.text);
+        assert!(c.text < c.right);
+    }
+
+    /// A wrapped line takes as many rows as its characters need, and never
+    /// none — an empty line is still a row.
+    #[test]
+    fn a_wrapped_line_takes_the_rows_its_length_needs() {
+        use super::{rows_needed, width_of};
+
+        assert_eq!(rows_needed(width_of(""), 80), 1);
+        assert_eq!(rows_needed(80, 80), 1);
+        assert_eq!(rows_needed(81, 80), 2);
+        assert_eq!(
+            rows_needed(10, 0),
+            10,
+            "a pane too narrow for one still draws"
+        );
+        assert_eq!(
+            width_of("\tx"),
+            2 + 4 + 1,
+            "a tab is counted as it is drawn"
+        );
+    }
 }

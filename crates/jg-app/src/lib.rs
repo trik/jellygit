@@ -6,6 +6,7 @@
 //! Nothing here depends on a UI toolkit, so the egui front end and the GPUI
 //! one share it while the second is being built.
 
+pub mod changes;
 pub mod commands;
 pub mod fill;
 pub mod graph;

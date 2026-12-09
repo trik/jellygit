@@ -109,6 +109,43 @@ pub fn with_a_stash(name: &str) -> PathBuf {
     dir
 }
 
+/// A fresh repository with one commit, then work on top of it: `a.txt`
+/// changed in two places far enough apart to be two hunks, and `new.txt`
+/// untracked.
+pub fn with_changes(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| run_git(&dir, args);
+    git(&["init", "-q", "-b", "main"]);
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    std::fs::write(dir.join("a.txt"), lines.join("\n") + "\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    let mut changed = lines.clone();
+    changed[2] = "line three".to_owned();
+    changed[26] = "line twenty-seven".to_owned();
+    std::fs::write(dir.join("a.txt"), changed.join("\n") + "\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+    dir
+}
+
+/// Run git in `dir` as a test user, and return what it printed.
+pub fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// The tab in front.
 pub fn front(app: &Entity<JellyApp>, cx: &mut TestAppContext) -> Entity<Tab> {
     cx.read(|cx| {

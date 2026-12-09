@@ -28,6 +28,7 @@ use jg_git::{FileChange, FileDiff, ObjectId, Scope, Stash};
 
 use crate::patch;
 use crate::sidebar::Fold;
+use crate::work::{View, Work};
 
 /// Where a tab is in opening its repository.
 pub enum State {
@@ -103,7 +104,22 @@ pub struct Tab {
     pub(crate) worker: Worker,
     /// Waits on the worker's wake-ups for as long as the tab lives.
     _replies: Task<()>,
-    _subscriptions: Vec<Subscription>,
+    pub(crate) subscriptions: Vec<Subscription>,
+    /// Which screen the tab is on.
+    pub view: View,
+    /// The working tree and the Changes screen's state.
+    pub work: Work,
+    /// A write is out: the others wait for it.
+    pub busy: bool,
+    /// What went wrong with the last thing asked for, until dismissed.
+    pub error: Option<SharedString>,
+    /// What the last write did, for the status bar.
+    pub note: Option<SharedString>,
+    /// The write out is a commit, so the message box clears when it lands.
+    pub(crate) committing: bool,
+    /// A commit landed while no window was to hand: the boxes clear on the
+    /// next draw.
+    pub(crate) clear_boxes_later: bool,
 }
 
 /// What the app needs to hear about from a tab, beyond redrawing it.
@@ -179,7 +195,14 @@ impl Tab {
             watching: None,
             worker,
             _replies: replies,
-            _subscriptions: Vec::new(),
+            subscriptions: Vec::new(),
+            view: View::default(),
+            work: Work::default(),
+            busy: false,
+            error: None,
+            note: None,
+            committing: false,
+            clear_boxes_later: false,
         }
     }
 
@@ -241,7 +264,7 @@ impl Tab {
             return input.clone();
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
-        self._subscriptions
+        self.subscriptions
             .push(cx.subscribe_in(&input, window, Self::on_search));
         self.search_input = Some(input.clone());
         input
@@ -508,10 +531,25 @@ impl Tab {
                     }
                     self.stashes = stashes;
                 }
+                Reply::Status(status) => self.status_read(status),
+                Reply::WorkPatch {
+                    path,
+                    staged,
+                    patch,
+                    whole,
+                } => self.patch_read(path, staged, *patch, whole, cx),
+                Reply::Done(note) => {
+                    self.done(None, cx);
+                    self.note = Some(note.into());
+                }
                 Reply::Failed(message) => {
-                    // A failure while open is about one action, not the
-                    // repository: it gets shown with the action, later.
-                    if !matches!(self.state, State::Open(_)) {
+                    self.busy = false;
+                    self.committing = false;
+                    // While open, a failure is about one action, not the
+                    // repository: it is shown over the screen, to dismiss.
+                    if matches!(self.state, State::Open(_)) {
+                        self.error = Some(message.into());
+                    } else {
                         self.state = State::Failed(message.into());
                     }
                 }

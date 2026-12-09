@@ -13,6 +13,7 @@ use crate::assets::Icon;
 use crate::tab::{Event, State, Tab};
 use crate::theme::{ActivePalette as _, CODE_FONT};
 use crate::ui;
+use crate::work::View;
 
 /// The search box, at the width the design system's `HistoryScreen` gives it.
 const SEARCH_W: f32 = 230.0;
@@ -29,12 +30,30 @@ impl Render for Tab {
                 let detail = (self.selected.is_some() || self.shown_stash.is_some())
                     .then(|| self.detail_pane(cx));
                 let sidebar = resizable_panel().size(px(chrome::SIDEBAR_W)).child(
-                    div()
+                    v_flex()
                         .size_full()
                         .p(px(space::SP_4))
                         .pr_0()
-                        .child(self.sidebar(cx)),
+                        .gap(px(space::SP_4))
+                        .child(self.nav(cx))
+                        .child(div().flex_1().min_h_0().child(self.sidebar(cx))),
                 );
+                if self.view == View::Changes {
+                    let screen = div()
+                        .size_full()
+                        .p(px(space::SP_4))
+                        .child(self.changes_screen(window, cx));
+                    return self.frame(
+                        // Its own id: the sizes a group remembers are per id,
+                        // and History's three panes are not these two.
+                        h_resizable("changes-panes")
+                            .child(sidebar)
+                            .child(resizable_panel().child(screen))
+                            .into_any_element(),
+                        window,
+                        cx,
+                    );
+                }
                 let history = div().size_full().p(px(space::SP_4)).child(self.history(cx));
                 // Each placement keeps its own group id: a width restored as a
                 // height would make the pane swallow the screen.
@@ -75,15 +94,118 @@ impl Render for Tab {
             State::Empty => div().into_any_element(),
         };
 
-        v_flex()
-            .size_full()
-            .child(self.toolbar(window, cx))
-            .child(div().flex_1().min_h_0().child(body))
-            .child(self.status_bar(cx))
+        self.frame(body, window, cx)
     }
 }
 
 impl Tab {
+    /// The toolbar over `body`, the status bar under it, and over all of it a
+    /// failure to dismiss and any dialog that is open.
+    fn frame(&mut self, body: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = *cx.palette();
+        let error = self.error.clone().map(|message| {
+            h_flex()
+                .flex_none()
+                .px(px(space::SP_5))
+                .py(px(space::SP_3))
+                .gap(px(space::SP_4))
+                .bg(p.danger_bg)
+                .border_b_1()
+                .border_color(p.danger.opacity(0.4))
+                .text_size(px(text::FS_12))
+                .text_color(p.danger)
+                .child(Icon::Warn.el(14., p.danger))
+                .child(div().flex_1().min_w_0().child(message))
+                .child(
+                    ui::icon_button("dismiss-error", Icon::X, cx)
+                        .test_support()
+                        .on_click(cx.listener(|tab, _, _, cx| {
+                            tab.error = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        let discard = self.discard_dialog(cx);
+        let stash = self.stash_dialog(cx);
+        v_flex()
+            .size_full()
+            .relative()
+            .child(self.toolbar(window, cx))
+            .children(error)
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.status_bar(cx))
+            .children(discard)
+            .children(stash)
+    }
+
+    /// Where the tab is: its history, or its working tree.
+    fn nav(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *cx.palette();
+        let changed = self.work.status.as_ref().map_or(0, |s| s.entries.len());
+        let item = |id: &'static str,
+                    icon: Icon,
+                    label: &'static str,
+                    view: View,
+                    count: usize,
+                    cx: &mut Context<Self>| {
+            let on = self.view == view;
+            h_flex()
+                .id(id)
+                .test_support()
+                .relative()
+                .h(px(28.))
+                .px(px(space::SP_5))
+                .gap(px(space::SP_4))
+                .rounded(px(f32::from(radius::SM)))
+                .text_color(if on { p.fg_primary } else { p.fg_secondary })
+                .when(on, |r| {
+                    r.bg(p.bg_selected).font_weight(FontWeight::MEDIUM).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(2.))
+                            .bg(p.accent),
+                    )
+                })
+                .when(!on, |r| r.hover(|r| r.bg(p.bg_hover)))
+                .on_click(cx.listener(move |tab, _, _, cx| tab.show_view(view, cx)))
+                .child(icon.el(14., if on { p.accent } else { p.fg_muted }))
+                .child(div().flex_1().child(label))
+                .when(count > 0, |r| {
+                    r.child(
+                        div()
+                            .px(px(space::SP_3))
+                            .rounded_full()
+                            .bg(p.bg_active)
+                            .font_family(CODE_FONT)
+                            .text_size(px(text::FS_11))
+                            .child(SharedString::from(count.to_string())),
+                    )
+                })
+        };
+        v_flex()
+            .flex_none()
+            .gap(px(space::SP_1))
+            .child(item(
+                "nav-history",
+                Icon::History,
+                "History",
+                View::History,
+                0,
+                cx,
+            ))
+            .child(item(
+                "nav-changes",
+                Icon::Commit,
+                "Changes",
+                View::Changes,
+                changed,
+                cx,
+            ))
+    }
+
     fn toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let search = self.search_input(window, cx);
@@ -213,6 +335,21 @@ impl Tab {
             .into(),
             None => "".into(),
         };
+        let work: SharedString = self
+            .work
+            .status
+            .as_ref()
+            .map(|s| {
+                format!(
+                    "{} staged · {} not staged",
+                    s.staged().count(),
+                    s.unstaged().count()
+                )
+            })
+            .unwrap_or_default()
+            .into();
+        let busy = self.busy;
+        let note = self.note.clone();
         h_flex()
             .h(px(chrome::STATUSBAR_H))
             .flex_none()
@@ -222,7 +359,14 @@ impl Tab {
             .border_color(p.border_subtle)
             .text_size(px(text::FS_11))
             .text_color(p.fg_muted)
+            .gap(px(space::SP_6))
             .child(div().font_family(CODE_FONT).child(summary))
+            .child(div().child(work))
+            .child(div().flex_1())
+            .when(busy, |b| {
+                b.child(div().text_color(p.accent).child("working…"))
+            })
+            .when(!busy, |b| b.children(note))
     }
 }
 

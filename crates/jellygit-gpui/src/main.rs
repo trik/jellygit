@@ -6,6 +6,7 @@
 
 mod app;
 mod assets;
+mod changes;
 mod detail;
 mod history;
 mod patch;
@@ -16,6 +17,7 @@ mod tab;
 mod testing;
 mod theme;
 mod ui;
+mod work;
 
 use std::path::PathBuf;
 
