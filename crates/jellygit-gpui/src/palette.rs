@@ -55,7 +55,7 @@ impl JellyApp {
         cx.notify();
     }
 
-    fn close_palette(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.palette.commands.close();
         self.palette.input = None;
         cx.notify();
@@ -81,6 +81,7 @@ impl JellyApp {
             command("Refresh", "Repository", None, Action::Refresh),
             command("New branch…", "Repository", None, Action::NewBranch),
             command("Stash changes…", "Repository", None, Action::Stash),
+            command("Stashes", "Repository", Some("Ctrl+S"), Action::Stashes),
             command(
                 "Open repository…",
                 "Repository",
@@ -182,8 +183,10 @@ impl JellyApp {
                 t.write(jg_app::worker::Write::Checkout(name), cx)
             }),
             Action::Stash => tab.update(cx, |t, cx| t.open_stash_dialog(window, cx)),
-            // The stashes are in the sidebar, always in view.
-            Action::Stashes => self.show(None, cx),
+            Action::Stashes => {
+                self.show(None, cx);
+                tab.update(cx, |t, cx| t.show_stash_list(cx));
+            }
             Action::ToggleTheme => self.toggle_theme(cx),
             Action::Find => {
                 self.show(None, cx);
@@ -315,6 +318,14 @@ impl JellyApp {
                         )
                     }),
             );
-        Some(ui::modal(card, cx))
+        let this = cx.entity().downgrade();
+        Some(ui::modal(
+            card,
+            &self.palette_focus,
+            move |_, cx| {
+                this.update(cx, |app, cx| app.close_palette(cx)).ok();
+            },
+            cx,
+        ))
     }
 }

@@ -1,6 +1,8 @@
 //! The selected commit: who wrote it and when, its message, the files it
 //! changed, and the diff of the one picked.
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::Diff;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
@@ -11,7 +13,7 @@ use jg_app::tokens::{space, text};
 use jg_git::{ChangeKind, Commit, Stash};
 
 use crate::assets::Icon;
-use crate::tab::{Shown, Tab};
+use crate::tab::{Event, Shown, Tab};
 use crate::theme::{ActivePalette as _, CODE_FONT};
 use crate::ui::{self, Title};
 
@@ -22,6 +24,9 @@ impl Tab {
         let p = *cx.palette();
         let close = ui::icon_button("close-detail", Icon::X, cx)
             .test_support()
+            .tooltip(|w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("Close the detail").build(w, cx)
+            })
             .on_click(cx.listener(|tab, _, _, cx| tab.close_detail(cx)));
 
         // A stash is a commit on top of the one it was made on, so below its
@@ -66,7 +71,24 @@ impl Tab {
                 ),
             );
 
-        ui::panel(Title::Label(title.into()), close, body, cx).into_any_element()
+        let actions = h_flex()
+            .gap(px(space::SP_2))
+            .child(self.wrap_toggle(cx))
+            .child(close);
+        ui::panel(Title::Label(title.into()), actions, body, cx).into_any_element()
+    }
+
+    /// Wrap long lines in every diff, or scroll them sideways: a setting, so
+    /// it holds in every tab and for next time.
+    pub fn wrap_toggle(&self, cx: &mut Context<Self>) -> Button {
+        let b = Button::new("wrap").small().label("Wrap");
+        (if self.wrap { b.outline() } else { b.ghost() })
+            .tooltip(if self.wrap {
+                "Long lines wrap. Click to scroll them sideways instead."
+            } else {
+                "Long lines scroll sideways. Click to wrap them instead."
+            })
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::ToggleWrap)))
     }
 
     fn commit_header(&self, commit: &Commit, cx: &App) -> AnyElement {
@@ -187,9 +209,16 @@ impl Tab {
             };
             let (dir, name) = (dir.to_owned(), name.to_owned());
             let path = change.path.clone();
+            let tip = SharedString::from(match &change.kind {
+                ChangeKind::Renamed { from } => format!("{}\nrenamed from {from}", change.path),
+                _ => change.path.clone(),
+            });
             h_flex()
                 .id(("file", i))
                 .test_support()
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                })
                 .h(px(FILE_ROW_H))
                 .flex_none()
                 .px(px(space::SP_5))

@@ -174,3 +174,35 @@ fn copy_hash_puts_the_whole_id_on_the_clipboard(cx: &mut TestAppContext) {
         .unwrap_or_default();
     assert_eq!(copied, run_git(&clone, &["rev-parse", "HEAD"]).trim());
 }
+
+/// Escape puts a dialog away: one with a text box in focus, and one with
+/// nothing to type into.
+#[gpui_kit::test]
+fn escape_closes_a_dialog(cx: &mut TestAppContext) {
+    let (clone, _) = with_remote("escape");
+    let (window, _app, tab) = opened_at(cx, clone.clone());
+    select(window, 0, cx);
+
+    click(window, "act-Tag", cx);
+    click(window, "tag-name", cx);
+    press(window, "escape", cx);
+    assert!(cx.read(|cx| tab.read(cx).acts.tagging.is_none()));
+
+    click(window, "act-Reset", cx);
+    assert!(cx.read(|cx| tab.read(cx).acts.resetting.is_some()));
+    press(window, "escape", cx);
+    assert!(cx.read(|cx| tab.read(cx).acts.resetting.is_none()));
+}
+
+/// The stash dialog opens with the cursor in its box, and Enter stashes.
+#[gpui_kit::test]
+fn a_stash_is_made_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = crate::testing::with_changes("stash-keys");
+    let (window, _app, tab) = opened_at(cx, dir.clone());
+    click(window, "new-stash", cx);
+    cx.update_window(window.into(), |_, window, cx| window.input("kept", cx))
+        .unwrap();
+    press(window, "enter", cx);
+    settled(&tab, cx);
+    assert!(run_git(&dir, &["stash", "list"]).contains("kept"));
+}

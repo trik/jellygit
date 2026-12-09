@@ -265,6 +265,7 @@ impl Tab {
     /// holds.
     pub fn ask_discard(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         self.work.state.pending_discard = Some(paths);
+        self.focus_dialog = true;
         cx.notify();
     }
 
@@ -380,6 +381,8 @@ impl Tab {
     pub fn open_stash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let message =
             cx.new(|cx| InputState::new(window, cx).placeholder("A message, to know it by"));
+        self.confirm_on_enter(&message, window, cx, |t, cx| t.answer_stash(true, cx));
+        message.update(cx, |m, cx| m.focus(window, cx));
         self.work.stashing = Some(Stashing {
             message: Some(message),
             ..Default::default()
@@ -421,6 +424,11 @@ impl Tab {
                 path: selection.path.clone(),
                 staged: selection.side == Side::Staged,
             });
+        }
+        // After the patch, so the diff on screen never waits on a look
+        // inside every submodule.
+        if self.loaded().is_some_and(|l| !l.submodules.is_empty()) {
+            self.worker.send(Request::Submodules);
         }
         self.work.lists = Lists::of(&status);
         self.work.status = Some(status);

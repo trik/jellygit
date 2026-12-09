@@ -59,6 +59,7 @@ impl Tab {
         let head = loaded.head.branch.clone();
         let refs = loaded.refs.clone();
         let remotes = loaded.remotes.clone();
+        let submodules = loaded.submodules.clone();
         let leaves = |kind: RefKind, strip: &str| -> Vec<(String, Leaf)> {
             refs.iter()
                 .filter(|r| r.kind == kind && r.name.starts_with(strip))
@@ -99,7 +100,24 @@ impl Tab {
             .into_any_element(),
         ];
         for remote in &remotes {
-            let theirs = leaves(RefKind::RemoteBranch, &format!("{remote}/"));
+            let theirs: Vec<(String, Leaf)> = refs
+                .iter()
+                .filter(|r| r.kind == RefKind::RemoteBranch)
+                .filter_map(|r| {
+                    let (of, branch) = jg_git::remote_of(&r.name, &remotes);
+                    // `origin/HEAD` is the remote's default branch, already
+                    // listed under its own name. No branch can be called HEAD.
+                    (of == remote.as_str() && branch != "HEAD").then(|| {
+                        let leaf = Leaf {
+                            full: r.full_name(),
+                            short: r.name.clone(),
+                            kind: r.kind,
+                            target: r.target,
+                        };
+                        (branch.to_owned(), leaf)
+                    })
+                })
+                .collect();
             let all: Vec<String> = theirs.iter().map(|(_, l)| l.full.clone()).collect();
             let key = format!("remote/{remote}");
             let count = theirs.len();
@@ -141,6 +159,24 @@ impl Tab {
                     Some(all),
                     None,
                     tree,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if !submodules.is_empty() {
+            let count = submodules.len();
+            let rows = self.submodule_rows(&submodules, cx);
+            sections.push(
+                self.section(
+                    Fold::Section(Section::Submodules),
+                    "submodules",
+                    "Submodules",
+                    Icon::Commit,
+                    count,
+                    None,
+                    None,
+                    rows,
                     cx,
                 )
                 .into_any_element(),
@@ -273,6 +309,14 @@ impl Tab {
             .p(px(space::SP_1))
             .rounded(px(f32::from(radius::XS)))
             .hover(|b| b.bg(p.bg_active))
+            .tooltip(move |w, cx| {
+                Tooltip::new(if hidden {
+                    "Show in the history"
+                } else {
+                    "Hide from the history"
+                })
+                .build(w, cx)
+            })
             .on_click(cx.listener(move |tab, _, window, cx| {
                 cx.stop_propagation();
                 tab.set_hidden(names.clone(), !hidden, window, cx);
@@ -431,14 +475,21 @@ impl Tab {
 
     fn stash_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = *cx.palette();
+        let now = jg_app::present::now();
         self.stashes
             .iter()
             .map(|stash| {
                 let id = stash.id;
+                let mut title = format!("stash@{{{}}}  {}", stash.index, stash.message);
+                if let Some(branch) = &stash.branch {
+                    title.push_str(&format!("\non {branch}"));
+                }
+                let title = SharedString::from(title);
                 let shown = id.is_some() && self.shown_stash == id;
                 h_flex()
                     .id(SharedString::from(format!("stash-{}", stash.index)))
                     .test_support()
+                    .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
                     .h(px(ROW_H))
                     .px(px(space::SP_6))
                     .gap(px(space::SP_3))
@@ -466,11 +517,104 @@ impl Tab {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(p.fg_secondary)
                             .child(SharedString::from(stash.message.clone())),
                     )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(CODE_FONT)
+                            .text_size(px(text::FS_11))
+                            .text_color(p.fg_muted)
+                            .child(SharedString::from(jg_app::present::format_age(
+                                stash.time, now,
+                            ))),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The submodules: each one's path, what is going on in it, and a click
+    /// that opens it in a tab of its own — everything else about a submodule
+    /// is a repository of its own, which a tab already shows.
+    fn submodule_rows(
+        &self,
+        submodules: &[jg_git::SubmoduleEntry],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = *cx.palette();
+        let root = self.loaded().map(|l| l.path.clone()).unwrap_or_default();
+        submodules
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let state = self
+                    .submodule_states
+                    .get(&entry.path)
+                    .copied()
+                    .unwrap_or_default();
+                // Both at once is the ordinary case for a submodule being
+                // worked in, and they call for different things: both said.
+                let mut notes = Vec::new();
+                if entry.moved() || state.commit_changed {
+                    notes.push("moved");
+                }
+                if state.dirty() {
+                    notes.push("changes inside");
+                }
+                // Not cloned overrides: an empty directory has nothing in it
+                // to have moved or changed.
+                let (note, color) = if !entry.cloned {
+                    (Some("not cloned".to_owned()), p.fg_muted)
+                } else if notes.is_empty() {
+                    (None, p.fg_secondary)
+                } else {
+                    (Some(notes.join(" · ")), p.warning)
+                };
+                let tip: SharedString = match (&entry.url, entry.cloned) {
+                    (_, false) => {
+                        "Not cloned yet — `git submodule update --init` in a terminal".into()
+                    }
+                    (Some(url), _) => format!("Open in a tab  ·  {url}").into(),
+                    (None, _) => "Open in a tab".into(),
+                };
+                let path = root.join(&entry.path);
+                let cloned = entry.cloned;
+                h_flex()
+                    .id(("submodule", i))
+                    .test_support()
+                    .h(px(ROW_H))
+                    .px(px(space::SP_6))
+                    .gap(px(space::SP_3))
+                    .font_family(CODE_FONT)
+                    .text_size(px(text::FS_12))
+                    .text_color(color)
+                    .hover(|r| r.bg(p.bg_hover))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if cloned {
+                            cx.emit(crate::tab::Event::OpenSubmodule(path.clone()));
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(entry.path.clone())),
+                    )
+                    .children(note.map(|n| {
+                        div()
+                            .flex_none()
+                            .font_family(crate::theme::UI_FONT)
+                            .text_size(px(text::FS_11))
+                            .text_color(p.fg_muted)
+                            .child(SharedString::from(n))
+                    }))
                     .into_any_element()
             })
             .collect()

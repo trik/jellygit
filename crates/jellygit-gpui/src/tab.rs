@@ -16,8 +16,8 @@ use futures::StreamExt as _;
 use gpui_kit::component::diff::{DiffFile, DiffState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Pixels, Point, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Pixels, Point,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
 };
 use jg_app::search::Search;
 use jg_app::session::Place;
@@ -114,6 +114,15 @@ pub struct Tab {
     saves: bool,
     watch: Option<Watch>,
     watching: Option<PathBuf>,
+    /// What is going on inside each cloned submodule, by path.
+    pub submodule_states: std::collections::HashMap<String, jg_git::Submodule>,
+    /// Where the focus is held while a dialog is open.
+    pub dialog_focus: FocusHandle,
+    /// Whether the rows' text is still being read, which a search counts over.
+    pub filling: bool,
+    /// A dialog with no text box just opened: the next frame gives it the
+    /// focus, so that Escape reaches it.
+    pub focus_dialog: bool,
     /// Why the repository is not being watched, where it should be.
     pub watch_error: Option<String>,
     /// What a repository made here calls its first branch: the setting.
@@ -162,6 +171,12 @@ pub enum Event {
     OpenAnother,
     /// The toolbar's theme switch.
     ToggleTheme,
+    /// The status bar's palette hint.
+    ShowPalette,
+    /// A submodule's row: open it in a tab of its own.
+    OpenSubmodule(PathBuf),
+    /// A diff header's Wrap button.
+    ToggleWrap,
     /// One of the app's own screens, from the nav.
     Show(crate::app::AppScreen),
     /// The sidebar folded or unfolded something: the setting, as it now is.
@@ -228,6 +243,10 @@ impl Tab {
             watch: None,
             watching: None,
             watch_error: None,
+            dialog_focus: cx.focus_handle(),
+            focus_dialog: false,
+            filling: false,
+            submodule_states: Default::default(),
             initial_branch: settings.initial_branch.clone(),
             row_h: settings.density.row_height(),
             worker,
@@ -246,6 +265,10 @@ impl Tab {
             conflict_scroll: UniformListScrollHandle::new(),
             remote: Remote {
                 pull_asks: settings.pull_asks,
+                // A repository just opened is looked at: fetched if stale.
+                // Not in a test start, which must not reach out to the
+                // network behind the repository it opens.
+                fetch_due: saves,
                 ..Default::default()
             },
             busy: false,
@@ -586,6 +609,12 @@ impl Tab {
                     self.status_read(status);
                 }
                 Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
+                Reply::Filled(generation) => {
+                    if self.loaded().is_some_and(|l| l.generation == generation) {
+                        self.filling = false;
+                    }
+                }
+                Reply::Submodules(states) => self.submodule_states = states,
                 Reply::Conflict { path, file } => self.conflicts.loaded(&path, file.map(|f| *f)),
                 Reply::SubmoduleConflict { path, conflict } => {
                     self.conflicts.loaded_submodule(&path, conflict)
@@ -603,6 +632,7 @@ impl Tab {
                 }
                 Reply::PushRejected { remote, branch } => {
                     self.remote.rejected = Some((remote, branch));
+                    self.focus_dialog = true;
                 }
                 Reply::Diverged {
                     remote,
@@ -636,8 +666,18 @@ impl Tab {
     }
 
     fn opened(&mut self, loaded: Box<Loaded>, cx: &mut Context<Self>) {
-        // The root git found, not the folder that was picked.
-        self.path = Some(loaded.path.clone());
+        // The root git found, not the folder that was picked. Said once, in
+        // the status bar: it is an ordinary way to open one.
+        let asked = self.path.replace(loaded.path.clone());
+        if asked.is_some_and(|asked| asked != loaded.path) {
+            self.note = Some(
+                format!(
+                    "Opened the repository above it, at {}",
+                    loaded.path.display()
+                )
+                .into(),
+            );
+        }
         cx.emit(Event::Opened(loaded.path.clone()));
         self.filling_from = None;
 
@@ -653,6 +693,8 @@ impl Tab {
         self.search.run(&loaded.commits);
         self.watch(&loaded.path, &loaded.git_dir);
         let first = !matches!(self.state, State::Open(_));
+        // Its rows' text is still on its way, until the worker says otherwise.
+        self.filling = true;
         self.state = State::Open(loaded);
 
         self.selected = None;
@@ -743,6 +785,75 @@ impl Tab {
             }
         }
         cx.notify();
+    }
+
+    /// Escape: a dialog open is put away; otherwise, in the search box, the
+    /// search is cleared.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = self.work.state.pending_discard.is_some()
+            || self.work.stashing.is_some()
+            || self.remote.rejected.is_some()
+            || self.remote.diverged.is_some()
+            || self.acts.naming.is_some()
+            || self.acts.tagging.is_some()
+            || self.acts.rewording.is_some()
+            || self.acts.resetting.is_some()
+            || self.acts.rebasing.is_some()
+            || self.acts.remote.is_some()
+            || self.acts.stashes;
+        if dialog {
+            self.dismiss_dialogs(cx);
+            return;
+        }
+        let Some(input) = self.search_input.clone() else {
+            return;
+        };
+        if gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
+            && !self.search.query.is_empty()
+        {
+            // The box emptied is a change like any other: the search runs
+            // again, over nothing, and lets every row back in.
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.search.query.clear();
+            if let State::Open(loaded) = &self.state {
+                self.search.run(&loaded.commits);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Put away whichever dialog is open, as its Cancel would.
+    pub fn dismiss_dialogs(&mut self, cx: &mut Context<Self>) {
+        if self.work.state.pending_discard.is_some() {
+            self.answer_discard(false, cx);
+        }
+        if self.work.stashing.is_some() {
+            self.answer_stash(false, cx);
+        }
+        if self.remote.rejected.is_some() {
+            self.answer_rejected(false, cx);
+        }
+        if self.remote.diverged.is_some() {
+            self.answer_diverged(None, cx);
+        }
+        if self.acts.resetting.is_some() {
+            self.answer_reset(None, cx);
+        }
+        self.acts.naming = None;
+        self.acts.tagging = None;
+        self.acts.rewording = None;
+        self.acts.rebasing = None;
+        self.acts.remote = None;
+        self.acts.stashes = false;
+        cx.notify();
+    }
+
+    /// `dismiss_dialogs`, for a dialog's backdrop and Escape.
+    pub fn dismisser(&self, cx: &mut Context<Self>) -> impl Fn(&mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, cx| {
+            this.update(cx, |t, cx| t.dismiss_dialogs(cx)).ok();
+        }
     }
 
     /// Put the cursor in the history's search box, as Ctrl+F does.

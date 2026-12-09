@@ -43,6 +43,12 @@ pub struct JellyApp {
     /// A folder picked for the clone, put into its box on the next draw.
     pub(crate) pending_into: Option<String>,
     pub(crate) palette: Palette,
+    pub(crate) palette_focus: FocusHandle,
+    palette_wanted: bool,
+    /// The window's own focus, under everything else's: a key pressed with
+    /// nothing in particular focused — as at startup — still reaches the
+    /// window-wide shortcuts, which live on the app's root.
+    root_focus: FocusHandle,
 }
 
 /// A screen that belongs to the app rather than to a tab.
@@ -54,7 +60,14 @@ pub enum AppScreen {
 
 actions!(
     app,
-    [OpenRepository, ShowPalette, NewTab, CloseTab, FindCommit]
+    [
+        OpenRepository,
+        ShowPalette,
+        NewTab,
+        CloseTab,
+        FindCommit,
+        ShowStashes
+    ]
 );
 
 /// The window-wide shortcuts.
@@ -65,6 +78,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("t"), NewTab, None),
         KeyBinding::new(primary!("w"), CloseTab, None),
         KeyBinding::new(primary!("f"), FindCommit, None),
+        KeyBinding::new(primary!("s"), ShowStashes, None),
     ]);
 }
 
@@ -114,6 +128,9 @@ impl JellyApp {
             cloning: Cloning::default(),
             pending_into: None,
             palette: Palette::default(),
+            palette_focus: cx.focus_handle(),
+            palette_wanted: false,
+            root_focus: cx.focus_handle(),
         };
 
         for path in restored.paths {
@@ -154,6 +171,17 @@ impl JellyApp {
                 tab::Event::Opened(path) => app.opened(&tab, path.clone(), cx),
                 tab::Event::OpenAnother => app.pick_folder(cx),
                 tab::Event::ToggleTheme => app.toggle_theme(cx),
+                // Opened on the next draw, which has the window a text box
+                // needs.
+                tab::Event::ShowPalette => {
+                    app.palette_wanted = true;
+                    cx.notify();
+                }
+                tab::Event::OpenSubmodule(path) => app.open(path.clone(), cx),
+                tab::Event::ToggleWrap => {
+                    let wrap = !app.settings.diff_wrap;
+                    app.set(|s| s.diff_wrap = wrap, cx);
+                }
                 tab::Event::Folded(collapsed) => app.folded(collapsed.clone(), cx),
                 tab::Event::Show(screen) => app.show(Some(*screen), cx),
             }));
@@ -301,7 +329,13 @@ impl JellyApp {
         }
         Session {
             paths,
-            current: self.current,
+            // Among the tabs that have a path, which are the only ones written.
+            current: self
+                .tabs
+                .iter()
+                .take(self.current)
+                .filter(|t| t.read(cx).path.is_some())
+                .count(),
             places,
             window,
         }
@@ -325,6 +359,12 @@ impl JellyApp {
                 .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
                 .hover(|t| t.bg(p.bg_hover))
                 .on_click(cx.listener(move |app, _, _, cx| app.focus(i, cx)))
+                .when_some(tab.read(cx).path.clone(), |t, path| {
+                    let path = SharedString::from(path.display().to_string());
+                    t.tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(w, cx)
+                    })
+                })
                 .child(div().truncate().child(tab.read(cx).title()))
                 .child(
                     div()
@@ -359,10 +399,13 @@ impl JellyApp {
                     .items_center()
                     .text_color(p.fg_muted)
                     .hover(|x| x.bg(p.bg_hover).text_color(p.fg_primary))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.add_tab(None, cx);
-                        cx.notify();
-                    }))
+                    .tooltip(|w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "Open a repository in a new tab  ·  Ctrl+T",
+                        )
+                        .build(w, cx)
+                    })
+                    .on_click(cx.listener(|app, _, _, cx| app.pick_folder(cx)))
                     .child("+"),
             )
     }
@@ -496,14 +539,31 @@ impl Render for JellyApp {
             (None, State::Empty) => self.welcome(cx),
             (None, _) => tab.clone().into_any_element(),
         };
+        if window.focused(cx).is_none() {
+            window.focus(&self.root_focus, cx);
+        }
+        if std::mem::take(&mut self.palette_wanted) {
+            self.open_palette(window, cx);
+        }
         let palette = self.palette_modal(cx);
         v_flex()
             .size_full()
             .relative()
+            .track_focus(&self.root_focus)
             .on_action(cx.listener(|app, _: &OpenRepository, _, cx| app.pick_folder(cx)))
             .on_action(cx.listener(|app, _: &NewTab, _, cx| app.pick_folder(cx)))
             .on_action(cx.listener(|app, _: &CloseTab, _, cx| app.close(app.current, cx)))
+            .on_action(cx.listener(|app, _: &ShowStashes, _, cx| {
+                app.show(None, cx);
+                let tab = app.tabs[app.current].clone();
+                tab.update(cx, |t, cx| t.show_stash_list(cx));
+            }))
             .on_action(cx.listener(|app, _: &ShowPalette, window, cx| app.open_palette(window, cx)))
+            .on_action(cx.listener(|app, _: &crate::ui::Dismiss, _, cx| {
+                if app.palette.commands.open {
+                    app.close_palette(cx);
+                }
+            }))
             .on_action(cx.listener(move |app, _: &FindCommit, window, cx| {
                 app.show(None, cx);
                 tab.update(cx, |t, cx| t.focus_search(window, cx));

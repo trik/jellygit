@@ -56,6 +56,7 @@ fn main() {
             gpui_kit::init(cx);
             history::bind_keys(cx);
             palette::bind_keys(cx);
+            crate::ui::bind_keys(cx);
             changes::bind_keys(cx);
             app::bind_keys(cx);
             theme::load_fonts(cx);

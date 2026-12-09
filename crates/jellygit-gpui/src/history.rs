@@ -92,7 +92,18 @@ impl Tab {
                 .size_full()
                 .on_action(cx.listener(|tab, _: &SelectUp, _, cx| tab.move_selection(false, cx)))
                 .on_action(cx.listener(|tab, _: &SelectDown, _, cx| tab.move_selection(true, cx)))
-                .child(list)
+                .when(count == 0 && self.loaded().is_some(), |l| {
+                    l.child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(p.fg_muted)
+                            .child("Nothing committed yet."),
+                    )
+                })
+                .when(count > 0, |l| l.child(list))
                 .children(self.track_tip(cx)),
             cx,
         )

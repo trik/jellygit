@@ -2,9 +2,9 @@
 
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    deferred, div, px,
+    AnyElement, App, Div, ElementId, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, MouseButton, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, actions, deferred, div, px,
 };
 use jg_app::tokens::{radius, space, text};
 
@@ -99,25 +99,66 @@ pub fn card(title: impl Into<SharedString>) -> Div {
 }
 
 /// `card` over the dimmed screen, drawn above everything else.
-pub fn modal(card: Div, cx: &App) -> AnyElement {
+pub fn modal(
+    card: Div,
+    focus: &FocusHandle,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
     let p = cx.palette();
+    let dismiss = std::rc::Rc::new(dismiss);
+    let on_escape = dismiss.clone();
     deferred(
         div()
+            .id("modal-backdrop")
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
             .bg(p.bg_sunken.opacity(0.6))
+            .occlude()
+            // A click beside the card puts the dialog away, as Cancel does.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| dismiss(window, cx))
+            // The context on a wrapper of its own: a card may have its own
+            // (the palette does), and an element has only one.
             .child(
-                card.p(px(space::SP_7))
-                    .bg(p.bg_raised)
-                    .border_1()
-                    .border_color(p.border_default)
-                    .rounded(px(f32::from(radius::LG)))
-                    .shadow_lg(),
+                div()
+                    .track_focus(focus)
+                    .key_context("Modal")
+                    .on_action(move |_: &Dismiss, window, cx| on_escape(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        card.p(px(space::SP_7))
+                            .bg(p.bg_raised)
+                            .border_1()
+                            .border_color(p.border_default)
+                            .rounded(px(f32::from(radius::LG)))
+                            .shadow_lg(),
+                    ),
             ),
     )
     .with_priority(2)
     .into_any_element()
+}
+
+actions!(modal, [Dismiss]);
+
+/// Escape, inside a dialog.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", Dismiss, Some("Modal")),
+        // Wherever the focus is: the tab or the app puts away what is open.
+        KeyBinding::new("escape", Dismiss, None),
+    ]);
+}
+
+/// Give an open dialog the focus where nothing has it, so that Escape has
+/// somewhere to go. Only then: on the frame a dialog first appears, the tree
+/// asked is the last frame's, without the dialog's own text box in it, and
+/// taking the focus from that box would lose what is typed.
+pub fn hold_focus(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
+    if window.focused(cx).is_none() {
+        window.focus(focus, cx);
+    }
 }

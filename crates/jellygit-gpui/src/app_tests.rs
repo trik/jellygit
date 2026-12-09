@@ -69,22 +69,25 @@ fn a_repository_already_open_is_not_opened_twice(cx: &mut TestAppContext) {
     assert_eq!(tabs(&app, cx), vec![("jellygit".to_owned(), true)]);
 }
 
-/// The strip's `+` adds an empty tab in front; a tab's `×` closes it; closing
-/// the last one leaves an empty tab rather than no window.
+/// A tab's `×` closes it; closing the last one leaves an empty tab rather
+/// than no window. (The strip's `+` asks for a folder, as Ctrl+T does: a
+/// dialog of the system's, which a headless window cannot answer.)
 #[gpui_kit::test]
-fn the_tab_strip_adds_and_closes_tabs(cx: &mut TestAppContext) {
-    let (window, app) = launch(cx, startup(None, Session::default()));
+fn the_tab_strip_closes_tabs(cx: &mut TestAppContext) {
+    let session = Session {
+        paths: vec![
+            crate::testing::with_a_stash("strip-a"),
+            crate::testing::with_a_stash("strip-b"),
+        ],
+        current: 1,
+        ..Session::default()
+    };
+    let (window, app) = launch(cx, startup(None, session));
     let current = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).current);
+    assert_eq!(tabs(&app, cx).len(), 2);
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-tab", cx);
-    })
-    .unwrap();
-    assert_eq!(tabs(&app, cx).len(), 2);
-    assert_eq!(current(cx), 1, "the new tab comes to the front");
-
-    cx.update_window(window.into(), |_, window, cx| {
         window.click(("close", 1usize), cx)
     })
     .unwrap();

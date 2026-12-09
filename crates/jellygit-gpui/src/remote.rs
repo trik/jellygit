@@ -120,6 +120,7 @@ impl Tab {
     pub fn diverged(&mut self, diverged: Diverged) {
         if self.remote.pull_asks {
             self.remote.diverged = Some(diverged);
+            self.focus_dialog = true;
         } else {
             self.remote.queued = Some(integrate(&diverged, Integrate::Rebase));
         }
@@ -314,7 +315,7 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_rejected(true, cx))),
                     ),
             );
-        Some(ui::modal(card, cx))
+        Some(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx))
     }
 
     /// "The branches have diverged", while it is being asked.
@@ -363,7 +364,7 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_diverged(Some(Integrate::Rebase), cx))),
                     ),
             );
-        Some(ui::modal(card, cx))
+        Some(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx))
     }
 }
 

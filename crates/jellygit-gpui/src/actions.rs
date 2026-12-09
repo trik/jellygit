@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::actions::{CommitAction, head_line};
 use jg_app::present::short_hash;
@@ -58,6 +59,8 @@ pub struct Acts {
     /// Rebase onto: the commit, and what to call it.
     pub rebasing: Option<(ObjectId, String)>,
     pub remote: Option<RemoteEdit>,
+    /// The list of stashes, on Ctrl+S.
+    pub stashes: bool,
     /// `HEAD`'s line, for the walk it was worked out over.
     head_line: Option<(u64, Option<ObjectId>, HashSet<ObjectId>)>,
 }
@@ -124,6 +127,7 @@ impl Tab {
                         .placeholder("Describe what changed and why.")
                         .default_value(body_text)
                 });
+                summary.update(cx, |s, cx| s.focus(window, cx));
                 self.acts.rewording = Some((id, summary, body));
             }
             CommitAction::Tag => {
@@ -131,10 +135,18 @@ impl Tab {
                 let message =
                     cx.new(|cx| InputState::new(window, cx).placeholder("message (optional)"));
                 self.confirm_on_enter(&name, window, cx, |t, cx| t.answer_tag(true, cx));
+                self.confirm_on_enter(&message, window, cx, |t, cx| t.answer_tag(true, cx));
+                name.update(cx, |n, cx| n.focus(window, cx));
                 self.acts.tagging = Some((id, name, message));
             }
-            CommitAction::Reset => self.acts.resetting = Some(id),
-            CommitAction::Rebase => self.acts.rebasing = Some((id, short_hash(&id))),
+            CommitAction::Reset => {
+                self.acts.resetting = Some(id);
+                self.focus_dialog = true;
+            }
+            CommitAction::Rebase => {
+                self.acts.rebasing = Some((id, short_hash(&id)));
+                self.focus_dialog = true;
+            }
             CommitAction::CopyHash => {
                 cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
                 self.note = Some(format!("Copied {}", short_hash(&id)).into());
@@ -144,7 +156,7 @@ impl Tab {
     }
 
     /// Enter in `input` answers the dialog it is in, as its button would.
-    fn confirm_on_enter(
+    pub(crate) fn confirm_on_enter(
         &mut self,
         input: &Entity<InputState>,
         window: &mut Window,
@@ -304,12 +316,28 @@ impl Tab {
                 let to = field("name", remote.clone(), cx);
                 RemoteEdit::Rename { remote, to }
             }
-            ("remove", Some(remote)) => RemoteEdit::Remove { remote },
+            ("remove", Some(remote)) => {
+                self.focus_dialog = true;
+                RemoteEdit::Remove { remote }
+            }
             _ => RemoteEdit::Add {
                 name: field("name — origin, upstream", String::new(), cx),
                 url: field("https://… or git@…", String::new(), cx),
             },
         };
+        // Enter in any of its boxes answers it; the first box has the cursor.
+        let boxes: Vec<Entity<InputState>> = match &edit {
+            RemoteEdit::Add { name, url } => vec![name.clone(), url.clone()],
+            RemoteEdit::Url { url, .. } => vec![url.clone()],
+            RemoteEdit::Rename { to, .. } => vec![to.clone()],
+            RemoteEdit::Remove { .. } => Vec::new(),
+        };
+        for b in &boxes {
+            self.confirm_on_enter(b, window, cx, |t, cx| t.answer_remote(true, cx));
+        }
+        if let Some(first) = boxes.first() {
+            first.update(cx, |f, cx| f.focus(window, cx));
+        }
         self.acts.remote = Some(edit);
         cx.notify();
     }
@@ -397,15 +425,28 @@ impl Tab {
                 menu = menu.separator();
             }
             let tab = tab.clone();
-            menu = menu.item(
+            let enabled = action.enabled(ready, on_branch);
+            // A menu item has no tooltip: one that is off says why beneath
+            // itself, as the egui app's does on hover.
+            let item = if enabled {
                 PopupMenuItem::new(action.label())
-                    .disabled(!action.enabled(ready, on_branch))
-                    .on_click(move |_, window, cx| {
-                        if let Some(t) = tab.upgrade() {
-                            t.update(cx, |t, cx| t.commit_action(id, action, window, cx));
-                        }
-                    }),
-            );
+            } else {
+                let hint = action.hint(on_branch);
+                PopupMenuItem::element(move |_, cx| {
+                    let p = cx.palette();
+                    v_flex().max_w(px(280.)).child(action.label()).child(
+                        div()
+                            .text_size(px(text::FS_11))
+                            .text_color(p.fg_muted)
+                            .child(hint),
+                    )
+                })
+            };
+            menu = menu.item(item.disabled(!enabled).on_click(move |_, window, cx| {
+                if let Some(t) = tab.upgrade() {
+                    t.update(cx, |t, cx| t.commit_action(id, action, window, cx));
+                }
+            }));
         }
         menu
     }
@@ -455,6 +496,7 @@ impl Tab {
                 PopupMenuItem::new(format!("Rebase {branch} onto this")).on_click(act(Box::new(
                     move |t, _, cx| {
                         t.acts.rebasing = Some((target, n.clone()));
+                        t.focus_dialog = true;
                         cx.notify();
                     },
                 ))),
@@ -638,7 +680,7 @@ impl Tab {
                         .on_click(cx.listener(|t, _, _, cx| t.answer_branch(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_branch(false, cx)),
                 ));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
         if let Some((target, name, message)) = &self.acts.tagging {
@@ -667,7 +709,7 @@ impl Tab {
                         .on_click(cx.listener(|t, _, _, cx| t.answer_tag(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_tag(false, cx)),
                 ));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
         if let Some((id, summary, body_box)) = &self.acts.rewording {
@@ -689,7 +731,7 @@ impl Tab {
                     Button::new("reword-save").primary().label("Save").disabled(!ready).on_click(cx.listener(|t, _, _, cx| t.answer_reword(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_reword(false, cx)),
                 ));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
         if let Some(id) = self.acts.resetting {
@@ -724,7 +766,7 @@ impl Tab {
                 .child(mode("reset-mixed", "Keep unstaged", Reset::Mixed, "The changes stay in the working tree, out of the index.", false, cx))
                 .child(mode("reset-hard", "Discard", Reset::Hard, "The changes go. There is no undo for this one.", true, cx))
                 .child(h_flex().justify_end().child(Button::new("reset-cancel").label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_reset(None, cx)))));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
         if let Some((_, label)) = &self.acts.rebasing {
@@ -736,7 +778,7 @@ impl Tab {
                     Button::new("rebase-confirm").primary().label("Rebase").disabled(busy).on_click(cx.listener(|t, _, _, cx| t.answer_rebase(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_rebase(false, cx)),
                 ));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
         if let Some(edit) = &self.acts.remote {
@@ -783,7 +825,7 @@ impl Tab {
                         .on_click(cx.listener(|t, _, _, cx| t.answer_remote(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_remote(false, cx)),
                 ));
-            out.push(ui::modal(card, cx));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
         out
     }
@@ -810,6 +852,116 @@ fn pop(index: usize) -> Write {
 
 fn apply(index: usize) -> Write {
     Write::StashApply { index, pop: false }
+}
+
+impl Tab {
+    /// The stashes, each with what can be done to it: Ctrl+S.
+    pub fn show_stash_list(&mut self, cx: &mut Context<Self>) {
+        self.acts.stashes = true;
+        self.focus_dialog = true;
+        cx.notify();
+    }
+
+    pub fn stash_list_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.acts.stashes {
+            return None;
+        }
+        let p = *cx.palette();
+        let busy = self.busy;
+        let rows: Vec<AnyElement> = self
+            .stashes
+            .iter()
+            .map(|stash| {
+                let index = stash.index;
+                let button = |id: &str,
+                              label: &'static str,
+                              tip: &'static str,
+                              write: fn(usize) -> Write| {
+                    Button::new(SharedString::from(format!("{id}-{index}")))
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .tooltip(tip)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |t, _, _, cx| {
+                            // Applying or dropping renumbers everything below
+                            // it: the list on screen is out of date at once.
+                            t.acts.stashes = false;
+                            t.write(write(index), cx);
+                        }))
+                };
+                h_flex()
+                    .gap(px(space::SP_3))
+                    .py(px(space::SP_2))
+                    .text_size(px(text::FS_12))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(CODE_FONT)
+                            .text_size(px(text::FS_11))
+                            .text_color(p.fg_muted)
+                            .child(SharedString::from(format!("stash@{{{index}}}"))),
+                    )
+                    .children(stash.branch.clone().map(|b| {
+                        div()
+                            .flex_none()
+                            .font_family(CODE_FONT)
+                            .text_size(px(text::FS_11))
+                            .text_color(p.accent)
+                            .child(SharedString::from(b))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(stash.message.clone())),
+                    )
+                    .child(button(
+                        "list-pop",
+                        "Pop",
+                        "Put the work back and forget the stash",
+                        pop,
+                    ))
+                    .child(button(
+                        "list-apply",
+                        "Apply",
+                        "Put the work back and keep the stash",
+                        apply,
+                    ))
+                    .child(button(
+                        "list-drop",
+                        "Drop",
+                        "Throw this away. There is no undo.",
+                        drop_stash,
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let empty = rows.is_empty();
+        let card = ui::card("Stashes")
+            .w(px(520.))
+            .children(rows)
+            .when(empty, |c| {
+                c.child(
+                    div()
+                        .text_size(px(text::FS_12))
+                        .text_color(p.fg_muted)
+                        .child("Nothing is put away."),
+                )
+            })
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("stash-list-close")
+                        .label("Close")
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.acts.stashes = false;
+                            cx.notify();
+                        })),
+                ),
+            );
+        Some(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx))
+    }
 }
 
 fn drop_stash(index: usize) -> Write {

@@ -15,6 +15,7 @@ use gpui_kit::component::diff::{
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -102,6 +103,7 @@ impl Tab {
                     .ghost()
                     .small()
                     .label("Stash")
+                    .tooltip("Put the working tree aside for now")
                     .disabled(clean || busy)
                     .on_click(cx.listener(|tab, _, window, cx| tab.open_stash_dialog(window, cx))),
             );
@@ -161,6 +163,38 @@ impl Tab {
             Side::Unstaged => ("Unstaged", "Stage all", self.work.lists.unstaged.len()),
         };
         let busy = self.busy;
+        // Only once there is more than one: a single file has its own
+        // right-click, and a button always there would be clutter.
+        let picked = match side {
+            Side::Unstaged => {
+                let order: Vec<&str> = self
+                    .work
+                    .lists
+                    .unstaged_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                self.work.state.targets_on(side, &order)
+            }
+            Side::Staged => Vec::new(),
+        };
+        let discard = (picked.len() > 1).then(|| {
+            let n = picked.len();
+            div()
+                .id("discard-picked")
+                .test_support()
+                .px(px(space::SP_3))
+                .rounded(px(f32::from(radius::XS)))
+                .font_weight(FontWeight::NORMAL)
+                .when(!busy, |b| {
+                    b.text_color(p.fg_secondary)
+                        .hover(|b| b.bg(p.bg_hover).text_color(p.danger))
+                        .on_click(
+                            cx.listener(move |tab, _, _, cx| tab.ask_discard(picked.clone(), cx)),
+                        )
+                })
+                .child(SharedString::from(format!("Discard {n}…")))
+        });
         h_flex()
             .h(px(ROW_H))
             .w_full()
@@ -173,6 +207,7 @@ impl Tab {
                 "{} · {count}",
                 title.to_uppercase()
             ))))
+            .children(discard)
             .child(
                 div()
                     .id(SharedString::from(format!("all-{title}")))
@@ -221,10 +256,15 @@ impl Tab {
         let (dir, name) = split_path(&path);
         let (dir, name) = (dir.to_owned(), name.to_owned());
         let color = status_color(&p, entry, side);
-        let lines = match side {
-            Side::Staged => entry.index_lines,
-            Side::Unstaged => entry.worktree_lines,
+        // A submodule's `+1 −1` is the two lines of its gitlink: what changed
+        // is which commit is pinned, so the word goes where the count would.
+        let lines = match (entry.submodule, side) {
+            (Some(_), _) => None,
+            (None, Side::Staged) => entry.index_lines,
+            (None, Side::Unstaged) => entry.worktree_lines,
         };
+        let is_submodule = entry.submodule.is_some();
+        let tip = SharedString::from(file_tip(entry));
         let id = SharedString::from(format!("{}-{i}", side_key(side)));
         let busy = self.busy;
         let tab = cx.entity().downgrade();
@@ -266,6 +306,7 @@ impl Tab {
         h_flex()
             .id(id.clone())
             .test_support()
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .h(px(ROW_H))
             .w_full()
             .flex_none()
@@ -315,6 +356,15 @@ impl Tab {
                             .child(SharedString::from(name)),
                     ),
             )
+            .when(is_submodule, |r| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(text::FS_11))
+                        .text_color(p.fg_muted)
+                        .child("submodule"),
+                )
+            })
             .children(lines.map(|l| {
                 h_flex()
                     .flex_none()
@@ -424,6 +474,10 @@ impl Tab {
                     .child(
                         Checkbox::new("amend")
                             .label("Amend")
+                            .tooltip(
+                                "Replace the last commit instead of adding one. Rewrites \
+                                 history: a commit already pushed will need a forced push.",
+                            )
                             .checked(amend)
                             .on_click(cx.listener(|tab, checked: &bool, window, cx| {
                                 tab.set_amend(*checked, window, cx)
@@ -467,6 +521,25 @@ impl Tab {
                         cx.listener(move |tab, _, _, cx| tab.ask_discard(vec![path.clone()], cx)),
                     )
             });
+        let facts = selection.as_ref().map(|s| {
+            let side = match s.side {
+                Side::Staged => "staged",
+                Side::Unstaged => "not staged",
+            };
+            match self
+                .work
+                .state
+                .patch
+                .as_ref()
+                .filter(|p| !p.hunks.is_empty())
+            {
+                Some(patch) => format!(
+                    "{} · {side}",
+                    jg_app::changes::plural(patch.hunks.len(), "hunk", "hunks")
+                ),
+                None => side.to_owned(),
+            }
+        });
         let body = match (&selection, &self.work.diff) {
             (None, _) => note("Pick a file to see what changed.", p.fg_muted),
             (Some(_), None) => note("reading the diff…", p.fg_muted),
@@ -488,7 +561,17 @@ impl Tab {
                 Some(_) => Title::Path(title.into()),
                 None => Title::Label(title.into()),
             },
-            h_flex().children(discard),
+            h_flex()
+                .gap(px(space::SP_2))
+                .children(facts.map(|f| {
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(text::FS_11))
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(f))
+                }))
+                .child(self.wrap_toggle(cx))
+                .children(discard),
             body,
             cx,
         )
@@ -682,7 +765,7 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_discard(true, cx))),
                     ),
             );
-        Some(ui::modal(card, cx))
+        Some(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx))
     }
 
     /// The stash dialog, while it is open.
@@ -736,7 +819,7 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_stash(true, cx))),
                     ),
             );
-        Some(ui::modal(card, cx))
+        Some(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx))
     }
 }
 
@@ -780,3 +863,29 @@ fn note(message: &'static str, color: Hsla) -> AnyElement {
 #[cfg(test)]
 #[path = "changes_tests.rs"]
 mod tests;
+
+/// A file row's tooltip: its whole path, where it was renamed from, and for a
+/// submodule what a commit here would and would not carry.
+fn file_tip(entry: &StatusEntry) -> String {
+    match (&entry.from, entry.submodule) {
+        (Some(from), _) => format!("{}\nrenamed from {from}", entry.path),
+        // Committing records the pointer and nothing else: work left inside
+        // is work this commit will not carry.
+        (None, Some(sub)) => {
+            let mut tip = format!("{}\nsubmodule", entry.path);
+            if sub.commit_changed {
+                tip.push_str("\nthe commit it is pinned at has moved");
+            }
+            if sub.modified {
+                tip.push_str(
+                    "\nit has modified files inside it, which this commit will not record",
+                );
+            }
+            if sub.untracked {
+                tip.push_str("\nit has untracked files inside it");
+            }
+            tip
+        }
+        (None, None) => entry.path.clone(),
+    }
+}

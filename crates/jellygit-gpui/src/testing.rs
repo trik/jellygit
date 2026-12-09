@@ -40,6 +40,7 @@ pub fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>,
         gpui_kit::init(cx);
         crate::history::bind_keys(cx);
         crate::palette::bind_keys(cx);
+        crate::ui::bind_keys(cx);
         crate::changes::bind_keys(cx);
         crate::app::bind_keys(cx);
         crate::theme::apply(Theme::Dark, cx);

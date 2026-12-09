@@ -164,3 +164,114 @@ fn ctrl_enter_commits(cx: &mut TestAppContext) {
             && cx.read(|cx| !tab.read(cx).busy)
     });
 }
+
+/// Wrap in a diff header flips the setting, for the tab too.
+#[gpui_kit::test]
+fn wrap_flips_for_every_diff(cx: &mut TestAppContext) {
+    let (window, app, tab) = opened_at(cx, with_changes("wrap"));
+    let before = cx.read(|cx| app.read(cx).settings.diff_wrap);
+    click(window, "nav-changes", cx);
+    click(window, "wrap", cx);
+    assert_eq!(cx.read(|cx| app.read(cx).settings.diff_wrap), !before);
+    assert_eq!(cx.read(|cx| tab.read(cx).wrap), !before);
+}
+
+/// A submodule is listed in the sidebar, and a click opens it in a tab.
+#[gpui_kit::test]
+fn a_submodule_opens_in_a_tab(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("sub-inner");
+    let outer = with_changes("sub-outer");
+    run_git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    run_git(&outer, &["commit", "-q", "-m", "a submodule"]);
+    let (window, app, _tab) = opened_at(cx, outer.clone());
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("submodule", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let tab = front(&app, cx);
+    until(cx, "the submodule to open", |cx| {
+        cx.read(|cx| matches!(tab.read(cx).state, State::Open(_)))
+    });
+    let opened = cx.read(|cx| tab.read(cx).path.clone()).unwrap();
+    assert!(opened.ends_with("lib"), "opened {}", opened.display());
+    assert_eq!(cx.read(|cx| app.read(cx).tabs.len()), 2);
+}
+
+/// Escape in the search box clears the search.
+#[gpui_kit::test]
+fn escape_clears_the_search(cx: &mut TestAppContext) {
+    let (window, _app, tab) = opened_at(cx, with_changes("search-escape"));
+    type_into(window, "search", "first", cx);
+    assert_eq!(cx.read(|cx| tab.read(cx).search.query.clone()), "first");
+    cx.update_window(window.into(), |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| tab.read(cx).search.query.is_empty()));
+}
+
+/// Ctrl+S lists the stashes; Pop there puts one back.
+#[gpui_kit::test]
+fn ctrl_s_lists_the_stashes(cx: &mut TestAppContext) {
+    let dir = crate::testing::with_a_stash("stash-list");
+    let (window, _app, tab) = opened_at(cx, dir.clone());
+    until(cx, "the stashes", |cx| {
+        cx.read(|cx| !tab.read(cx).stashes.is_empty())
+    });
+    cx.update_window(window.into(), |_, window, cx| window.press("ctrl-s", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| tab.read(cx).acts.stashes), "the list is open");
+    click(window, "list-pop-0", cx);
+    until(cx, "the pop", |cx| {
+        cx.read(|cx| !tab.read(cx).busy) && run_git(&dir, &["stash", "list"]).trim().is_empty()
+    });
+    assert!(!cx.read(|cx| tab.read(cx).acts.stashes));
+}
+
+/// Ctrl+K opens the palette with nothing focused yet, as at startup.
+#[gpui_kit::test]
+fn ctrl_k_opens_the_palette(cx: &mut TestAppContext) {
+    let (window, app, _tab) = opened_at(cx, with_changes("ctrl-k"));
+    cx.update_window(window.into(), |_, window, cx| window.press("ctrl-k", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| app.read(cx).palette.commands.open));
+}
+
+/// With two unstaged files picked, the heading offers to discard both.
+#[gpui_kit::test]
+fn discard_offers_every_picked_file(cx: &mut TestAppContext) {
+    use jg_app::changes::Side;
+    let (window, _app, tab) = opened_at(cx, with_changes("discard-picked"));
+    click(window, "nav-changes", cx);
+    until(cx, "the working tree", |cx| {
+        cx.read(|cx| tab.read(cx).work.lists.unstaged_paths.len() == 2)
+    });
+    cx.update(|cx| {
+        tab.update(cx, |t, cx| {
+            let order: Vec<String> = t.work.lists.unstaged_paths.to_vec();
+            let order: Vec<&str> = order.iter().map(String::as_str).collect();
+            for path in &order {
+                t.work.state.pick(Side::Unstaged, &order, path, false, true);
+            }
+            cx.notify();
+        })
+    });
+    click(window, "discard-picked", cx);
+    let pending = cx.read(|cx| tab.read(cx).work.state.pending_discard.clone());
+    assert_eq!(pending.map(|p| p.len()), Some(2));
+}

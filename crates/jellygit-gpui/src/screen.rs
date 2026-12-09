@@ -130,11 +130,20 @@ impl Tab {
             self.stash_dialog(cx),
             self.rejected_dialog(cx),
             self.diverged_dialog(cx),
+            self.stash_list_dialog(cx),
         ];
         let actions = self.action_dialogs(cx);
+        if dialogs.iter().any(Option::is_some) || !actions.is_empty() {
+            if std::mem::take(&mut self.focus_dialog) {
+                window.focus(&self.dialog_focus, cx);
+            } else {
+                ui::hold_focus(&self.dialog_focus, window, cx);
+            }
+        }
         v_flex()
             .size_full()
             .relative()
+            .on_action(cx.listener(|t, _: &ui::Dismiss, window, cx| t.escape(window, cx)))
             .child(self.toolbar(window, cx))
             .children(error)
             .child(div().flex_1().min_h_0().child(body))
@@ -246,6 +255,8 @@ impl Tab {
         let p = *cx.palette();
         let search = self.search_input(window, cx);
         let label = self.search.label();
+        let has_matches = self.search.current().is_some();
+        let filling = self.filling;
         let (branch, count) = match self.loaded() {
             Some(l) => (
                 l.head
@@ -325,18 +336,43 @@ impl Tab {
                             s.child(
                                 div()
                                     .text_size(px(text::FS_11))
-                                    .text_color(p.fg_muted)
+                                    .text_color(if has_matches { p.fg_muted } else { p.warning })
                                     .child(SharedString::from(label)),
                             )
+                            // A count over a history still being read is not
+                            // the final one, and "no matches" out of it is not
+                            // an answer yet.
+                            .when(filling, |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(text::FS_11))
+                                        .text_color(p.fg_muted)
+                                        .child("· still reading"),
+                                )
+                            })
                             .child(
-                                ui::icon_button("search-up", Icon::Up, cx).on_click(
-                                    cx.listener(|tab, _, _, cx| tab.step_search(false, cx)),
-                                ),
+                                ui::icon_button("search-up", Icon::Up, cx)
+                                    .tooltip(|w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "Previous match  ·  Shift+Enter",
+                                        )
+                                        .build(w, cx)
+                                    })
+                                    .on_click(
+                                        cx.listener(|tab, _, _, cx| tab.step_search(false, cx)),
+                                    ),
                             )
                             .child(
-                                ui::icon_button("search-down", Icon::Down, cx).on_click(
-                                    cx.listener(|tab, _, _, cx| tab.step_search(true, cx)),
-                                ),
+                                ui::icon_button("search-down", Icon::Down, cx)
+                                    .tooltip(|w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "Next match  ·  Enter",
+                                        )
+                                        .build(w, cx)
+                                    })
+                                    .on_click(
+                                        cx.listener(|tab, _, _, cx| tab.step_search(true, cx)),
+                                    ),
                             )
                         }),
                 )
@@ -356,8 +392,8 @@ impl Tab {
             )
     }
 
-    fn status_bar(&self, cx: &App) -> impl IntoElement {
-        let p = cx.palette();
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *cx.palette();
         let summary: SharedString = match self.loaded() {
             Some(l) => format!(
                 "{}  ·  {} commits",
@@ -411,6 +447,20 @@ impl Tab {
                 b.child(div().text_color(p.accent).child("working…"))
             })
             .when(!busy, |b| b.children(note))
+            .child(
+                div()
+                    .id("palette-hint")
+                    .test_support()
+                    .hover(|d| d.text_color(p.fg_secondary))
+                    .tooltip(|w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "Everything jellygit can do, by name",
+                        )
+                        .build(w, cx)
+                    })
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::ShowPalette)))
+                    .child("Command palette  Ctrl+K"),
+            )
     }
 }
 
