@@ -14,10 +14,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::graph::{Metrics, Node, Point as GraphPoint, Segment, segments};
 use jg_app::present::{author_lane, format_age, initials, now, short_hash};
-use jg_app::tokens::{chrome, radius, space, text};
+use jg_app::tokens::{radius, space, text};
 use jg_git::{RefEntry, RefKind, Scope};
 use jg_graph::Row;
 
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 
 use crate::assets::Icon;
@@ -165,7 +166,10 @@ impl Tab {
         cx: &mut Context<Self>,
     ) {
         let Some(loaded) = self.loaded() else { return };
-        let m = Metrics::default();
+        let m = Metrics {
+            row_height: self.row_h,
+            ..Metrics::default()
+        };
         let local = at - cell.origin;
         let content = jg_app::graph::point(
             f32::from(local.x),
@@ -195,7 +199,10 @@ impl Tab {
             .clone()
             .any(|i| loaded.commits.get(i).is_some_and(|c| c.details.is_none()));
 
-        let m = Metrics::default();
+        let m = Metrics {
+            row_height: self.row_h,
+            ..Metrics::default()
+        };
         let graph_w = m.width(loaded.layout.lane_count.max(1));
         let author_w = range
             .clone()
@@ -213,6 +220,7 @@ impl Tab {
         });
         let searching = self.search.is_active();
         let now = now();
+        let tab = cx.entity().downgrade();
 
         let rows: Vec<AnyElement> = range
             .clone()
@@ -248,7 +256,10 @@ impl Tab {
                             cx.notify();
                         }
                     }))
-                    .child(graph_cell(&loaded.layout.rows, i, node, focus, &p, cell).size_full());
+                    .child(
+                        graph_cell(&loaded.layout.rows, i, node, focus, &p, cell, self.row_h)
+                            .size_full(),
+                    );
 
                 let summary = match commit.summary() {
                     Some(s) => div()
@@ -282,7 +293,7 @@ impl Tab {
                         .id(("commit", i))
                         .test_support()
                         .relative()
-                        .h(px(chrome::ROW_H))
+                        .h(px(self.row_h))
                         .w_full()
                         .pr(px(space::SP_5))
                         .rounded(px(f32::from(radius::XS)))
@@ -358,6 +369,13 @@ impl Tab {
                                         ),
                                 ),
                         )
+                        .context_menu({
+                            let (tab, id) = (tab.clone(), commit.id);
+                            move |menu, _, cx| match tab.upgrade() {
+                                Some(t) => t.update(cx, |t, cx| t.commit_menu(id, menu, cx)),
+                                None => menu,
+                            }
+                        })
                         .into_any_element(),
                 )
             })
@@ -467,6 +485,7 @@ fn avatar(name: &str, color: Hsla) -> impl IntoElement {
 
 /// Row `i`'s slice of the graph. Segments cross row boundaries, so the rows
 /// on either side are laid out too, and everything is clipped to this row.
+#[allow(clippy::too_many_arguments)]
 fn graph_cell(
     rows: &[Row],
     i: usize,
@@ -474,6 +493,7 @@ fn graph_cell(
     focus: Option<u16>,
     p: &Palette,
     painted: Rc<Cell<Bounds<Pixels>>>,
+    row_h: f32,
 ) -> Canvas<()> {
     let near: Vec<(usize, Row)> = (i.saturating_sub(1)..(i + 2).min(rows.len()))
         .map(|k| (k, rows[k].clone()))
@@ -483,7 +503,10 @@ fn graph_cell(
     canvas(
         move |bounds, _, _| painted.set(bounds),
         move |bounds, (), window, _| {
-            let m = Metrics::default();
+            let m = Metrics {
+                row_height: row_h,
+                ..Metrics::default()
+            };
             // Content space has row 0 at the top of the whole list.
             let origin = point(
                 bounds.origin.x,

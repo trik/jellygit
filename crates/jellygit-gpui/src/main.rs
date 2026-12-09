@@ -4,13 +4,34 @@
 //!
 //! `jellygit-gpui [path]`
 
+/// A shortcut on the platform's own modifier: Cmd on macOS, Ctrl elsewhere.
+/// gpui's "secondary-" says the same, but `KeyBinding::new` parses without
+/// knowing the OS and turns it down.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
+mod actions;
 mod app;
 mod assets;
 mod changes;
+mod clone;
+mod conflicts;
 mod detail;
 mod history;
+mod palette;
 mod patch;
+mod prefs;
+mod remote;
 mod screen;
+#[cfg(test)]
+mod screens_tests;
 mod sidebar;
 mod tab;
 #[cfg(test)]
@@ -34,6 +55,9 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             history::bind_keys(cx);
+            palette::bind_keys(cx);
+            changes::bind_keys(cx);
+            app::bind_keys(cx);
             theme::load_fonts(cx);
             theme::apply(startup.settings.theme, cx);
 

@@ -26,9 +26,14 @@ use jg_app::watch::{Change, Watch};
 use jg_app::worker::{Loaded, Reply, Request, Worker};
 use jg_git::{FileChange, FileDiff, ObjectId, Scope, Stash};
 
+use crate::actions::Acts;
 use crate::patch;
+use crate::remote::Remote;
 use crate::sidebar::Fold;
 use crate::work::{View, Work};
+use jg_app::conflicts::ConflictsState;
+use jg_app::remote::Diverged;
+use jg_git::InProgress;
 
 /// Where a tab is in opening its repository.
 pub enum State {
@@ -51,6 +56,14 @@ pub struct Detail {
     pub diff: Option<Shown>,
     /// Diffs already read for this commit, so going back to a file is free.
     cache: HashMap<String, FileDiff>,
+}
+
+impl Detail {
+    /// Forget the diffs read so far, which were taken with other settings.
+    pub fn forget_diffs(&mut self) {
+        self.cache.clear();
+        self.diff = None;
+    }
 }
 
 /// One file's diff, as the pane shows it.
@@ -101,6 +114,12 @@ pub struct Tab {
     saves: bool,
     watch: Option<Watch>,
     watching: Option<PathBuf>,
+    /// Why the repository is not being watched, where it should be.
+    pub watch_error: Option<String>,
+    /// What a repository made here calls its first branch: the setting.
+    pub initial_branch: String,
+    /// How tall a history row is: the density setting.
+    pub row_h: f32,
     pub(crate) worker: Worker,
     /// Waits on the worker's wake-ups for as long as the tab lives.
     _replies: Task<()>,
@@ -109,6 +128,19 @@ pub struct Tab {
     pub view: View,
     /// The working tree and the Changes screen's state.
     pub work: Work,
+    /// Fetch, pull and push: which remote, and the questions they raise.
+    pub remote: Remote,
+    /// The commit, ref and remote dialogs.
+    pub acts: Acts,
+    /// The Conflicts screen's state: the shared one.
+    pub conflicts: ConflictsState,
+    /// A merge, rebase, cherry-pick or revert that has stopped.
+    pub in_progress: Option<InProgress>,
+    /// Whether the last read of the working tree had conflicts, so that
+    /// arriving at them can be told from sitting in them.
+    pub was_conflicted: bool,
+    /// The inline conflict view's, to bring a conflict into view.
+    pub conflict_scroll: UniformListScrollHandle,
     /// A write is out: the others wait for it.
     pub busy: bool,
     /// What went wrong with the last thing asked for, until dismissed.
@@ -130,6 +162,8 @@ pub enum Event {
     OpenAnother,
     /// The toolbar's theme switch.
     ToggleTheme,
+    /// One of the app's own screens, from the nav.
+    Show(crate::app::AppScreen),
     /// The sidebar folded or unfolded something: the setting, as it now is.
     Folded(Collapsed),
 }
@@ -193,11 +227,27 @@ impl Tab {
             saves,
             watch: None,
             watching: None,
+            watch_error: None,
+            initial_branch: settings.initial_branch.clone(),
+            row_h: settings.density.row_height(),
             worker,
             _replies: replies,
             subscriptions: Vec::new(),
             view: View::default(),
             work: Work::default(),
+            acts: Acts::default(),
+            conflicts: ConflictsState {
+                context: settings.conflict_context,
+                opens: settings.conflict_view,
+                ..Default::default()
+            },
+            in_progress: None,
+            was_conflicted: false,
+            conflict_scroll: UniformListScrollHandle::new(),
+            remote: Remote {
+                pull_asks: settings.pull_asks,
+                ..Default::default()
+            },
             busy: false,
             error: None,
             note: None,
@@ -244,7 +294,7 @@ impl Tab {
             return Place::default();
         };
         let offset = self.scroll.0.borrow().base_handle.offset();
-        let top = (-f32::from(offset.y) / jg_app::tokens::chrome::ROW_H).max(0.0) as usize;
+        let top = (-f32::from(offset.y) / self.row_h).max(0.0) as usize;
         Place {
             selected: self
                 .selected
@@ -531,7 +581,15 @@ impl Tab {
                     }
                     self.stashes = stashes;
                 }
-                Reply::Status(status) => self.status_read(status),
+                Reply::Status(status) => {
+                    self.conflicts.reconcile(&status);
+                    self.status_read(status);
+                }
+                Reply::InProgress(state) => self.in_progress = state.map(|s| *s),
+                Reply::Conflict { path, file } => self.conflicts.loaded(&path, file.map(|f| *f)),
+                Reply::SubmoduleConflict { path, conflict } => {
+                    self.conflicts.loaded_submodule(&path, conflict)
+                }
                 Reply::WorkPatch {
                     path,
                     staged,
@@ -541,7 +599,24 @@ impl Tab {
                 Reply::Done(note) => {
                     self.done(None, cx);
                     self.note = Some(note.into());
+                    self.send_queued(cx);
                 }
+                Reply::PushRejected { remote, branch } => {
+                    self.remote.rejected = Some((remote, branch));
+                }
+                Reply::Diverged {
+                    remote,
+                    branch,
+                    onto,
+                    ahead,
+                    behind,
+                } => self.diverged(Diverged {
+                    remote,
+                    branch,
+                    onto,
+                    ahead,
+                    behind,
+                }),
                 Reply::Failed(message) => {
                     self.busy = false;
                     self.committing = false;
@@ -556,6 +631,7 @@ impl Tab {
                 _ => {}
             }
         }
+        self.follow_the_conflicts();
         cx.notify();
     }
 
@@ -575,7 +651,8 @@ impl Tab {
         let top = restore.and_then(|p| p.top).and_then(row_of);
 
         self.search.run(&loaded.commits);
-        self.watch(&loaded);
+        self.watch(&loaded.path, &loaded.git_dir);
+        let first = !matches!(self.state, State::Open(_));
         self.state = State::Open(loaded);
 
         self.selected = None;
@@ -587,26 +664,91 @@ impl Tab {
         if let Some(top) = top {
             self.scroll.scroll_to_item(top, ScrollStrategy::Top);
         }
+        if first {
+            self.fetch_if_stale(cx);
+        }
     }
 
     /// Watch the repository for changes made outside the app — an editor
     /// saving, a commit in a terminal — and read it again when they happen.
-    fn watch(&mut self, loaded: &Loaded) {
-        if !self.watch_files || self.watching.as_deref() == Some(loaded.path.as_path()) {
+    fn watch(&mut self, path: &Path, git_dir: &Path) {
+        if !self.watch_files || self.watching.as_deref() == Some(path) {
             return;
         }
         // The tab's own sender: a file changing in a background repository
         // has to reach the worker that holds it. The reply wakes the window.
         let sender = self.worker.sender();
-        let started = Watch::spawn(&loaded.path, &loaded.git_dir, move |change| {
+        let started = Watch::spawn(path, git_dir, move |change| {
             let _ = sender.send(Request::Status);
             if change == Change::Refs {
                 let _ = sender.send(Request::Reload);
             }
         });
-        if let Ok(watch) = started {
-            self.watch = Some(watch);
-            self.watching = Some(loaded.path.clone());
+        match started {
+            Ok(watch) => {
+                self.watch = Some(watch);
+                self.watching = Some(path.to_path_buf());
+                self.watch_error = None;
+            }
+            // Refresh still works: said on the Settings screen, not as an error.
+            Err(why) => {
+                self.watch = None;
+                self.watching = None;
+                self.watch_error = Some(why);
+            }
         }
+    }
+
+    /// The settings changed from `old` to `new`: put what this tab reads with
+    /// in force, and read again where that changes what is read.
+    pub fn apply_settings(&mut self, old: &Settings, new: &Settings, cx: &mut Context<Self>) {
+        if new.options != old.options {
+            self.worker.send(Request::Options(new.options));
+        }
+        if new.history_limit != old.history_limit {
+            self.worker.send(Request::HistoryLimit(new.history_limit));
+        }
+        if new.options != old.options || new.history_limit != old.history_limit {
+            if new.options.diff_context != old.options.diff_context {
+                // A diff already read was taken with the old context.
+                self.detail.forget_diffs();
+                if let Some(file) = self.detail.file.clone() {
+                    self.select_file(file, cx);
+                }
+            }
+            self.reload();
+        }
+        self.wrap = new.diff_wrap;
+        self.detail_side = new.detail_side;
+        self.remote.pull_asks = new.pull_asks;
+        self.initial_branch = new.initial_branch.clone();
+        self.row_h = new.density.row_height();
+        self.conflicts.opens = new.conflict_view;
+        if self.conflicts.context != new.conflict_context {
+            self.conflicts.context = new.conflict_context;
+            self.conflicts.rebuild();
+        }
+        if new.watch_files != old.watch_files {
+            self.watch_files = new.watch_files;
+            if new.watch_files {
+                if let Some((path, git_dir)) =
+                    self.loaded().map(|l| (l.path.clone(), l.git_dir.clone()))
+                {
+                    self.watch(&path, &git_dir);
+                }
+            } else {
+                self.watch = None;
+                self.watching = None;
+                self.watch_error = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Put the cursor in the history's search box, as Ctrl+F does.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_view(crate::work::View::History, cx);
+        let input = self.search_input(window, cx);
+        input.update(cx, |i, cx| i.focus(window, cx));
     }
 }

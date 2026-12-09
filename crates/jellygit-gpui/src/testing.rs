@@ -39,6 +39,9 @@ pub fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>,
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::history::bind_keys(cx);
+        crate::palette::bind_keys(cx);
+        crate::changes::bind_keys(cx);
+        crate::app::bind_keys(cx);
         crate::theme::apply(Theme::Dark, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -130,6 +133,67 @@ pub fn with_changes(name: &str) -> PathBuf {
     dir
 }
 
+/// A bare repository standing in for a server, and a clone of it with one
+/// commit pushed: `(clone, server)`.
+pub fn with_remote(name: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (server, clone) = (root.join("server.git"), root.join("clone"));
+    run_git(&root, &["init", "-q", "--bare", "-b", "main", "server.git"]);
+    run_git(&root, &["clone", "-q", "server.git", "clone"]);
+    std::fs::write(clone.join("a.txt"), "one\n").unwrap();
+    run_git(&clone, &["add", "."]);
+    run_git(&clone, &["commit", "-q", "-m", "first"]);
+    run_git(&clone, &["push", "-q", "-u", "origin", "main"]);
+    (clone, server)
+}
+
+/// Commit `file` in `dir` with `message`.
+pub fn commit_file(dir: &Path, file: &str, message: &str) {
+    std::fs::write(dir.join(file), format!("{message}\n")).unwrap();
+    run_git(dir, &["add", "."]);
+    run_git(dir, &["commit", "-q", "-m", message]);
+}
+
+/// Someone else pushes `message` to `server`, from a clone of their own.
+pub fn pushed_elsewhere(server: &Path, message: &str) {
+    let other = server.with_file_name(format!("other-{}", message.replace(' ', "-")));
+    let _ = std::fs::remove_dir_all(&other);
+    run_git(
+        server.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            server.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    commit_file(&other, "b.txt", message);
+    run_git(&other, &["push", "-q", "origin", "main"]);
+}
+
+/// A repository stopped mid-merge: `main` and `other` both changed the one
+/// line of `a.txt`, and `main` is merging `other`.
+pub fn with_a_conflict(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    run_git(&dir, &["init", "-q", "-b", "main"]);
+    commit_file(&dir, "a.txt", "base");
+    run_git(&dir, &["checkout", "-q", "-b", "other"]);
+    commit_file(&dir, "a.txt", "theirs");
+    run_git(&dir, &["checkout", "-q", "main"]);
+    commit_file(&dir, "a.txt", "ours");
+    // Exits non-zero on a conflict, which is the point.
+    let _ = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(["merge", "-q", "other"])
+        .output();
+    dir
+}
+
 /// Run git in `dir` as a test user, and return what it printed.
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
@@ -166,8 +230,13 @@ pub fn opened_at(
 ) -> (WindowHandle<Root>, Entity<JellyApp>, Entity<Tab>) {
     let (window, app) = launch(cx, startup(Some(path), Session::default()));
     let tab = front(&app, cx);
+    // Open, and done with the fetch a repository not fetched for a while
+    // makes as it opens: a write sent meanwhile would be held off.
     until(cx, "the history is read", |cx| {
-        cx.read(|cx| matches!(tab.read(cx).state, State::Open(_)))
+        cx.read(|cx| {
+            let t = tab.read(cx);
+            matches!(t.state, State::Open(_)) && !t.busy
+        })
     });
     (window, app, tab)
 }

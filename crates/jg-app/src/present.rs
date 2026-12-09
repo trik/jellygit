@@ -2,6 +2,8 @@
 //! which colour an author is. Shared by both front ends, so a commit reads the
 //! same in either.
 
+use std::path::PathBuf;
+
 use jg_git::ObjectId;
 
 /// `YYYY-MM-DD HH:MM`, in UTC.
@@ -93,4 +95,36 @@ pub fn author_lane(name: &str) -> u16 {
         h = h.wrapping_mul(31).wrapping_add(byte as u32);
     }
     (h % 8) as u16
+}
+
+/// `31900` as `31,900`. The design system shows the count grouped, and a clone
+/// deals in numbers long enough for that to be the difference between reading
+/// it and counting digits.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Expand a leading `~`, which is the shell's job and not the file dialog's —
+/// but the path box is typed into, and `~/code/thing` is what people type.
+pub fn expand(path: &str) -> PathBuf {
+    under(path, std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// `expand`, with the home directory passed in rather than read, so that it can
+/// be tested without setting an environment variable the whole test binary
+/// shares.
+pub fn under(path: &str, home: Option<PathBuf>) -> PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
 }

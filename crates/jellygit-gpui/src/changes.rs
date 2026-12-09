@@ -28,6 +28,17 @@ use crate::theme::{ActivePalette as _, CODE_FONT, Palette};
 use crate::ui::{self, Title};
 use crate::work::{ListRow, WorkDiff, hunk_of};
 
+actions!(changes, [CommitNow]);
+
+/// Ctrl+Enter, while the Changes screen has focus.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        primary!("enter"),
+        CommitNow,
+        Some("Changes"),
+    )]);
+}
+
 const ROW_H: f32 = 26.0;
 /// The working-tree column, at the design system's width.
 const COLUMN_W: f32 = 340.0;
@@ -52,7 +63,7 @@ impl Tab {
                         .child(self.commit_box(window, cx)),
                 ),
             );
-        h_resizable("changes")
+        let screen = h_resizable("changes")
             .child(resizable_panel().size(px(COLUMN_W)).child(column))
             .child(
                 resizable_panel().child(
@@ -61,7 +72,14 @@ impl Tab {
                         .pl(px(space::SP_4))
                         .child(self.work_diff(cx)),
                 ),
-            )
+            );
+        // Ctrl+Enter commits from anywhere on the screen, the message box
+        // included — which is where it is usually pressed.
+        div()
+            .size_full()
+            .key_context("Changes")
+            .on_action(cx.listener(|tab, _: &CommitNow, _, cx| tab.commit(cx)))
+            .child(screen)
             .into_any_element()
     }
 
@@ -627,15 +645,7 @@ impl Tab {
         let p = *cx.palette();
         let paths = self.work.state.pending_discard.clone()?;
         let more = paths.len().saturating_sub(LISTED);
-        let card = v_flex()
-            .w(px(440.))
-            .gap(px(space::SP_5))
-            .child(
-                div()
-                    .text_size(px(text::FS_15))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Discard changes?"),
-            )
+        let card = ui::card("Discard changes?")
             .child(
                 div()
                     .text_size(px(text::FS_12))
@@ -672,24 +682,15 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_discard(true, cx))),
                     ),
             );
-        Some(dialog(card, &p))
+        Some(ui::modal(card, cx))
     }
 
     /// The stash dialog, while it is open.
     pub fn stash_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = *cx.palette();
         let stashing = self.work.stashing.as_ref()?;
         let message = stashing.message.clone()?;
         let (untracked, staged) = (stashing.untracked, stashing.staged);
-        let card = v_flex()
-            .w(px(440.))
-            .gap(px(space::SP_5))
-            .child(
-                div()
-                    .text_size(px(text::FS_15))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Stash changes"),
-            )
+        let card = ui::card("Stash changes")
             .child(
                 div()
                     .id("stash-message")
@@ -735,31 +736,8 @@ impl Tab {
                             .on_click(cx.listener(|t, _, _, cx| t.answer_stash(true, cx))),
                     ),
             );
-        Some(dialog(card, &p))
+        Some(ui::modal(card, cx))
     }
-}
-
-/// A card over a dimmed screen.
-fn dialog(card: Div, p: &Palette) -> AnyElement {
-    deferred(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(p.bg_sunken.opacity(0.6))
-            .child(
-                card.p(px(space::SP_7))
-                    .bg(p.bg_raised)
-                    .border_1()
-                    .border_color(p.border_default)
-                    .rounded(px(f32::from(radius::LG)))
-                    .shadow_lg(),
-            ),
-    )
-    .with_priority(2)
-    .into_any_element()
 }
 
 fn side_key(side: Side) -> &'static str {

@@ -30,7 +30,9 @@ use crate::watch::{Change, Watch};
 use crate::welcome;
 use crate::widgets;
 use crate::worker::{Loaded, Reply, Request, Worker, Write};
+use jg_app::actions::CommitAction;
 use jg_app::present::{format_age, format_date, now, short_hash};
+use jg_app::remote::{Diverged, STALE_AFTER, acting_on};
 
 /// Which screen the main area is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,33 +74,10 @@ fn follow(view: View, conflicted: bool, was_conflicted: bool, stopped: bool) -> 
     None
 }
 
-/// Which remote the fetch, pull and push buttons act on.
-///
-/// The user's own choice while it still exists, and otherwise what git would
-/// have picked. Resolving it every frame rather than validating the choice when
-/// the repository changes means opening another repository, or dropping a
-/// remote in a terminal, needs no invalidation to stay honest — the stale name
-/// simply stops matching and the default answers instead.
-fn acting_on<'a>(
-    remotes: &'a [String],
-    default: Option<&'a str>,
-    chosen: Option<&'a str>,
-) -> Option<&'a str> {
-    let known = |name: Option<&'a str>| name.filter(|n| remotes.iter().any(|r| r == n));
-
-    known(chosen)
-        .or_else(|| known(default))
-        .or_else(|| remotes.first().map(String::as_str))
-}
-
 /// The changed-file list beside a commit's diff, matching the height the
 /// design system gives a file row.
 const FILE_LIST_W: f32 = 260.0;
 const FILE_ROW_H: f32 = 22.0;
-
-/// How long since the last fetch before a tab brought to the front fetches
-/// again on its own.
-const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// What is being done to a remote, and what has been typed about it so far.
 ///
@@ -143,46 +122,6 @@ impl RemoteEdit {
         RemoteEdit::Remove {
             remote: remote.to_owned(),
         }
-    }
-}
-
-/// A pull that found both sides had moved, waiting on the user to say how to
-/// reconcile them.
-///
-/// Nothing has been written at this point beyond the fetch, so dismissing this
-/// is a complete answer: the repository is exactly as it was.
-struct Diverged {
-    remote: String,
-    branch: String,
-    onto: ObjectId,
-    ahead: usize,
-    behind: usize,
-}
-
-impl Diverged {
-    /// What `onto` is called, for the buttons and the status bar.
-    fn upstream(&self) -> String {
-        format!("{}/{}", self.remote, self.branch)
-    }
-
-    /// The sentence the dialog leads with. In commits rather than numbers,
-    /// because "1 commits" is the sort of thing that makes a tool look unfinished.
-    fn summary(&self) -> String {
-        let commits = |n: usize| {
-            if n == 1 {
-                "1 commit".to_owned()
-            } else {
-                format!("{n} commits")
-            }
-        };
-
-        format!(
-            "{} has {} that {} does not, and is missing {} from it.",
-            self.branch,
-            commits(self.ahead),
-            self.upstream(),
-            commits(self.behind),
-        )
     }
 }
 
@@ -3881,18 +3820,7 @@ impl App {
             .as_ref()
             .is_some_and(|(generation, head, _)| (*generation, *head) == key);
         if !fresh {
-            let parents: HashMap<ObjectId, &[ObjectId]> = repo
-                .commits
-                .iter()
-                .map(|c| (c.id, c.parents.as_slice()))
-                .collect();
-            let mut line = HashSet::new();
-            let mut todo: Vec<ObjectId> = repo.head.target.into_iter().collect();
-            while let Some(at) = todo.pop() {
-                if line.insert(at) {
-                    todo.extend(parents.get(&at).copied().unwrap_or_default());
-                }
-            }
+            let line = jg_app::actions::head_line(&repo.commits, repo.head.target);
             self.tab_mut().head_line = Some((key.0, key.1, line));
         }
         self.tab()
@@ -5390,89 +5318,6 @@ struct NamingBranch {
     from: String,
 }
 
-/// What can be done to a commit: the detail pane's buttons, and the menu on
-/// a history row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommitAction {
-    Checkout,
-    Revert,
-    CherryPick,
-    Branch,
-    Reword,
-    Tag,
-    Reset,
-    Rebase,
-    CopyHash,
-}
-
-impl CommitAction {
-    /// As the design system's `HistoryScreen` lays them out: the three that
-    /// write, then the ones that ask first, and **Copy hash** on its own.
-    ///
-    /// Revert and cherry-pick are not asked about. Both only ever *add* a
-    /// commit, so the way out of a mistaken one is another click; reset and
-    /// tag are the ones that need a word first, and they have a dialog.
-    const ALL: [CommitAction; 9] = [
-        CommitAction::Checkout,
-        CommitAction::Revert,
-        CommitAction::CherryPick,
-        CommitAction::Branch,
-        CommitAction::Reword,
-        CommitAction::Tag,
-        CommitAction::Reset,
-        CommitAction::Rebase,
-        CommitAction::CopyHash,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            CommitAction::Checkout => "Check out",
-            CommitAction::Revert => "Revert",
-            CommitAction::CherryPick => "Cherry-pick",
-            CommitAction::Branch => "New branch…",
-            CommitAction::Reword => "Edit message…",
-            CommitAction::Tag => "Tag…",
-            CommitAction::Reset => "Reset…",
-            CommitAction::Rebase => "Rebase onto…",
-            CommitAction::CopyHash => "Copy hash",
-        }
-    }
-
-    /// What it does, for its tooltip. `on_branch` is whether the commit is on
-    /// the checked-out branch, the only place a message can be edited.
-    fn hint(self, on_branch: bool) -> &'static str {
-        match self {
-            CommitAction::Checkout => {
-                "Check this commit out. HEAD detaches, so anything committed \
-                 afterwards sits on no branch until one is made for it."
-            }
-            CommitAction::Revert => "Undo this commit with a new one, leaving it in the history",
-            CommitAction::CherryPick => {
-                "Apply what this commit changed on top of the current branch"
-            }
-            CommitAction::Branch => "Start a branch at this commit",
-            CommitAction::Reword if on_branch => "Give this commit a new message",
-            CommitAction::Reword => {
-                "Only a commit on the checked-out branch can be given a new message"
-            }
-            CommitAction::Tag => "Give this commit a name",
-            CommitAction::Reset => "Move the current branch back to this commit",
-            CommitAction::Rebase => "Replay the current branch's own commits on top of this one",
-            CommitAction::CopyHash => "Copy the whole hash",
-        }
-    }
-
-    /// Whether it can be done now. Copying is not a write, so a write under
-    /// way does not hold it up.
-    fn enabled(self, ready: bool, on_branch: bool) -> bool {
-        match self {
-            CommitAction::CopyHash => true,
-            CommitAction::Reword => ready && on_branch,
-            _ => ready,
-        }
-    }
-}
-
 /// The menu on a history row: what the detail pane's buttons offer, without
 /// having to open the commit first.
 fn commit_menu(ui: &mut egui::Ui, busy: bool, on_branch: bool) -> Option<CommitAction> {
@@ -5757,10 +5602,7 @@ fn welcoming(view: View, open: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DETAIL_W, Diverged, View, acting_on, beside, follow, format_age, format_date, reselect,
-        welcoming,
-    };
+    use super::{DETAIL_W, View, beside, follow, format_age, format_date, reselect, welcoming};
     use jg_git::{Commit, ObjectId};
 
     /// The commit detail's file list stands beside its diff only where both
@@ -5801,44 +5643,6 @@ mod tests {
     }
 
     /// The names a repository with somewhere to push has.
-    fn remotes() -> Vec<String> {
-        ["origin", "fork"].iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn nothing_is_acted_on_without_a_remote() {
-        assert_eq!(acting_on(&[], None, None), None);
-        assert_eq!(acting_on(&[], Some("origin"), Some("fork")), None);
-    }
-
-    #[test]
-    fn the_default_is_used_until_the_user_picks() {
-        assert_eq!(acting_on(&remotes(), Some("fork"), None), Some("fork"));
-    }
-
-    #[test]
-    fn a_choice_beats_the_default() {
-        assert_eq!(
-            acting_on(&remotes(), Some("origin"), Some("fork")),
-            Some("fork")
-        );
-    }
-
-    #[test]
-    fn a_remote_that_has_gone_falls_back_rather_than_acting_on_a_name_that_is_not_there() {
-        // Opening another repository leaves the old choice behind, and a
-        // remote can be dropped in a terminal while the window is open.
-        assert_eq!(
-            acting_on(&remotes(), Some("origin"), Some("elsewhere")),
-            Some("origin")
-        );
-        assert_eq!(
-            acting_on(&remotes(), Some("elsewhere"), Some("gone")),
-            Some("origin"),
-            "with neither name still configured, the first remote is all that is left"
-        );
-    }
-
     #[test]
     fn conflicts_appearing_opens_the_screen_whatever_was_on_it() {
         for from in [View::History, View::Changes] {
@@ -5866,28 +5670,6 @@ mod tests {
         // Every conflict answered, nothing continued yet: the Continue button
         // is on the screen this would have closed.
         assert_eq!(follow(View::Conflicts, false, true, true), None);
-    }
-
-    fn diverged(ahead: usize, behind: usize) -> Diverged {
-        Diverged {
-            remote: "origin".into(),
-            branch: "main".into(),
-            onto: super::ObjectId::from_bytes_or_panic(&[1; 20]),
-            ahead,
-            behind,
-        }
-    }
-
-    #[test]
-    fn a_divergence_is_described_in_commits_not_bare_numbers() {
-        assert_eq!(
-            diverged(1, 1).summary(),
-            "main has 1 commit that origin/main does not, and is missing 1 commit from it."
-        );
-        assert_eq!(
-            diverged(2, 3).summary(),
-            "main has 2 commits that origin/main does not, and is missing 3 commits from it."
-        );
     }
 
     const MINUTE: i64 = 60;

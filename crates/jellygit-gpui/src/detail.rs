@@ -29,19 +29,34 @@ impl Tab {
         let stash = self
             .shown_stash
             .and_then(|id| self.stashes.iter().find(|s| s.id == Some(id)).cloned());
-        let (title, header) = match (
+        let (title, header, buttons) = match (
             &stash,
             self.selected
                 .and_then(|i| self.loaded()?.commits.get(i).cloned()),
         ) {
-            (Some(stash), _) => ("Stash", self.stash_header(stash, cx)),
-            (None, Some(commit)) => ("Commit", self.commit_header(&commit, cx)),
+            (Some(stash), _) => (
+                "Stash",
+                self.stash_header(stash, cx),
+                self.stash_buttons(stash, cx),
+            ),
+            (None, Some(commit)) => (
+                "Commit",
+                self.commit_header(&commit, cx),
+                self.commit_buttons(commit.id, cx),
+            ),
             (None, None) => return div().into_any_element(),
         };
 
         let body = v_flex()
             .size_full()
             .child(header)
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(space::SP_6))
+                    .pb(px(space::SP_5))
+                    .child(buttons),
+            )
             .child(div().h(px(1.)).flex_none().bg(p.border_subtle))
             .child(
                 div().flex_1().min_h_0().child(

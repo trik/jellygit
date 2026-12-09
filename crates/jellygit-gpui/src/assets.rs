@@ -87,6 +87,11 @@ glyphs! {
 }
 
 impl Icon {
+    /// The glyph as gpui-kit's components take one, for a button.
+    pub fn kit(self) -> gpui_kit::component::Icon {
+        gpui_kit::component::Icon::empty().path(format!("jellygit/{}", self.file()))
+    }
+
     /// The glyph at `size`, in `color`.
     pub fn el(self, size: f32, color: Hsla) -> AnyElement {
         svg()

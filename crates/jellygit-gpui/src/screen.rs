@@ -1,6 +1,7 @@
 //! A tab's screen: the toolbar over the sidebar, history and commit, and the
 //! status bar under them.
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
@@ -9,6 +10,7 @@ use gpui_kit::*;
 use jg_app::settings::DetailSide;
 use jg_app::tokens::{chrome, radius, space, text};
 
+use crate::app::AppScreen;
 use crate::assets::Icon;
 use crate::tab::{Event, State, Tab};
 use crate::theme::{ActivePalette as _, CODE_FONT};
@@ -38,11 +40,12 @@ impl Render for Tab {
                         .child(self.nav(cx))
                         .child(div().flex_1().min_h_0().child(self.sidebar(cx))),
                 );
-                if self.view == View::Changes {
-                    let screen = div()
-                        .size_full()
-                        .p(px(space::SP_4))
-                        .child(self.changes_screen(window, cx));
+                if matches!(self.view, View::Changes | View::Conflicts) {
+                    let inner = match self.view {
+                        View::Changes => self.changes_screen(window, cx),
+                        _ => self.conflicts_screen(cx),
+                    };
+                    let screen = div().size_full().p(px(space::SP_4)).child(inner);
                     return self.frame(
                         // Its own id: the sizes a group remembers are per id,
                         // and History's three panes are not these two.
@@ -86,10 +89,7 @@ impl Render for Tab {
                 }
             }
             State::Opening => note("Reading the history…", p.fg_muted),
-            State::NotARepository(at) => note(
-                format!("There is no repository at {}.", at.display()),
-                p.fg_secondary,
-            ),
+            State::NotARepository(_) => self.offer_to_init(cx),
             State::Failed(message) => note(message.to_string(), p.danger),
             State::Empty => div().into_any_element(),
         };
@@ -125,8 +125,13 @@ impl Tab {
                         })),
                 )
         });
-        let discard = self.discard_dialog(cx);
-        let stash = self.stash_dialog(cx);
+        let dialogs = [
+            self.discard_dialog(cx),
+            self.stash_dialog(cx),
+            self.rejected_dialog(cx),
+            self.diverged_dialog(cx),
+        ];
+        let actions = self.action_dialogs(cx);
         v_flex()
             .size_full()
             .relative()
@@ -134,8 +139,8 @@ impl Tab {
             .children(error)
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))
-            .children(discard)
-            .children(stash)
+            .children(dialogs.into_iter().flatten())
+            .children(actions)
     }
 
     /// Where the tab is: its history, or its working tree.
@@ -185,6 +190,21 @@ impl Tab {
                     )
                 })
         };
+        let conflicted = self
+            .work
+            .status
+            .as_ref()
+            .map_or(0, |s| s.conflicts().count());
+        let conflicts = self.stopped().then(|| {
+            item(
+                "nav-conflicts",
+                Icon::Merge,
+                "Conflicts",
+                View::Conflicts,
+                conflicted,
+                cx,
+            )
+        });
         v_flex()
             .flex_none()
             .gap(px(space::SP_1))
@@ -202,6 +222,22 @@ impl Tab {
                 "Changes",
                 View::Changes,
                 changed,
+                cx,
+            ))
+            // Only while there is something on it.
+            .children(conflicts)
+            .child(app_item(
+                "nav-clone",
+                Icon::Cloud,
+                "Clone",
+                AppScreen::Clone,
+                cx,
+            ))
+            .child(app_item(
+                "nav-settings",
+                Icon::Settings,
+                "Settings",
+                AppScreen::Settings,
                 cx,
             ))
     }
@@ -304,11 +340,7 @@ impl Tab {
                             )
                         }),
                 )
-                .child(
-                    ui::icon_button("refresh", Icon::Refresh, cx)
-                        .test_support()
-                        .on_click(cx.listener(|tab, _, _, _| tab.reload())),
-                )
+                .child(self.remote_buttons(cx))
             })
             .child(
                 div()
@@ -350,6 +382,11 @@ impl Tab {
             .into();
         let busy = self.busy;
         let note = self.note.clone();
+        let conflicted = self
+            .work
+            .status
+            .as_ref()
+            .map_or(0, |s| s.conflicts().count());
         h_flex()
             .h(px(chrome::STATUSBAR_H))
             .flex_none()
@@ -362,12 +399,106 @@ impl Tab {
             .gap(px(space::SP_6))
             .child(div().font_family(CODE_FONT).child(summary))
             .child(div().child(work))
+            .when(conflicted > 0, |b| {
+                b.child(
+                    div()
+                        .text_color(p.danger)
+                        .child(SharedString::from(format!("{conflicted} conflicted"))),
+                )
+            })
             .child(div().flex_1())
             .when(busy, |b| {
                 b.child(div().text_color(p.accent).child("working…"))
             })
             .when(!busy, |b| b.children(note))
     }
+}
+
+impl Tab {
+    /// A folder with no repository in it: make one there, or open another.
+    fn offer_to_init(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        let State::NotARepository(at) = &self.state else {
+            return div().into_any_element();
+        };
+        let at = at.clone();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(space::SP_4))
+            .child(
+                div()
+                    .text_size(px(text::FS_15))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("No repository here"),
+            )
+            .child(
+                div()
+                    .font_family(CODE_FONT)
+                    .text_size(px(text::FS_12))
+                    .text_color(p.fg_secondary)
+                    .child(SharedString::from(at.display().to_string())),
+            )
+            .child(
+                div()
+                    .text_size(px(text::FS_12))
+                    .text_color(p.fg_muted)
+                    .child("Creating one adds a .git directory. Nothing already in the folder is touched or committed."),
+            )
+            .child(
+                h_flex()
+                    .gap(px(space::SP_4))
+                    .child(
+                        Button::new("init")
+                            .primary()
+                            .icon(Icon::Plus.kit())
+                            .label("Create a repository here")
+                            .on_click(cx.listener(move |t, _, _, cx| t.init(at.clone(), cx))),
+                    )
+                    .child(
+                        Button::new("open-other")
+                            .outline()
+                            .icon(Icon::Folder.kit())
+                            .label("Open another…")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::OpenAnother))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Make a repository at `path` and open it. Its first branch is the
+    /// setting, or git's own default where the setting is blank.
+    fn init(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let branch = Some(self.initial_branch.trim().to_owned()).filter(|b| !b.is_empty());
+        self.state = State::Opening;
+        self.worker
+            .send(jg_app::worker::Request::Init { path, branch });
+        cx.notify();
+    }
+}
+
+/// A nav entry for one of the app's own screens, which the app puts up.
+fn app_item(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    screen: AppScreen,
+    cx: &mut Context<Tab>,
+) -> impl IntoElement {
+    let p = *cx.palette();
+    h_flex()
+        .id(id)
+        .test_support()
+        .h(px(28.))
+        .px(px(space::SP_5))
+        .gap(px(space::SP_4))
+        .rounded(px(f32::from(radius::SM)))
+        .text_color(p.fg_secondary)
+        .hover(|r| r.bg(p.bg_hover))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Event::Show(screen))))
+        .child(icon.el(14., p.fg_muted))
+        .child(label)
 }
 
 fn note(message: impl Into<SharedString>, color: Hsla) -> AnyElement {

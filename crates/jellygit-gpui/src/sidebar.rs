@@ -5,6 +5,8 @@
 //! What is folded is the app's setting, shared with the egui app's sidebar,
 //! so a section folded once stays folded.
 
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +18,7 @@ use jg_git::{ObjectId, RefKind};
 use crate::assets::Icon;
 use crate::tab::Tab;
 use crate::theme::{ActivePalette as _, CODE_FONT};
+use crate::ui;
 
 const ROW_H: f32 = 26.0;
 /// How far each folder level is indented.
@@ -36,6 +39,7 @@ pub enum Fold {
 struct Leaf {
     full: String,
     short: String,
+    kind: RefKind,
     target: ObjectId,
 }
 
@@ -62,6 +66,7 @@ impl Tab {
                     let leaf = Leaf {
                         full: r.full_name(),
                         short: r.name.clone(),
+                        kind: r.kind,
                         target: r.target,
                     };
                     (r.name[strip.len()..].to_owned(), leaf)
@@ -70,61 +75,101 @@ impl Tab {
         };
 
         let local = leaves(RefKind::LocalBranch, "");
-        let mut sections = vec![self.section(
-            Fold::Section(Section::Branches),
-            "branches",
-            "Branches",
-            Icon::Branch,
-            local.len(),
-            None,
-            self.ref_tree("branches", local, head.as_deref(), cx),
-            cx,
-        )];
+        let new_branch = ui::icon_button("new-branch", Icon::Plus, cx)
+            .test_support()
+            .tooltip(|w, cx| Tooltip::new("New branch").build(w, cx))
+            .on_click(cx.listener(|tab, _, window, cx| {
+                cx.stop_propagation();
+                tab.name_branch_here(window, cx);
+            }))
+            .into_any_element();
+        let branches = self.ref_tree("branches", local.clone(), head.as_deref(), cx);
+        let mut sections = vec![
+            self.section(
+                Fold::Section(Section::Branches),
+                "branches",
+                "Branches",
+                Icon::Branch,
+                local.len(),
+                None,
+                Some(new_branch),
+                branches,
+                cx,
+            )
+            .into_any_element(),
+        ];
         for remote in &remotes {
             let theirs = leaves(RefKind::RemoteBranch, &format!("{remote}/"));
             let all: Vec<String> = theirs.iter().map(|(_, l)| l.full.clone()).collect();
             let key = format!("remote/{remote}");
             let count = theirs.len();
             let tree = self.ref_tree(&key, theirs, None, cx);
-            sections.push(self.section(
+            let section = self.section(
                 Fold::Remote(remote.clone()),
                 &key,
                 remote,
                 Icon::Cloud,
                 count,
                 Some(all),
+                None,
                 tree,
                 cx,
-            ));
+            );
+            let (tab, name) = (cx.entity().downgrade(), remote.clone());
+            sections.push(
+                section
+                    .context_menu(move |menu, _, cx| match tab.upgrade() {
+                        Some(t) => t.update(cx, |t, cx| t.remote_menu(name.clone(), menu, cx)),
+                        None => menu,
+                    })
+                    .into_any_element(),
+            );
         }
+        sections.push(self.add_remote_row(cx));
         let tags = leaves(RefKind::Tag, "");
         if !tags.is_empty() {
             let all: Vec<String> = tags.iter().map(|(_, l)| l.full.clone()).collect();
             let count = tags.len();
             let tree = self.ref_tree("tags", tags, None, cx);
-            sections.push(self.section(
-                Fold::Section(Section::Tags),
-                "tags",
-                "Tags",
-                Icon::Tag,
-                count,
-                Some(all),
-                tree,
-                cx,
-            ));
+            sections.push(
+                self.section(
+                    Fold::Section(Section::Tags),
+                    "tags",
+                    "Tags",
+                    Icon::Tag,
+                    count,
+                    Some(all),
+                    None,
+                    tree,
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
         let stashes = self.stash_rows(cx);
         let count = self.stashes.len();
-        sections.push(self.section(
-            Fold::Section(Section::Stashes),
-            "stashes",
-            "Stashes",
-            Icon::Stash,
-            count,
-            None,
-            stashes,
-            cx,
-        ));
+        let stash = ui::icon_button("new-stash", Icon::Plus, cx)
+            .test_support()
+            .tooltip(|w, cx| Tooltip::new("Stash the working tree").build(w, cx))
+            .on_click(cx.listener(|tab, _, window, cx| {
+                cx.stop_propagation();
+                tab.open_stash_dialog(window, cx);
+            }))
+            .into_any_element();
+        sections.push(
+            self.section(
+                Fold::Section(Section::Stashes),
+                "stashes",
+                "Stashes",
+                Icon::Stash,
+                count,
+                None,
+                Some(stash),
+                stashes,
+                cx,
+            )
+            .into_any_element(),
+        );
 
         v_flex()
             .id("sidebar")
@@ -146,9 +191,10 @@ impl Tab {
         icon: Icon,
         count: usize,
         hides: Option<Vec<String>>,
+        action: Option<AnyElement>,
         body: Vec<AnyElement>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Div {
         let p = *cx.palette();
         let folded = self.is_folded(&fold);
         let eye = hides.filter(|all| !all.is_empty()).map(|all| {
@@ -188,6 +234,7 @@ impl Tab {
                             .flex_1()
                             .child(SharedString::from(title.to_uppercase())),
                     )
+                    .children(action)
                     .children(eye)
                     .child(
                         div()
@@ -207,7 +254,6 @@ impl Tab {
                     )
                 })
             })
-            .into_any_element()
     }
 
     /// The eye that hides `names` from the history, or shows them again. Open
@@ -358,6 +404,16 @@ impl Tab {
                             .on_click(
                                 cx.listener(move |tab, _, _, cx| tab.go_to_commit(target, cx)),
                             )
+                            .context_menu({
+                                let tab = cx.entity().downgrade();
+                                let (name, kind) = (item.short.clone(), item.kind);
+                                move |menu, _, cx| match tab.upgrade() {
+                                    Some(t) => t.update(cx, |t, cx| {
+                                        t.ref_menu(name.clone(), kind, target, menu, cx)
+                                    }),
+                                    None => menu,
+                                }
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -394,6 +450,14 @@ impl Tab {
                             tab.show_stash(id, cx);
                         }
                     }))
+                    .context_menu({
+                        let tab = cx.entity().downgrade();
+                        let index = stash.index;
+                        move |menu, _, cx| match tab.upgrade() {
+                            Some(t) => t.update(cx, |t, cx| t.stash_menu(index, menu, cx)),
+                            None => menu,
+                        }
+                    })
                     .child(
                         div()
                             .font_family(CODE_FONT)
@@ -410,5 +474,24 @@ impl Tab {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The row after the remotes that adds another.
+    fn add_remote_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        h_flex()
+            .id("add-remote")
+            .test_support()
+            .h(px(ROW_H))
+            .px(px(space::SP_5))
+            .gap(px(space::SP_3))
+            .rounded(px(f32::from(radius::SM)))
+            .text_size(px(text::FS_12))
+            .text_color(p.fg_secondary)
+            .hover(|r| r.bg(p.bg_hover).text_color(p.fg_primary))
+            .on_click(cx.listener(|tab, _, window, cx| tab.edit_remote("add", None, window, cx)))
+            .child(Icon::Plus.el(12.0, p.fg_muted))
+            .child("Add a remote…")
+            .into_any_element()
     }
 }

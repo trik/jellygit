@@ -12,6 +12,10 @@ use jg_app::session::{self, Place, Session};
 use jg_app::settings::Settings;
 use jg_app::tokens::{space, text};
 
+use crate::assets::Icon;
+use crate::clone::Cloning;
+use crate::palette::Palette;
+use crate::prefs::Prefs;
 use crate::tab::{self, State, Tab};
 use crate::theme::{ActivePalette as _, CODE_FONT, UI_FONT};
 
@@ -23,15 +27,45 @@ pub struct JellyApp {
     pub(crate) tabs: Vec<Entity<Tab>>,
     pub(crate) current: usize,
     pub(crate) settings: Settings,
-    recent: Recent,
+    pub(crate) recent: Recent,
     /// Where each repository was scrolled to and what was selected, as the
     /// session last recorded it. Not tracked here yet, but kept: the egui app
     /// shares the session file, and saving without them would lose its own.
     places: BTreeMap<PathBuf, Place>,
     /// Whether the session and the recent list are written to disk. Off in
     /// tests, which must not rewrite the user's own.
-    saves: bool,
-    _subscriptions: Vec<Subscription>,
+    pub(crate) saves: bool,
+    pub(crate) subscriptions: Vec<Subscription>,
+    /// Settings or Clone, in place of the tab's own screen; `None` is the tab.
+    pub(crate) screen: Option<AppScreen>,
+    pub(crate) prefs: Prefs,
+    pub(crate) cloning: Cloning,
+    /// A folder picked for the clone, put into its box on the next draw.
+    pub(crate) pending_into: Option<String>,
+    pub(crate) palette: Palette,
+}
+
+/// A screen that belongs to the app rather than to a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppScreen {
+    Settings,
+    Clone,
+}
+
+actions!(
+    app,
+    [OpenRepository, ShowPalette, NewTab, CloseTab, FindCommit]
+);
+
+/// The window-wide shortcuts.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(primary!("o"), OpenRepository, None),
+        KeyBinding::new(primary!("k"), ShowPalette, None),
+        KeyBinding::new(primary!("t"), NewTab, None),
+        KeyBinding::new(primary!("w"), CloseTab, None),
+        KeyBinding::new(primary!("f"), FindCommit, None),
+    ]);
 }
 
 /// What the app starts from. Read from disk by `main`, made up by tests.
@@ -74,7 +108,12 @@ impl JellyApp {
             recent,
             places: restored.places,
             saves,
-            _subscriptions: Vec::new(),
+            subscriptions: Vec::new(),
+            screen: None,
+            prefs: Prefs::default(),
+            cloning: Cloning::default(),
+            pending_into: None,
+            palette: Palette::default(),
         };
 
         for path in restored.paths {
@@ -108,14 +147,15 @@ impl JellyApp {
         let restore = path.as_ref().and_then(|p| self.places.get(p)).copied();
         let saves = self.saves;
         let tab = cx.new(|cx| Tab::new(path, restore, &settings, saves, cx));
-        self._subscriptions
+        self.subscriptions
             .push(cx.observe(&tab, |_, _, cx| cx.notify()));
-        self._subscriptions
+        self.subscriptions
             .push(cx.subscribe(&tab, |app, tab, event, cx| match event {
                 tab::Event::Opened(path) => app.opened(&tab, path.clone(), cx),
                 tab::Event::OpenAnother => app.pick_folder(cx),
                 tab::Event::ToggleTheme => app.toggle_theme(cx),
                 tab::Event::Folded(collapsed) => app.folded(collapsed.clone(), cx),
+                tab::Event::Show(screen) => app.show(Some(*screen), cx),
             }));
         self.tabs.push(tab);
         self.current = self.tabs.len() - 1;
@@ -166,9 +206,21 @@ impl JellyApp {
         cx.notify();
     }
 
+    /// Put an app screen in front, or with `None`, the tab's own again.
+    pub fn show(&mut self, screen: Option<AppScreen>, cx: &mut Context<Self>) {
+        self.screen = screen;
+        cx.notify();
+    }
+
     fn focus(&mut self, at: usize, cx: &mut Context<Self>) {
+        // A tab clicked is a tab wanted, whatever screen was up.
+        self.screen = None;
         if at < self.tabs.len() && at != self.current {
             self.current = at;
+            self.tabs[at].update(cx, |tab, cx| {
+                tab.remote.fetch_due = true;
+                tab.fetch_if_stale(cx);
+            });
             self.save_session(None, cx);
             cx.notify();
         }
@@ -176,7 +228,7 @@ impl JellyApp {
 
     /// Close the tab at `at`, leaving an empty one if it was the last. Its
     /// worker ends with it: dropping the tab drops the only sender.
-    fn close(&mut self, at: usize, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, at: usize, cx: &mut Context<Self>) {
         if at >= self.tabs.len() {
             return;
         }
@@ -205,16 +257,12 @@ impl JellyApp {
         }
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.settings.theme = self.settings.theme.toggled();
-        if self.saves {
-            self.settings.save();
-        }
-        crate::theme::apply(self.settings.theme, cx);
-        cx.notify();
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let theme = self.settings.theme.toggled();
+        self.set(|s| s.theme = theme, cx);
     }
 
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -319,90 +367,154 @@ impl JellyApp {
             )
     }
 
-    /// The empty tab: open a folder, or one of the recent repositories.
+    /// The recent repositories, under a heading, each opening on a click.
+    pub(crate) fn recent_rows(
+        &mut self,
+        tip: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = *cx.palette();
+        let paths: Vec<PathBuf> = self.recent.paths().iter().take(8).cloned().collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let rows = paths.into_iter().enumerate().map(|(i, path)| {
+            let entry = jg_app::recent::describe(&path, home.as_deref());
+            let tooltip: SharedString = if tip.is_empty() {
+                path.display().to_string().into()
+            } else {
+                tip.into()
+            };
+            h_flex()
+                .id(("recent", i))
+                .test_support()
+                .h(px(30.))
+                .px(px(space::SP_5))
+                .gap(px(space::SP_4))
+                .rounded(px(f32::from(jg_app::tokens::radius::SM)))
+                .hover(|r| r.bg(p.bg_hover))
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.show(None, cx);
+                    app.open(path.clone(), cx);
+                }))
+                .child(Icon::Folder.el(14., p.fg_muted))
+                .child(
+                    div()
+                        .text_color(p.fg_primary)
+                        .child(SharedString::from(entry.name)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(text::FS_11))
+                        .font_family(CODE_FONT)
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(entry.parent)),
+                )
+        });
+        Some(
+            v_flex()
+                .gap(px(space::SP_2))
+                .pt(px(space::SP_5))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(px(text::FS_11))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg_muted)
+                        .child("RECENT"),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// The empty tab: open a repository already here, or clone one.
     fn welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
-        let recent = self
-            .recent
-            .paths()
-            .iter()
-            .take(8)
-            .enumerate()
-            .map(|(i, path)| {
-                let path = path.clone();
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                v_flex()
-                    .id(("recent", i))
-                    .px(px(space::SP_5))
-                    .py(px(space::SP_3))
-                    .rounded_md()
-                    .hover(|r| r.bg(p.bg_hover))
-                    .on_click(cx.listener(move |app, _, _, cx| app.open(path.clone(), cx)))
-                    .child(div().text_color(p.fg_primary).child(name))
-                    .child(
-                        div()
-                            .text_size(px(text::FS_11))
-                            .font_family(CODE_FONT)
-                            .text_color(p.fg_muted)
-                            .child(SharedString::from(
-                                self.recent.paths()[i].display().to_string(),
-                            )),
-                    )
-            });
+        let recent = self.recent_rows("", cx);
         div()
+            .id("welcome")
             .size_full()
+            .overflow_y_scroll()
             .flex()
-            .items_center()
             .justify_center()
+            .pt(px(space::SP_9))
             .child(
                 v_flex()
-                    .w(px(420.))
-                    .gap(px(space::SP_6))
+                    .w(px(520.))
+                    .gap(px(space::SP_5))
+                    .child(div().text_size(px(text::FS_11)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child("JELLYGIT"))
+                    .child(div().text_size(px(text::FS_24)).font_weight(FontWeight::SEMIBOLD).child("Nothing open."))
                     .child(
                         div()
-                            .text_size(px(text::FS_17))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No repository open"),
+                            .text_size(px(text::FS_13))
+                            .text_color(p.fg_secondary)
+                            .child("Open a repository that is already on this machine, or clone one that is not."),
                     )
                     .child(
-                        Button::new("open")
-                            .primary()
-                            .label("Open repository…")
-                            .on_click(cx.listener(|app, _, _, cx| app.pick_folder(cx))),
+                        h_flex()
+                            .gap(px(space::SP_4))
+                            .child(
+                                Button::new("open")
+                                    .primary()
+                                    .icon(Icon::Folder.kit())
+                                    .label("Open a repository…")
+                                    .tooltip("Open a repository  ·  Ctrl+O")
+                                    .on_click(cx.listener(|app, _, _, cx| app.pick_folder(cx))),
+                            )
+                            .child(
+                                Button::new("welcome-clone")
+                                    .outline()
+                                    .icon(Icon::Cloud.kit())
+                                    .label("Clone from a remote…")
+                                    .on_click(cx.listener(|app, _, _, cx| app.show(Some(AppScreen::Clone), cx))),
+                            ),
                     )
-                    .when(!self.recent.paths().is_empty(), |c| {
-                        c.child(
-                            div()
-                                .text_size(px(text::FS_11))
-                                .text_color(p.fg_muted)
-                                .child("RECENT"),
-                        )
-                        .child(v_flex().children(recent))
-                    }),
+                    .children(recent),
             )
             .into_any_element()
     }
 }
 
 impl Render for JellyApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *cx.palette();
         let tab = self.tabs[self.current].clone();
-        let screen = match tab.read(cx).state {
-            State::Empty => self.welcome(cx),
-            _ => tab.into_any_element(),
+        let screen = match (self.screen, &tab.read(cx).state) {
+            (Some(AppScreen::Settings), _) => self.settings_screen(window, cx),
+            (Some(AppScreen::Clone), _) => self.clone_screen(window, cx),
+            (None, State::Empty) => self.welcome(cx),
+            (None, _) => tab.clone().into_any_element(),
         };
+        let palette = self.palette_modal(cx);
         v_flex()
             .size_full()
+            .relative()
+            .on_action(cx.listener(|app, _: &OpenRepository, _, cx| app.pick_folder(cx)))
+            .on_action(cx.listener(|app, _: &NewTab, _, cx| app.pick_folder(cx)))
+            .on_action(cx.listener(|app, _: &CloseTab, _, cx| app.close(app.current, cx)))
+            .on_action(cx.listener(|app, _: &ShowPalette, window, cx| app.open_palette(window, cx)))
+            .on_action(cx.listener(move |app, _: &FindCommit, window, cx| {
+                app.show(None, cx);
+                tab.update(cx, |t, cx| t.focus_search(window, cx));
+            }))
             .bg(p.bg_app)
             .text_color(p.fg_primary)
             .font_family(UI_FONT)
             .text_size(px(text::FS_13))
             .child(self.tab_bar(cx))
             .child(div().flex_1().min_h_0().child(screen))
+            .children(palette)
     }
 }
 

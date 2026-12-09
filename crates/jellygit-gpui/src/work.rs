@@ -24,6 +24,7 @@ pub enum View {
     #[default]
     History,
     Changes,
+    Conflicts,
 }
 
 /// The selected file's diff, as the Changes screen shows it.

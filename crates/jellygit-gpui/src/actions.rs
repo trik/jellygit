@@ -1,0 +1,821 @@
+//! What can be done to a commit, a ref, a remote or a stash: the buttons and
+//! menus that offer it, and the dialogs that ask before it is done.
+//!
+//! The list of commit actions, their wording and when each is allowed are
+//! `jg_app::actions`, shared with the egui app.
+
+use std::collections::HashSet;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::*;
+use jg_app::actions::{CommitAction, head_line};
+use jg_app::present::short_hash;
+use jg_app::tokens::{space, text};
+use jg_app::worker::Write;
+use jg_git::{Integrate, ObjectId, RefKind, Reset, Stash};
+
+use crate::tab::Tab;
+use crate::theme::{ActivePalette as _, CODE_FONT};
+use crate::ui;
+
+/// Something a menu item does to the tab it was opened from.
+type TabAction = Box<dyn Fn(&mut Tab, &mut Window, &mut Context<Tab>)>;
+
+/// A remote being added or changed, and what has been typed about it.
+pub enum RemoteEdit {
+    Add {
+        name: Entity<InputState>,
+        url: Entity<InputState>,
+    },
+    Url {
+        remote: String,
+        url: Entity<InputState>,
+    },
+    Rename {
+        remote: String,
+        to: Entity<InputState>,
+    },
+    Remove {
+        remote: String,
+    },
+}
+
+/// The dialogs a commit, a ref or a remote can open, and the cache that says
+/// which commits are on the checked-out branch.
+#[derive(Default)]
+pub struct Acts {
+    /// New branch: the name box, where it starts (`None` is HEAD) and what
+    /// the dialog calls that.
+    pub naming: Option<(Entity<InputState>, Option<String>, String)>,
+    /// New tag: on which commit, its name and its message.
+    pub tagging: Option<(ObjectId, Entity<InputState>, Entity<InputState>)>,
+    /// Edit message: of which commit, its summary and its body.
+    pub rewording: Option<(ObjectId, Entity<InputState>, Entity<TextareaState>)>,
+    pub resetting: Option<ObjectId>,
+    /// Rebase onto: the commit, and what to call it.
+    pub rebasing: Option<(ObjectId, String)>,
+    pub remote: Option<RemoteEdit>,
+    /// `HEAD`'s line, for the walk it was worked out over.
+    head_line: Option<(u64, Option<ObjectId>, HashSet<ObjectId>)>,
+}
+
+impl Tab {
+    /// Whether `id` is `HEAD` or behind it: a commit that can be reworded.
+    /// Worked out once per walk and `HEAD`, not per frame.
+    pub fn on_head_line(&mut self, id: ObjectId) -> bool {
+        let Some(loaded) = self.loaded() else {
+            return false;
+        };
+        let key = (loaded.generation, loaded.head.target);
+        let fresh = self
+            .acts
+            .head_line
+            .as_ref()
+            .is_some_and(|(g, h, _)| (*g, *h) == key);
+        if !fresh {
+            let line = head_line(&loaded.commits, loaded.head.target);
+            self.acts.head_line = Some((key.0, key.1, line));
+        }
+        self.acts
+            .head_line
+            .as_ref()
+            .is_some_and(|(_, _, line)| line.contains(&id))
+    }
+
+    /// The checked-out branch, as the dialogs name it.
+    fn branch_name(&self) -> String {
+        self.loaded()
+            .and_then(|l| l.head.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_owned())
+    }
+
+    pub fn commit_action(
+        &mut self,
+        id: ObjectId,
+        action: CommitAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            CommitAction::Checkout => self.write(Write::Checkout(id.to_string()), cx),
+            CommitAction::Revert => self.write(Write::Revert(id), cx),
+            CommitAction::CherryPick => self.write(Write::CherryPick(id), cx),
+            CommitAction::Branch => {
+                self.name_branch(Some(id.to_string()), short_hash(&id), window, cx)
+            }
+            CommitAction::Reword => {
+                let details = self
+                    .loaded()
+                    .and_then(|l| l.commits.iter().find(|c| c.id == id))
+                    .and_then(|c| c.details.clone());
+                let (summary_text, body_text) =
+                    details.map(|d| (d.summary, d.body)).unwrap_or_default();
+                let summary = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Summary")
+                        .default_value(summary_text)
+                });
+                let body = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(6)
+                        .placeholder("Describe what changed and why.")
+                        .default_value(body_text)
+                });
+                self.acts.rewording = Some((id, summary, body));
+            }
+            CommitAction::Tag => {
+                let name = cx.new(|cx| InputState::new(window, cx).placeholder("v1.0.0"));
+                let message =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("message (optional)"));
+                self.confirm_on_enter(&name, window, cx, |t, cx| t.answer_tag(true, cx));
+                self.acts.tagging = Some((id, name, message));
+            }
+            CommitAction::Reset => self.acts.resetting = Some(id),
+            CommitAction::Rebase => self.acts.rebasing = Some((id, short_hash(&id))),
+            CommitAction::CopyHash => {
+                cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
+                self.note = Some(format!("Copied {}", short_hash(&id)).into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Enter in `input` answers the dialog it is in, as its button would.
+    fn confirm_on_enter(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        answer: impl Fn(&mut Tab, &mut Context<Tab>) + 'static,
+    ) {
+        self.subscriptions
+            .push(cx.subscribe_in(input, window, move |tab, _, e, _, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    answer(tab, cx);
+                }
+            }));
+    }
+
+    /// Open the new-branch dialog: from `start` (`None` is HEAD), which the
+    /// dialog calls `from`.
+    pub fn name_branch(
+        &mut self,
+        start: Option<String>,
+        from: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("branch name"));
+        self.confirm_on_enter(&name, window, cx, |t, cx| t.answer_branch(true, cx));
+        name.update(cx, |n, cx| n.focus(window, cx));
+        self.acts.naming = Some((name, start, from));
+        cx.notify();
+    }
+
+    /// A new branch at the selected commit, or at HEAD with none selected.
+    pub fn name_branch_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self
+            .selected
+            .and_then(|i| self.loaded()?.commits.get(i))
+            .map(|c| c.id);
+        match selected {
+            Some(id) => self.name_branch(Some(id.to_string()), short_hash(&id), window, cx),
+            None => self.name_branch(None, "HEAD".to_owned(), window, cx),
+        }
+    }
+
+    pub fn answer_branch(&mut self, create: bool, cx: &mut Context<Self>) {
+        let Some((input, start, _)) = &self.acts.naming else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_owned();
+        // Enter as well as the button: neither makes a branch with no name.
+        if create && name.is_empty() {
+            return;
+        }
+        let start = start.clone();
+        self.acts.naming = None;
+        if create {
+            self.write(Write::CreateBranch { name, start }, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn answer_tag(&mut self, create: bool, cx: &mut Context<Self>) {
+        let Some((target, name, message)) = &self.acts.tagging else {
+            return;
+        };
+        let (target, name, message) = (
+            *target,
+            name.read(cx).value().trim().to_owned(),
+            message.read(cx).value().trim().to_owned(),
+        );
+        if create && name.is_empty() {
+            return;
+        }
+        self.acts.tagging = None;
+        if create {
+            let message = (!message.is_empty()).then_some(message);
+            self.write(
+                Write::CreateTag {
+                    name,
+                    target,
+                    message,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn answer_reword(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some((id, summary, body)) = &self.acts.rewording else {
+            return;
+        };
+        let (id, summary, body) = (
+            *id,
+            summary.read(cx).value().trim().to_owned(),
+            body.read(cx).value().trim().to_owned(),
+        );
+        if save && summary.is_empty() {
+            return;
+        }
+        self.acts.rewording = None;
+        if save {
+            self.write(Write::Reword { id, summary, body }, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn answer_reset(&mut self, how: Option<Reset>, cx: &mut Context<Self>) {
+        if let Some(id) = self.acts.resetting.take()
+            && let Some(how) = how
+        {
+            self.write(Write::ResetTo { id, how }, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn answer_rebase(&mut self, rebase: bool, cx: &mut Context<Self>) {
+        if let Some((onto, label)) = self.acts.rebasing.take()
+            && rebase
+        {
+            self.write(
+                Write::Integrate {
+                    onto,
+                    how: Integrate::Rebase,
+                    label,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Open the remote dialog for `edit`: add, change the URL, rename or remove.
+    pub fn edit_remote(
+        &mut self,
+        edit: &str,
+        remote: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut field = |placeholder: &'static str, value: String, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let url_of = |r: &str| {
+            self.loaded()
+                .and_then(|l| l.remote_urls.get(r).cloned())
+                .unwrap_or_default()
+        };
+        let edit = match (edit, remote) {
+            ("url", Some(remote)) => {
+                let url = field("https://… or git@…", url_of(&remote), cx);
+                RemoteEdit::Url { remote, url }
+            }
+            ("rename", Some(remote)) => {
+                let to = field("name", remote.clone(), cx);
+                RemoteEdit::Rename { remote, to }
+            }
+            ("remove", Some(remote)) => RemoteEdit::Remove { remote },
+            _ => RemoteEdit::Add {
+                name: field("name — origin, upstream", String::new(), cx),
+                url: field("https://… or git@…", String::new(), cx),
+            },
+        };
+        self.acts.remote = Some(edit);
+        cx.notify();
+    }
+
+    /// What the remote dialog would send, once it is filled in.
+    fn remote_write(&self, cx: &App) -> Option<Write> {
+        let typed = |i: &Entity<InputState>| i.read(cx).value().trim().to_owned();
+        match self.acts.remote.as_ref()? {
+            RemoteEdit::Add { name, url } => {
+                let (name, url) = (typed(name), typed(url));
+                (!name.is_empty() && !url.is_empty()).then_some(Write::RemoteAdd { name, url })
+            }
+            RemoteEdit::Url { remote, url } => {
+                let url = typed(url);
+                (!url.is_empty()).then(|| Write::RemoteSetUrl {
+                    name: remote.clone(),
+                    url,
+                })
+            }
+            RemoteEdit::Rename { remote, to } => {
+                let to = typed(to);
+                (!to.is_empty()).then(|| Write::RemoteRename {
+                    from: remote.clone(),
+                    to,
+                })
+            }
+            RemoteEdit::Remove { remote } => Some(Write::RemoteRemove(remote.clone())),
+        }
+    }
+
+    pub fn answer_remote(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        let write = self.remote_write(cx);
+        if confirm && write.is_none() {
+            return;
+        }
+        self.acts.remote = None;
+        if let Some(write) = write.filter(|_| confirm) {
+            self.write(write, cx);
+        }
+        cx.notify();
+    }
+
+    /// The commit pane's buttons for `id`.
+    pub fn commit_buttons(&mut self, id: ObjectId, cx: &mut Context<Self>) -> AnyElement {
+        let on_branch = self.on_head_line(id);
+        let ready = !self.busy;
+        h_flex()
+            .flex_wrap()
+            .gap(px(space::SP_2))
+            .children(CommitAction::ALL.into_iter().map(|action| {
+                let button = Button::new(SharedString::from(format!("act-{action:?}")))
+                    .small()
+                    .label(action.label())
+                    .tooltip(if action == CommitAction::CopyHash {
+                        id.to_string()
+                    } else {
+                        action.hint(on_branch).to_owned()
+                    })
+                    .disabled(!action.enabled(ready, on_branch))
+                    .on_click(cx.listener(move |tab, _, window, cx| {
+                        tab.commit_action(id, action, window, cx)
+                    }));
+                if action == CommitAction::CopyHash {
+                    button.ghost()
+                } else {
+                    button.outline()
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The menu on a history row: the same actions, for that row's commit.
+    pub fn commit_menu(
+        &mut self,
+        id: ObjectId,
+        menu: PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let on_branch = self.on_head_line(id);
+        let ready = !self.busy;
+        let tab = cx.entity().downgrade();
+        let mut menu = menu;
+        for action in CommitAction::ALL {
+            if action == CommitAction::CopyHash {
+                menu = menu.separator();
+            }
+            let tab = tab.clone();
+            menu = menu.item(
+                PopupMenuItem::new(action.label())
+                    .disabled(!action.enabled(ready, on_branch))
+                    .on_click(move |_, window, cx| {
+                        if let Some(t) = tab.upgrade() {
+                            t.update(cx, |t, cx| t.commit_action(id, action, window, cx));
+                        }
+                    }),
+            );
+        }
+        menu
+    }
+
+    /// The menu on a ref in the sidebar.
+    pub fn ref_menu(
+        &mut self,
+        name: String,
+        kind: RefKind,
+        target: ObjectId,
+        menu: PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let head = self.loaded().and_then(|l| l.head.branch.clone());
+        let is_head = kind == RefKind::LocalBranch && head.as_deref() == Some(name.as_str());
+        let branch = self.branch_name();
+        let ready = !self.busy;
+        let tab = cx.entity().downgrade();
+        let act = |f: TabAction| {
+            let tab = tab.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(t) = tab.upgrade() {
+                    t.update(cx, |t, cx| f(t, window, cx));
+                }
+            }
+        };
+        let mut menu = menu;
+        if !is_head {
+            let n = name.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Check out")
+                    .disabled(!ready)
+                    .on_click(act(Box::new(move |t, _, cx| {
+                        t.write(Write::Checkout(n.clone()), cx)
+                    }))),
+            );
+        }
+        let n = name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("New branch from here…").on_click(act(Box::new(
+                move |t, window, cx| t.name_branch(Some(n.clone()), n.clone(), window, cx),
+            ))),
+        );
+        if !is_head && matches!(kind, RefKind::LocalBranch | RefKind::RemoteBranch) {
+            let n = name.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("Rebase {branch} onto this")).on_click(act(Box::new(
+                    move |t, _, cx| {
+                        t.acts.rebasing = Some((target, n.clone()));
+                        cx.notify();
+                    },
+                ))),
+            );
+        }
+        if kind == RefKind::Tag {
+            let n = name.clone();
+            menu =
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Delete tag")
+                            .disabled(!ready)
+                            .on_click(act(Box::new(move |t, _, cx| {
+                                t.write(Write::DeleteTag(n.clone()), cx)
+                            }))),
+                    );
+        }
+        if kind == RefKind::LocalBranch && !is_head {
+            let (a, b) = (name.clone(), name.clone());
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new("Delete")
+                        .disabled(!ready)
+                        .on_click(act(Box::new(move |t, _, cx| {
+                            t.write(
+                                Write::DeleteBranch {
+                                    name: a.clone(),
+                                    force: false,
+                                },
+                                cx,
+                            )
+                        }))),
+                )
+                .item(
+                    PopupMenuItem::new("Delete even if unmerged")
+                        .danger()
+                        .disabled(!ready)
+                        .on_click(act(Box::new(move |t, _, cx| {
+                            t.write(
+                                Write::DeleteBranch {
+                                    name: b.clone(),
+                                    force: true,
+                                },
+                                cx,
+                            )
+                        }))),
+                );
+        }
+        menu
+    }
+
+    /// The menu on a remote's heading in the sidebar.
+    pub fn remote_menu(
+        &mut self,
+        remote: String,
+        menu: PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let tab = cx.entity().downgrade();
+        let item = |label: &'static str, edit: &'static str, remote: Option<String>| {
+            let tab = tab.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                if let Some(t) = tab.upgrade() {
+                    t.update(cx, |t, cx| t.edit_remote(edit, remote.clone(), window, cx));
+                }
+            })
+        };
+        menu.item(item("Change URL…", "url", Some(remote.clone())))
+            .item(item("Rename…", "rename", Some(remote.clone())))
+            .item(item("Remove", "remove", Some(remote)))
+            .separator()
+            .item(item("Add a remote…", "add", None))
+    }
+
+    /// The menu on a stash, and the buttons in its header: put the work back
+    /// and forget it, put it back and keep it, or throw it away.
+    pub fn stash_menu(
+        &mut self,
+        index: usize,
+        menu: PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let ready = !self.busy;
+        let tab = cx.entity().downgrade();
+        let item = |label: &'static str, write: fn(usize) -> Write| {
+            let tab = tab.clone();
+            PopupMenuItem::new(label)
+                .disabled(!ready)
+                .on_click(move |_, _, cx| {
+                    if let Some(t) = tab.upgrade() {
+                        t.update(cx, |t, cx| t.write(write(index), cx));
+                    }
+                })
+        };
+        menu.item(item("Pop", pop))
+            .item(item("Apply", apply))
+            .item(item("Drop", drop_stash))
+    }
+
+    pub fn stash_buttons(&mut self, stash: &Stash, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy;
+        let index = stash.index;
+        let button = |id: &'static str,
+                      label: &'static str,
+                      tip: &'static str,
+                      write: fn(usize) -> Write,
+                      cx: &mut Context<Self>| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(label)
+                .tooltip(tip)
+                .disabled(busy)
+                .on_click(cx.listener(move |t, _, _, cx| t.write(write(index), cx)))
+        };
+        h_flex()
+            .gap(px(space::SP_2))
+            .child(button(
+                "stash-pop",
+                "Pop",
+                "Put the work back and forget the stash",
+                pop,
+                cx,
+            ))
+            .child(button(
+                "stash-apply",
+                "Apply",
+                "Put the work back and keep the stash",
+                apply,
+                cx,
+            ))
+            .child(button(
+                "stash-drop",
+                "Drop",
+                "Throw this away. There is no undo.",
+                drop_stash,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// Whichever of the action dialogs is open.
+    pub fn action_dialogs(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *cx.palette();
+        let busy = self.busy;
+        let branch = self.branch_name();
+        let note = |s: SharedString| {
+            div()
+                .text_size(px(text::FS_11))
+                .text_color(p.fg_muted)
+                .child(s)
+        };
+        let body = |s: SharedString| {
+            div()
+                .text_size(px(text::FS_12))
+                .text_color(p.fg_secondary)
+                .child(s)
+        };
+        let field = |id: &'static str, input: &Entity<InputState>| {
+            div().id(id).test_support().child(Input::new(input))
+        };
+        let mut out = Vec::new();
+
+        if let Some((name, _, from)) = &self.acts.naming {
+            let ready = !name.read(cx).value().trim().is_empty();
+            let card = ui::card("New branch")
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(text::FS_11))
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(format!("from {from}"))),
+                )
+                .child(field("branch-name", name))
+                .child(buttons(
+                    Button::new("branch-create")
+                        .primary()
+                        .label("Create")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|t, _, _, cx| t.answer_branch(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_branch(false, cx)),
+                ));
+            out.push(ui::modal(card, cx));
+        }
+
+        if let Some((target, name, message)) = &self.acts.tagging {
+            let ready = !name.read(cx).value().trim().is_empty();
+            let annotated = !message.read(cx).value().trim().is_empty();
+            let card = ui::card("New tag")
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(text::FS_11))
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(format!("on {}", short_hash(target)))),
+                )
+                .child(field("tag-name", name))
+                .child(field("tag-message", message))
+                .child(note(if annotated {
+                    "An annotated tag, carrying this message, its author and a date.".into()
+                } else {
+                    "A lightweight tag: a name pointing straight at the commit.".into()
+                }))
+                .child(buttons(
+                    Button::new("tag-create")
+                        .primary()
+                        .label("Create")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|t, _, _, cx| t.answer_tag(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_tag(false, cx)),
+                ));
+            out.push(ui::modal(card, cx));
+        }
+
+        if let Some((id, summary, body_box)) = &self.acts.rewording {
+            let id = *id;
+            let ready = !summary.read(cx).value().trim().is_empty() && !busy;
+            let is_head = self.loaded().is_some_and(|l| l.head.target == Some(id));
+            let card = ui::card("Edit message")
+                .w(px(460.))
+                .child(div().font_family(CODE_FONT).text_size(px(text::FS_11)).text_color(p.fg_muted).child(SharedString::from(format!("of {}", short_hash(&id)))))
+                .child(field("reword-summary", summary))
+                .child(div().id("reword-body").test_support().child(Textarea::new(body_box)))
+                .child(note(if is_head {
+                    "Only the message changes: the files, the author and the date stay as they are.".into()
+                } else {
+                    "Only the message changes. The commits after it are written again on top, with the same contents.".into()
+                }))
+                .child(note("If it was already pushed, the branch will need a force push.".into()))
+                .child(buttons(
+                    Button::new("reword-save").primary().label("Save").disabled(!ready).on_click(cx.listener(|t, _, _, cx| t.answer_reword(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_reword(false, cx)),
+                ));
+            out.push(ui::modal(card, cx));
+        }
+
+        if let Some(id) = self.acts.resetting {
+            let mode = |id_: &'static str,
+                        label: &'static str,
+                        how: Reset,
+                        says: &'static str,
+                        danger: bool,
+                        cx: &mut Context<Self>| {
+                let b = Button::new(id_)
+                    .label(label)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |t, _, _, cx| t.answer_reset(Some(how), cx)));
+                h_flex()
+                    .gap(px(space::SP_5))
+                    .child(div().w(px(120.)).flex_none().child(if danger {
+                        b.danger()
+                    } else {
+                        b.outline()
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(text::FS_11))
+                            .text_color(p.fg_muted)
+                            .child(says),
+                    )
+            };
+            let card = ui::card(format!("Reset {branch} to {}", short_hash(&id)))
+                .w(px(420.))
+                .child(body("Everything committed after this point stops being on the branch. What happens to the changes themselves is the choice:".into()))
+                .child(mode("reset-soft", "Keep staged", Reset::Soft, "The changes stay staged, ready to be committed again as one.", false, cx))
+                .child(mode("reset-mixed", "Keep unstaged", Reset::Mixed, "The changes stay in the working tree, out of the index.", false, cx))
+                .child(mode("reset-hard", "Discard", Reset::Hard, "The changes go. There is no undo for this one.", true, cx))
+                .child(h_flex().justify_end().child(Button::new("reset-cancel").label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_reset(None, cx)))));
+            out.push(ui::modal(card, cx));
+        }
+
+        if let Some((_, label)) = &self.acts.rebasing {
+            let card = ui::card(format!("Rebase {branch} onto {label}"))
+                .w(px(420.))
+                .child(body(format!("The commits on {branch} that {label} does not have are replayed on top of it, one by one, as new commits.").into()))
+                .child(note("If they were already pushed, the branch will need a force push.".into()))
+                .child(buttons(
+                    Button::new("rebase-confirm").primary().label("Rebase").disabled(busy).on_click(cx.listener(|t, _, _, cx| t.answer_rebase(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_rebase(false, cx)),
+                ));
+            out.push(ui::modal(card, cx));
+        }
+
+        if let Some(edit) = &self.acts.remote {
+            let ready = self.remote_write(cx).is_some();
+            let (title, subtitle, fields, confirm): (&str, Option<String>, Vec<AnyElement>, Button) = match edit {
+                RemoteEdit::Add { name, url } => (
+                    "Add a remote",
+                    None,
+                    vec![field("remote-name", name).into_any_element(), field("remote-url", url).into_any_element()],
+                    Button::new("remote-confirm").primary().label("Add"),
+                ),
+                RemoteEdit::Url { remote, url } => (
+                    "Change the URL",
+                    Some(format!("of {remote}")),
+                    vec![field("remote-url", url).into_any_element()],
+                    Button::new("remote-confirm").primary().label("Change"),
+                ),
+                RemoteEdit::Rename { remote, to } => (
+                    "Rename a remote",
+                    Some(format!("{remote} becomes")),
+                    vec![field("remote-name", to).into_any_element()],
+                    Button::new("remote-confirm").primary().label("Rename"),
+                ),
+                RemoteEdit::Remove { remote } => (
+                    "Remove a remote",
+                    Some(remote.clone()),
+                    vec![body("The remote and its remote-tracking branches go. Nothing is pushed, and nothing on the server is touched.".into()).into_any_element()],
+                    Button::new("remote-confirm").danger().label("Remove"),
+                ),
+            };
+            let card = ui::card(title)
+                .w(px(380.))
+                .children(subtitle.map(|s| {
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(text::FS_12))
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(s))
+                }))
+                .children(fields)
+                .child(buttons(
+                    confirm
+                        .disabled(!ready)
+                        .on_click(cx.listener(|t, _, _, cx| t.answer_remote(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_remote(false, cx)),
+                ));
+            out.push(ui::modal(card, cx));
+        }
+        out
+    }
+}
+
+/// A dialog's buttons: what it does, and Cancel.
+fn buttons(confirm: Button, cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+    h_flex()
+        .justify_end()
+        .gap(px(space::SP_4))
+        .child(
+            Button::new("dialog-cancel")
+                .label("Cancel")
+                .on_click(cancel),
+        )
+        .child(confirm)
+}
+
+/// The three things a stash can have done to it, by its index: a `Write`
+/// is not `Clone`, so each click makes its own.
+fn pop(index: usize) -> Write {
+    Write::StashApply { index, pop: true }
+}
+
+fn apply(index: usize) -> Write {
+    Write::StashApply { index, pop: false }
+}
+
+fn drop_stash(index: usize) -> Write {
+    Write::StashDrop { index }
+}
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;

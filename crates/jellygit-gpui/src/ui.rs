@@ -3,8 +3,8 @@
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
-    px,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    deferred, div, px,
 };
 use jg_app::tokens::{radius, space, text};
 
@@ -81,4 +81,43 @@ pub fn skeleton(width: f32, cx: &App) -> AnyElement {
         .rounded(px(f32::from(radius::XS)))
         .bg(cx.palette().fg_muted.opacity(0.18))
         .into_any_element()
+}
+
+/// A dialog's card, with its title: what goes in it is the caller's.
+pub fn card(title: impl Into<SharedString>) -> Div {
+    div()
+        .w(px(440.))
+        .flex()
+        .flex_col()
+        .gap(px(space::SP_5))
+        .child(
+            div()
+                .text_size(px(text::FS_15))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+}
+
+/// `card` over the dimmed screen, drawn above everything else.
+pub fn modal(card: Div, cx: &App) -> AnyElement {
+    let p = cx.palette();
+    deferred(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(p.bg_sunken.opacity(0.6))
+            .child(
+                card.p(px(space::SP_7))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_default)
+                    .rounded(px(f32::from(radius::LG)))
+                    .shadow_lg(),
+            ),
+    )
+    .with_priority(2)
+    .into_any_element()
 }
