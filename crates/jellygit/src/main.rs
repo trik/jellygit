@@ -1,59 +1,86 @@
-//! jellygit — a fast, native git GUI.
+//! jellygit, drawn with GPUI. Everything under the UI — the worker that does
+//! the git work, settings, the session — is `jg-app`'s.
+//!
+//! `jellygit [path]`
 
+/// A shortcut on the platform's own modifier: Cmd on macOS, Ctrl elsewhere.
+/// gpui's "secondary-" says the same, but `KeyBinding::new` parses without
+/// knowing the OS and turns it down.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
+mod actions;
 mod app;
+mod assets;
+mod changes;
 mod clone;
-mod commit;
 mod conflicts;
-mod diff;
-mod graph;
-mod icons;
+mod detail;
+mod history;
+mod icon;
+mod palette;
+mod patch;
 mod prefs;
-mod style;
-mod tokens;
-mod welcome;
-mod widgets;
-
-// The layer under the UI, shared with the GPUI front end. Brought in at the
-// root so the `crate::worker`-style paths it was written with still resolve.
-use jg_app::{commands, hidden, owners, recent, search, session, settings, tree, watch, worker};
+mod remote;
+mod screen;
+#[cfg(test)]
+mod screens_tests;
+mod sidebar;
+mod tab;
+#[cfg(test)]
+mod testing;
+mod theme;
+mod ui;
+mod work;
 
 use std::path::PathBuf;
 
-fn main() -> eframe::Result {
-    // `jellygit [path]`, and nothing at all without one. The current
-    // directory used to stand in for a missing argument, so that running it
-    // from inside a repository just worked — but a window started from a
-    // launcher or a dock inherits whatever directory that happened to be in,
-    // and opening it is a repository nobody chose. With no argument the window
-    // comes up on what was open last time, or on the welcome screen.
+use gpui_kit::*;
+
+fn main() {
+    // A path opens that repository; with none, the window
+    // comes back with what was open last time.
     let open: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    let startup = app::Startup::from_disk(open);
 
-    // Where the window was last time, if anywhere.
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
-    if let Some(w) = session::Session::load().window {
-        viewport = viewport
-            .with_position([w.x as f32, w.y as f32])
-            .with_inner_size([w.width as f32, w.height as f32])
-            .with_maximized(w.maximized);
-    }
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            history::bind_keys(cx);
+            palette::bind_keys(cx);
+            crate::ui::bind_keys(cx);
+            changes::bind_keys(cx);
+            app::bind_keys(cx);
+            theme::load_fonts(cx);
+            #[cfg(target_os = "macos")]
+            icon::show_in_dock();
+            theme::apply(startup.settings.theme, cx);
 
-    eframe::run_native(
-        "jellygit",
-        eframe::NativeOptions {
-            viewport: viewport
-                .with_title("jellygit")
-                .with_min_inner_size([720.0, 420.0])
-                // The design's mark, rendered by build.rs. Without it the
-                // title bar and taskbar show eframe's own placeholder.
-                .with_icon(std::sync::Arc::new(
-                    eframe::icon_data::from_png_bytes(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/icon-256.png"
-                    )))
-                    .expect("build.rs writes a valid PNG"),
-                )),
-            ..Default::default()
-        },
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, open)))),
-    )
+            // One window, and the app is that window.
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+            let options = WindowOptions {
+                window_bounds: Some(app::window_bounds(startup.session.window, cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("jellygit".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(720.), px(420.))),
+                app_id: Some(icon::APP_ID.to_owned()),
+                icon: icon::pixels(),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| app::JellyApp::new(startup, window, cx))
+            })
+            .expect("open the window");
+        });
 }

@@ -1,580 +1,476 @@
-//! The Settings screen: a tab list, and rows of one setting each.
-//!
-//! Built from the design system's `SettingsScreen` — the two panels, the row
-//! with its title, hint and control on the right — but populated from what the
-//! app actually reads. The design's own rows are mostly for things this port
-//! does not have (a GPU toggle chosen at startup, fonts that are vendored, an
-//! external editor, a `git` binary path); wiring a control to a preference
-//! nothing consults would be a lie told in the interface. The divergence is
-//! recorded in `docs/memory/`.
+//! The Settings screen: three pages of rows, each a title, a line on what it
+//! does, and its control at the right. Every change is applied to every tab
+//! and saved at once.
 
-use egui::{Align, Layout, RichText};
+use std::collections::HashMap;
 
-use crate::conflicts::FileView;
-use crate::settings::{Density, DetailSide, Settings};
-use crate::style;
-use crate::tokens::{Palette, Theme, radius, space, text};
-use crate::widgets;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use jg_app::settings::{Density, DetailSide, FileView, Settings, Theme};
+use jg_app::tokens::{radius, space, text};
 
-/// The width the design system gives the tab list.
-const TABS_W: f32 = 200.0;
+use crate::app::JellyApp;
+use crate::theme::{ActivePalette as _, CODE_FONT};
+use crate::ui::{self, Title};
 
-/// Which group of settings is showing.
+/// One page of the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Tab {
+pub enum Page {
     #[default]
     General,
     Appearance,
     Performance,
 }
 
-impl Tab {
-    const ALL: [Tab; 3] = [Tab::General, Tab::Appearance, Tab::Performance];
+impl Page {
+    const ALL: [Page; 3] = [Page::General, Page::Appearance, Page::Performance];
 
     fn label(self) -> &'static str {
         match self {
-            Tab::General => "General",
-            Tab::Appearance => "Appearance",
-            Tab::Performance => "Performance",
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Performance => "Performance",
         }
     }
 }
 
-/// The screen's own state: which tab, and the text being typed into the
-/// numeric boxes.
-///
-/// The numbers are held as strings while they are being edited, because a box
-/// that refuses to be empty cannot be cleared to type a new number into, and
-/// one that reverts to the last valid value fights whoever is typing. They are
-/// read back into [`Settings`] whenever they parse.
+/// A typed field: how it reads the setting into text, and how it puts a
+/// value it can parse back. Text that does not parse is simply not taken.
+struct Field {
+    key: &'static str,
+    read: fn(&Settings) -> String,
+    write: fn(&mut Settings, &str) -> bool,
+}
+
+const FIELDS: [Field; 6] = [
+    Field {
+        key: "initial-branch",
+        read: |s| s.initial_branch.clone(),
+        write: |s, t| {
+            s.initial_branch = t.to_owned();
+            true
+        },
+    },
+    Field {
+        key: "diff-context",
+        read: |s| s.options.diff_context.to_string(),
+        write: |s, t| t.trim().parse().map(|n| s.options.diff_context = n).is_ok(),
+    },
+    Field {
+        key: "conflict-context",
+        read: |s| s.conflict_context.to_string(),
+        write: |s, t| t.trim().parse().map(|n| s.conflict_context = n).is_ok(),
+    },
+    Field {
+        key: "history-limit",
+        read: |s| s.history_limit.to_string(),
+        write: |s, t| t.trim().parse().map(|n| s.history_limit = n).is_ok(),
+    },
+    Field {
+        key: "countable-mb",
+        read: |s| (s.options.countable_bytes >> 20).to_string(),
+        write: |s, t| {
+            t.trim()
+                .parse::<u64>()
+                .map(|mb| s.options.countable_bytes = mb << 20)
+                .is_ok()
+        },
+    },
+    Field {
+        key: "countable-untracked",
+        read: |s| s.options.countable_untracked.to_string(),
+        write: |s, t| {
+            t.trim()
+                .parse()
+                .map(|n| s.options.countable_untracked = n)
+                .is_ok()
+        },
+    },
+];
+
+/// The screen's own state: which page, and the text fields once made.
 #[derive(Default)]
 pub struct Prefs {
-    pub tab: Tab,
-    typed: Option<Typed>,
+    pub page: Page,
+    fields: HashMap<&'static str, Entity<InputState>>,
 }
 
-#[derive(Default)]
-struct Typed {
-    history_limit: String,
-    diff_context: String,
-    conflict_context: String,
-    countable_bytes: String,
-    countable_untracked: String,
-}
-
-impl Typed {
-    fn from(settings: &Settings) -> Self {
-        Self {
-            history_limit: settings.history_limit.to_string(),
-            diff_context: settings.options.diff_context.to_string(),
-            conflict_context: settings.conflict_context.to_string(),
-            // Shown in whole megabytes: the stored value is bytes, and nobody
-            // wants to type 1048576.
-            countable_bytes: (settings.options.countable_bytes / (1 << 20)).to_string(),
-            countable_untracked: settings.options.countable_untracked.to_string(),
+impl JellyApp {
+    /// Change the settings with `change`, and if anything changed, put it in
+    /// force everywhere and save it.
+    pub fn set(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let old = self.settings.clone();
+        change(&mut self.settings);
+        if self.settings == old {
+            return;
         }
+        if self.saves {
+            self.settings.save();
+        }
+        if self.settings.theme != old.theme {
+            crate::theme::apply(self.settings.theme, cx);
+        }
+        let new = self.settings.clone();
+        for tab in &self.tabs {
+            tab.update(cx, |t, cx| t.apply_settings(&old, &new, cx));
+        }
+        cx.notify();
     }
-}
 
-impl Prefs {
-    /// Draw the screen. Returns `true` where a setting changed, which the app
-    /// takes as the moment to apply and save them.
-    ///
-    /// `watch_error` is why the repository in front is not being watched, where
-    /// the setting says it should be. It is shown here rather than over the
-    /// repository because Refresh still works: this is a capability that is
-    /// missing, not something that went wrong.
-    pub fn ui(
+    /// The text field for `key`, made the first time it is drawn.
+    fn field(
         &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        settings: &mut Settings,
-        watch_error: Option<&str>,
-    ) -> bool {
-        if self.typed.is_none() {
-            self.typed = Some(Typed::from(settings));
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(f) = self.prefs.fields.get(key) {
+            return f.clone();
         }
-
-        let mut changed = false;
-        let height = ui.available_height();
-
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui(egui::vec2(TABS_W, height), |ui| {
-                self.tabs(ui, p);
-            });
-            ui.add_space(space::SP_4);
-
-            // The tab's own name titles the panel, which is where the design
-            // system says which group of settings this is — so the screen has
-            // one heading rather than a tab that is selected and a column that
-            // does not say what it holds.
-            let tab = self.tab;
-            widgets::panel(
-                ui,
-                p,
-                widgets::Title::Label(tab.label()),
-                |_| {},
-                |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        // Inset rather than flush, because a form is not a
-                        // list — and across the panel rather than in a column
-                        // of its own: a settings row is a title at one edge
-                        // and its control at the other, and a fixed column
-                        // left the controls stranded mid-panel with a hand's
-                        // width of empty surface beside them.
-                        widgets::padded(ui, |ui| {
-                            ui.vertical(|ui| {
-                                changed = match tab {
-                                    Tab::General => self.general(ui, p, settings),
-                                    Tab::Appearance => self.appearance(ui, p, settings),
-                                    Tab::Performance => {
-                                        self.performance(ui, p, settings, watch_error)
-                                    }
-                                };
-                            });
-                        });
-                    });
-                },
-            );
-        });
-
-        changed
-    }
-
-    fn tabs(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // The design system's own settings screen frames its tab list as a
-        // panel titled `Settings`, and draws each tab as a sidebar row without
-        // a glyph — same height, same selected treatment, same accent rule.
-        widgets::panel(
-            ui,
-            p,
-            widgets::Title::Label("Settings"),
-            |_| {},
-            |ui| {
-                ui.add_space(space::SP_2);
-                for tab in Tab::ALL {
-                    if widgets::sidebar_row(ui, p, None, tab.label(), None, self.tab == tab)
-                        .clicked()
-                    {
-                        self.tab = tab;
+        let field = FIELDS.iter().find(|f| f.key == key).expect("a known field");
+        let value = (field.read)(&self.settings);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let write = field.write;
+        self.subscriptions.push(
+            cx.subscribe_in(&input, window, move |app, input, e, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    let text = input.read(cx).value().to_string();
+                    // Parsed against a copy first: what does not parse is not
+                    // taken, and leaves the setting as it was.
+                    let mut tried = app.settings.clone();
+                    if write(&mut tried, &text) {
+                        app.set(|s| *s = tried, cx);
                     }
                 }
-            },
+            }),
         );
+        self.prefs.fields.insert(key, input.clone());
+        input
     }
 
-    /// How the repository is read and written.
-    fn general(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) -> bool {
-        let mut changed = false;
-
-        changed |= row(
-            ui,
-            p,
-            "Ask how to reconcile a pull",
-            "A branch that has moved on both sides cannot be fast-forwarded. Off always rebases instead of asking.",
-            |ui| toggle(ui, p, &mut s.pull_asks),
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "First branch of a new repository",
-            "What `main` is called when jellygit creates a repository. Cleared, git decides — out of its own `init.defaultBranch`.",
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.initial_branch)
-                        .font(style::mono(text::FS_12))
-                        .hint_text(RichText::new("git's default").font(style::ui(text::FS_12)))
-                        .desired_width(120.0),
-                )
-                .changed()
-            },
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Prune on fetch",
-            "Also drop remote branches that have been deleted on the remote. git does not, by default.",
-            |ui| toggle(ui, p, &mut s.options.fetch_prunes),
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Context lines in a diff",
-            "Unchanged lines kept either side of each change. git uses 3.",
-            |ui| {
-                number(
-                    ui,
-                    &mut self.typed().diff_context,
-                    &mut s.options.diff_context,
-                )
-            },
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Context lines around a conflict",
-            "How much of the file to show around each conflict on the Conflicts screen.",
-            |ui| {
-                number(
-                    ui,
-                    &mut self.typed().conflict_context,
-                    &mut s.conflict_context,
-                )
-            },
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Conflict view",
-            "Which of the two opens first. Side by side shows each conflict on its own; inline shows the whole file with the conflicts tinted in place.",
-            |ui| {
-                widgets::segmented(
-                    ui,
-                    p,
-                    &mut s.conflict_view,
-                    &[
-                        (FileView::SideBySide, "Side by side"),
-                        (FileView::Inline, "Inline"),
-                    ],
-                )
-            },
-        );
-
-        changed
+    pub fn settings_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = *cx.palette();
+        let page = self.prefs.page;
+        let pages =
+            v_flex()
+                .p(px(space::SP_3))
+                .gap(px(space::SP_1))
+                .children(Page::ALL.into_iter().map(|pg| {
+                    let on = pg == page;
+                    div()
+                        .id(SharedString::from(format!("page-{}", pg.label())))
+                        .test_support()
+                        .px(px(space::SP_5))
+                        .py(px(space::SP_3))
+                        .rounded(px(f32::from(radius::SM)))
+                        .text_color(if on { p.fg_primary } else { p.fg_secondary })
+                        .when(on, |r| r.bg(p.bg_selected).font_weight(FontWeight::MEDIUM))
+                        .when(!on, |r| r.hover(|r| r.bg(p.bg_hover)))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.prefs.page = pg;
+                            cx.notify();
+                        }))
+                        .child(pg.label())
+                }));
+        let rows: Vec<AnyElement> = match page {
+            Page::General => self.general(window, cx),
+            Page::Appearance => self.appearance(cx),
+            Page::Performance => self.performance(window, cx),
+        };
+        let body = v_flex()
+            .id("settings-rows")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(space::SP_6))
+            .children(rows);
+        h_flex()
+            .size_full()
+            .p(px(space::SP_4))
+            .gap(px(space::SP_4))
+            .items_start()
+            .child(div().w(px(200.)).h_full().flex_none().child(ui::panel(
+                Title::Label("Settings".into()),
+                div(),
+                pages,
+                cx,
+            )))
+            .child(div().flex_1().h_full().min_w_0().child(ui::panel(
+                Title::Label(page.label().into()),
+                div(),
+                body,
+                cx,
+            )))
+            .into_any_element()
     }
 
-    fn appearance(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut Settings) -> bool {
-        let mut changed = false;
-
-        changed |= row(
-            ui,
-            p,
-            "Theme",
-            "Also on the toolbar, where it is one click away from anywhere.",
-            |ui| {
-                widgets::segmented(
-                    ui,
-                    p,
-                    &mut s.theme,
-                    &[(Theme::Light, "Light"), (Theme::Dark, "Dark")],
-                )
-            },
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Graph row height",
-            "28 px is the design system's density. 34 px is easier to hit with a trackpad.",
-            |ui| {
-                widgets::segmented(
-                    ui,
-                    p,
-                    &mut s.density,
-                    &[
-                        (Density::Compact, Density::Compact.label()),
-                        (Density::Comfortable, Density::Comfortable.label()),
+    fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = self.settings.clone();
+        vec![
+            row(
+                "Ask how to reconcile a pull",
+                "A branch that has moved on both sides cannot be fast-forwarded. Off always rebases instead of asking.",
+                self.toggle("pull-asks", s.pull_asks, |s, on| s.pull_asks = on, cx),
+                cx,
+            ),
+            row(
+                "First branch of a new repository",
+                "What `main` is called when jellygit creates a repository. Cleared, git decides — out of its own `init.defaultBranch`.",
+                self.text_field("initial-branch", 140., window, cx),
+                cx,
+            ),
+            row(
+                "Prune on fetch",
+                "Also drop remote branches that have been deleted on the remote. git does not, by default.",
+                self.toggle(
+                    "fetch-prunes",
+                    s.options.fetch_prunes,
+                    |s, on| s.options.fetch_prunes = on,
+                    cx,
+                ),
+                cx,
+            ),
+            row(
+                "Context lines in a diff",
+                "Unchanged lines kept either side of each change. git uses 3.",
+                self.text_field("diff-context", 90., window, cx),
+                cx,
+            ),
+            row(
+                "Context lines around a conflict",
+                "How much of the file to show around each conflict on the Conflicts screen.",
+                self.text_field("conflict-context", 90., window, cx),
+                cx,
+            ),
+            row(
+                "Conflict view",
+                "Which of the two opens first. Side by side shows each conflict on its own; inline shows the whole file with the conflicts tinted in place.",
+                self.choice(
+                    "conflict-view",
+                    [
+                        ("Side by side", s.conflict_view == FileView::SideBySide),
+                        ("Inline", s.conflict_view == FileView::Inline),
                     ],
-                )
-            },
-        );
+                    |s, i| {
+                        s.conflict_view = if i == 0 {
+                            FileView::SideBySide
+                        } else {
+                            FileView::Inline
+                        }
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+        ]
+    }
 
-        changed |= row(
-            ui,
-            p,
-            "Commit detail",
-            "Where the selected commit opens beside the history. Right is what \
-             the design asks for and suits a wide window; below suits a tall one.",
-            |ui| {
-                widgets::segmented(
-                    ui,
-                    p,
-                    &mut s.detail_side,
-                    &[
-                        (DetailSide::Right, DetailSide::Right.label()),
-                        (DetailSide::Bottom, DetailSide::Bottom.label()),
+    fn appearance(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *cx.palette();
+        let s = self.settings.clone();
+        let swatches = h_flex()
+            .gap(px(space::SP_2))
+            .children(p.lanes.all().iter().map(|c| {
+                div()
+                    .size(px(22.))
+                    .rounded(px(f32::from(radius::SM)))
+                    .bg(*c)
+            }));
+        vec![
+            row(
+                "Theme",
+                "Also on the toolbar, where it is one click away from anywhere.",
+                self.choice(
+                    "theme",
+                    [
+                        ("Light", s.theme == Theme::Light),
+                        ("Dark", s.theme == Theme::Dark),
                     ],
-                )
-            },
-        );
+                    |s, i| s.theme = if i == 0 { Theme::Light } else { Theme::Dark },
+                    cx,
+                ),
+                cx,
+            ),
+            row(
+                "Graph row height",
+                "28 px is the design system's density. 34 px is easier to hit with a trackpad.",
+                self.choice(
+                    "density",
+                    [
+                        ("28 px", s.density == Density::Compact),
+                        ("34 px", s.density == Density::Comfortable),
+                    ],
+                    |s, i| {
+                        s.density = if i == 0 {
+                            Density::Compact
+                        } else {
+                            Density::Comfortable
+                        }
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            row(
+                "Commit detail",
+                "Where the selected commit opens beside the history. Right is what the design asks for and suits a wide window; below suits a tall one.",
+                self.choice(
+                    "detail-side",
+                    [
+                        ("Right", s.detail_side == DetailSide::Right),
+                        ("Below", s.detail_side == DetailSide::Bottom),
+                    ],
+                    |s, i| {
+                        s.detail_side = if i == 0 {
+                            DetailSide::Right
+                        } else {
+                            DetailSide::Bottom
+                        }
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            row("Lane palette", "", swatches.into_any_element(), cx),
+        ]
+    }
 
-        // Shown rather than set: the ramp is the design system's, and picking
-        // lane colours by hand is not a setting so much as a fork of it.
-        ui.add_space(space::SP_6);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Lane palette")
-                    .font(style::ui(text::FS_12))
-                    .color(p.fg_secondary),
+    fn performance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *cx.palette();
+        let s = self.settings.clone();
+        let watch_error = self
+            .tabs
+            .get(self.current)
+            .and_then(|t| t.read(cx).watch_error.clone());
+        let mut rows = vec![
+            row(
+                "History window",
+                "How many commits are read. Bounds the work on a repository far larger than the one being looked at; takes effect on the next refresh.",
+                self.text_field("history-limit", 90., window, cx),
+                cx,
+            ),
+            row(
+                "Watch the repository for changes",
+                "Refreshes on its own when a file changes or a branch moves, so an edit made in another window or a commit made in a terminal shows up without pressing Refresh. Off falls back to the Refresh button.",
+                self.toggle("watch-files", s.watch_files, |s, on| s.watch_files = on, cx),
+                cx,
+            ),
+        ];
+        if let Some(why) = watch_error.filter(|_| s.watch_files) {
+            rows.push(
+                div()
+                    .py(px(space::SP_3))
+                    .text_size(px(text::FS_11))
+                    .text_color(p.warning)
+                    .child(SharedString::from(format!(
+                        "Not watching this repository — {why}"
+                    )))
+                    .into_any_element(),
             );
-            ui.add_space(space::SP_4);
-            for &colour in p.lanes.all() {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, radius::SM as f32, colour);
-            }
-        });
-
-        changed
+        }
+        rows.extend([
+            row(
+                "List untracked directories file by file",
+                "Off reports an untracked directory as one entry, which is faster on a repository with a large untracked tree — but its files cannot then be staged one at a time.",
+                self.toggle("untracked-all", s.options.untracked_all, |s, on| s.options.untracked_all = on, cx),
+                cx,
+            ),
+            row(
+                "Count lines in files up to (MB)",
+                "A file larger than this is listed without its +/− count rather than read on every refresh.",
+                self.text_field("countable-mb", 90., window, cx),
+                cx,
+            ),
+            row(
+                "Count at most this many untracked files",
+                "Past this, untracked files are listed without counts. A list that long is not being read row by row.",
+                self.text_field("countable-untracked", 90., window, cx),
+                cx,
+            ),
+        ]);
+        rows
     }
 
-    /// What the app is allowed to spend time on.
-    fn performance(
+    fn toggle(
+        &self,
+        id: &'static str,
+        on: bool,
+        set: fn(&mut Settings, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Switch::new(id)
+            .checked(on)
+            .on_click(cx.listener(move |app, checked: &bool, _, cx| {
+                let checked = *checked;
+                app.set(|s| set(s, checked), cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Two choices side by side, the one in force picked out.
+    fn choice(
+        &self,
+        id: &'static str,
+        options: [(&'static str, bool); 2],
+        set: fn(&mut Settings, usize),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .gap(px(space::SP_1))
+            .children(options.into_iter().enumerate().map(|(i, (label, on))| {
+                let b = Button::new(SharedString::from(format!("{id}-{i}")))
+                    .small()
+                    .label(label);
+                (if on { b.primary() } else { b.ghost() })
+                    .on_click(cx.listener(move |app, _, _, cx| app.set(|s| set(s, i), cx)))
+            }))
+            .into_any_element()
+    }
+
+    fn text_field(
         &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        s: &mut Settings,
-        watch_error: Option<&str>,
-    ) -> bool {
-        let mut changed = false;
-
-        changed |= row(
-            ui,
-            p,
-            "History window",
-            "How many commits are read. Bounds the work on a repository far larger than the one being looked at; takes effect on the next refresh.",
-            |ui| number(ui, &mut self.typed().history_limit, &mut s.history_limit),
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Watch the repository for changes",
-            "Refreshes on its own when a file changes or a branch moves, so an edit made in another window or a commit made in a terminal shows up without pressing Refresh. Off falls back to the Refresh button.",
-            |ui| toggle(ui, p, &mut s.watch_files),
-        );
-
-        // Only when the setting is on: with it off there is nothing to explain,
-        // and a stale complaint under a switch somebody has already turned off
-        // reads as the switch not having worked.
-        if s.watch_files
-            && let Some(why) = watch_error
-        {
-            ui.add_space(space::SP_2);
-            ui.label(
-                RichText::new(format!("Not watching this repository — {why}"))
-                    .font(style::ui(text::FS_11))
-                    .color(p.warning),
-            );
-            ui.add_space(space::SP_4);
-        }
-
-        changed |= row(
-            ui,
-            p,
-            "List untracked directories file by file",
-            "Off reports an untracked directory as one entry, which is faster on a repository with a large untracked tree — but its files cannot then be staged one at a time.",
-            |ui| toggle(ui, p, &mut s.options.untracked_all),
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Count lines in files up to (MB)",
-            "A file larger than this is listed without its +/− count rather than read on every refresh.",
-            |ui| {
-                megabytes(
-                    ui,
-                    &mut self.typed().countable_bytes,
-                    &mut s.options.countable_bytes,
-                )
-            },
-        );
-
-        changed |= row(
-            ui,
-            p,
-            "Count at most this many untracked files",
-            "Past this, untracked files are listed without counts. A list that long is not being read row by row.",
-            |ui| {
-                number(
-                    ui,
-                    &mut self.typed().countable_untracked,
-                    &mut s.options.countable_untracked,
-                )
-            },
-        );
-
-        changed
-    }
-
-    fn typed(&mut self) -> &mut Typed {
-        self.typed.get_or_insert_with(Typed::default)
+        key: &'static str,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let input = self.field(key, window, cx);
+        div()
+            .id(key)
+            .test_support()
+            .w(px(width))
+            .font_family(CODE_FONT)
+            .child(Input::new(&input))
+            .into_any_element()
     }
 }
 
-/// One setting: what it is on the left, the control on the right, a rule under.
-fn row(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    title: &str,
-    hint: &str,
-    control: impl FnOnce(&mut egui::Ui) -> bool,
-) -> bool {
-    let mut changed = false;
-
-    // The row spaces itself, so egui's own gap between the three pieces —
-    // the space, the row, the rule — is not added on top of it three times.
-    ui.spacing_mut().item_spacing.y = 0.0;
-    ui.add_space(space::SP_4);
-    ui.horizontal_top(|ui| {
-        // The control first and laid out from the right, so the title column
-        // takes what is left instead of pushing the control off the edge.
-        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-            changed = control(ui);
-
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(title)
-                        .font(style::ui(text::FS_13))
-                        .color(p.fg_primary),
-                );
-                if !hint.is_empty() {
-                    ui.add_space(space::SP_1);
-                    ui.label(
-                        RichText::new(hint)
-                            .font(style::ui(text::FS_12))
-                            .color(p.fg_secondary),
-                    );
-                }
-            });
-        });
-    });
-    ui.add_space(space::SP_4);
-    ui.separator();
-
-    changed
-}
-
-/// The design system's `Switch`, as a painted track with a knob in it.
-fn toggle(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
-    let size = egui::vec2(34.0, 18.0);
-    let (rect, hit) = ui.allocate_exact_size(size, egui::Sense::click());
-    if hit.clicked() {
-        *on = !*on;
-    }
-
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        radius::PILL as f32,
-        if *on { p.accent } else { p.bg_sunken },
-    );
-    let travel = rect.width() - rect.height();
-    let knob = rect.height() / 2.0 - 2.0;
-    let centre = egui::pos2(
-        rect.left() + rect.height() / 2.0 + if *on { travel } else { 0.0 },
-        rect.center().y,
-    );
-    painter.circle_filled(centre, knob, if *on { p.accent_fg } else { p.fg_muted });
-
-    hit.clicked()
-}
-
-/// A number box that can be emptied while it is being typed into.
-fn number<T: std::str::FromStr + ToString + PartialEq>(
-    ui: &mut egui::Ui,
-    typed: &mut String,
-    value: &mut T,
-) -> bool {
-    if ui
-        .add(
-            egui::TextEdit::singleline(typed)
-                .font(style::mono(text::FS_12))
-                .desired_width(90.0),
+/// A row: the title and what it does at the left, the control at the right.
+fn row(title: &'static str, hint: &'static str, control: AnyElement, cx: &App) -> AnyElement {
+    let p = cx.palette();
+    h_flex()
+        .py(px(space::SP_4))
+        .gap(px(space::SP_6))
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(space::SP_1))
+                .child(div().text_size(px(text::FS_13)).child(title))
+                .when(!hint.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .text_size(px(text::FS_12))
+                            .text_color(p.fg_secondary)
+                            .child(hint),
+                    )
+                }),
         )
-        .changed()
-        && let Ok(parsed) = typed.trim().parse::<T>()
-        && parsed != *value
-    {
-        *value = parsed;
-        return true;
-    }
-    false
-}
-
-/// The same, in whole megabytes over a value stored in bytes.
-fn megabytes(ui: &mut egui::Ui, typed: &mut String, value: &mut u64) -> bool {
-    let mut whole = *value / (1 << 20);
-    if number(ui, typed, &mut whole) {
-        *value = whole * (1 << 20);
-        return true;
-    }
-    false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Renders one row in a window of `width` and reports how much height it
-    /// took, and where the control landed.
-    fn probe(width: f32) -> (f32, egui::Rect) {
-        let ctx = egui::Context::default();
-        ctx.set_fonts(style::fonts());
-        let p = Palette::new(Theme::Dark);
-        style::apply(&ctx, &p);
-        let (mut pitch, mut control) = (0.0, egui::Rect::NOTHING);
-
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 400.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let before = ui.cursor().min.y;
-                    row(
-                        ui,
-                        &p,
-                        "Prune on fetch",
-                        "Also drop remote branches.",
-                        |ui| {
-                            control = ui.cursor();
-                            false
-                        },
-                    );
-                    pitch = ui.cursor().min.y - before;
-                });
-            },
-        );
-        out.textures_delta.clear();
-
-        (pitch, control)
-    }
-
-    /// A row is a title, a hint under it and a rule — 35px of text. It was
-    /// taking **77**: `--sp-5` above *and* below, and egui's own vertical gap
-    /// added on top of that three times over, between the space, the row and
-    /// the rule. It takes 57 now, and this holds it there.
-    #[test]
-    fn a_settings_row_does_not_pad_itself_out_of_the_window() {
-        let (pitch, _) = probe(600.0);
-
-        assert!(pitch <= 60.0, "a row takes {pitch}px");
-        assert!(pitch >= 40.0, "a row has collapsed to {pitch}px");
-    }
-
-    /// A row puts its control at the right of whatever room it is given, at
-    /// any width — so nothing inside it may go back to a fixed column. What
-    /// used to cap the column at 660 was the screen around it, not this.
-    #[test]
-    fn a_settings_control_is_at_the_right_of_the_room_there_is() {
-        for width in [500.0, 900.0, 1400.0] {
-            let (_, control) = probe(width);
-            assert!(
-                control.max.x >= width - 40.0,
-                "at {width}px the control stopped at {}",
-                control.max.x
-            );
-        }
-    }
+        .child(div().flex_none().child(control))
+        .into_any_element()
 }

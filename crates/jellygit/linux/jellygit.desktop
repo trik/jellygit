@@ -5,7 +5,7 @@
 #
 # To install for one user, with the binary on PATH:
 #
-#   install -Dm644 crates/jellygit-gpui/linux/jellygit.desktop \
+#   install -Dm644 crates/jellygit/linux/jellygit.desktop \
 #       ~/.local/share/applications/jellygit.desktop
 #   install -Dm644 crates/jellygit/assets/logo/logo.svg \
 #       ~/.local/share/icons/hicolor/scalable/apps/jellygit.svg
@@ -13,7 +13,7 @@
 Type=Application
 Name=jellygit
 Comment=A git client that draws the history as a graph
-Exec=jellygit-gpui %f
+Exec=jellygit %f
 Icon=jellygit
 Terminal=false
 Categories=Development;RevisionControl;

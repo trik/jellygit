@@ -44,7 +44,10 @@ jobs:
 
       - name: Install build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev
+          libwayland-dev libfontconfig-dev libfreetype-dev
 
       - name: Add target
         run: rustup target add ${{ matrix.target }}

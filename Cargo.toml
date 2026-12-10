@@ -1,14 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/jg-git", "crates/jg-graph", "crates/jg-app", "crates/jellygit", "crates/jellygit-gpui"]
-# The GPUI front end is left out of a bare `cargo run` or `cargo build` until
-# it replaces the egui one; `--workspace` and `-p jellygit-gpui` reach it.
-default-members = ["crates/jg-git", "crates/jg-graph", "crates/jg-app", "crates/jellygit"]
+members = ["crates/jg-git", "crates/jg-graph", "crates/jg-app", "crates/jellygit"]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.95"
+# GPUI's macros need `str::trim_prefix`.
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/trik/jellygit"
 authors = ["Marco <marco.marche.tdev@gmail.com>"]
@@ -34,24 +32,6 @@ gix = { version = "0.86", default-features = false, features = [
     "attributes",
     "excludes",
 ] }
-egui = "0.36"
-eframe = { version = "0.36", default-features = false, features = [
-    "default_fonts",
-    "wgpu",
-    "wayland",
-    "x11",
-] }
-# `svg` for the design system's icon set, which is 22 Lucide-shaped glyphs of
-# path data — far more faithful, and far less code, than hand-painting beziers
-# like the gear and the folder. `svg_text` is deliberately left off: none of the
-# glyphs contain text, and it drags in a whole font stack.
-egui_extras = { version = "0.36", features = ["svg"] }
-# `xdg-portal` keeps the picker native on Wayland and avoids linking GTK.
-rfd = { version = "0.17", default-features = false, features = [
-    "xdg-portal",
-    "pollster",
-] }
-
 [profile.release]
 opt-level = 3
 lto = "thin"

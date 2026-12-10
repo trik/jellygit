@@ -3,7 +3,7 @@
 //! front after a while.
 //!
 //! Which remote is meant, when a fetch is overdue and how a divergence is put
-//! into words are `jg_app::remote`, shared with the egui app.
+//! into words are `jg_app::remote`.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};

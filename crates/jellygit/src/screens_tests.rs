@@ -107,7 +107,7 @@ fn a_clone_runs_and_opens(cx: &mut TestAppContext) {
 /// A folder with no repository offers to make one, and opens it once made.
 #[gpui_kit::test]
 fn an_empty_folder_becomes_a_repository(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join(format!("jellygit-gpui-init-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jellygit-test-init-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (window, app) = launch(cx, startup(Some(dir.clone()), Session::default()));

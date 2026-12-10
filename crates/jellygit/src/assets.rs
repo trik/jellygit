@@ -1,7 +1,7 @@
 //! The icons, and where GPUI finds them.
 //!
-//! The design system's own glyphs, the same SVGs the egui app draws, are served
-//! under `jellygit/`; everything else is asked of gpui-kit's assets, which its
+//! The design system's own glyphs, in `assets/icons`, are served under
+//! `jellygit/`; everything else is asked of gpui-kit's assets, which its
 //! components draw their own icons from.
 
 use std::borrow::Cow;
@@ -53,7 +53,7 @@ macro_rules! glyphs {
         /// The SVG for `name`, one of the files above.
         fn glyph(name: &str) -> Option<&'static [u8]> {
             match name {
-                $($file => Some(include_bytes!(concat!("../../jellygit/assets/icons/", $file))),)*
+                $($file => Some(include_bytes!(concat!("../assets/icons/", $file))),)*
                 _ => None,
             }
         }

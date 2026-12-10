@@ -1,7 +1,7 @@
 //! The command palette, on Ctrl+K: everything jellygit can do, by name.
 //!
 //! How a query ranks the commands, and where the cursor is, are
-//! `jg_app::commands`, shared with the egui app.
+//! `jg_app::commands`.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};

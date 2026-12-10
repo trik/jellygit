@@ -1,6 +1,6 @@
 # Pinned per-project rather than relying on whatever `stable` happens to be:
-# GPUI's macros use `str::trim_prefix`, stable from 1.100 (egui 0.36 needs only
-# 1.95), and pinning keeps the build reproducible for anyone who clones this
+# GPUI's macros use `str::trim_prefix`, stable from 1.100, and pinning keeps
+# the build reproducible for anyone who clones this
 # without disturbing other projects on the same machine.
 [toolchain]
 channel = "1.100.1"

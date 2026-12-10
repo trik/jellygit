@@ -1,10 +1,8 @@
 //! One open repository: its worker, and what the worker has said so far.
 //!
-//! The worker is `jg_app`'s, unchanged. What differs from the egui app is how
-//! its replies are noticed. egui redraws every frame and drains them as it
-//! goes; GPUI draws only when told something changed, so the worker's wake-up
-//! is a message on a channel that a task on the UI thread waits on, and each
-//! one drains whatever has arrived and redraws once.
+//! The worker is `jg_app`'s. GPUI draws only when told something changed, so
+//! the worker's wake-up is a message on a channel that a task on the UI thread
+//! waits on, and each one drains whatever has arrived and redraws once.
 //!
 //! How each part of the tab is drawn lives beside the part: the history in
 //! `history.rs`, the sidebar in `sidebar.rs`, the commit in `detail.rs`.

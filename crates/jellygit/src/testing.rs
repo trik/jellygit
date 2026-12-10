@@ -86,7 +86,7 @@ pub fn until(
 /// A fresh repository with two commits and one stash on top, made with the
 /// real `git`, in a folder of its own under the temp directory.
 pub fn with_a_stash(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jellygit-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let git = |args: &[&str]| {
@@ -117,7 +117,7 @@ pub fn with_a_stash(name: &str) -> PathBuf {
 /// changed in two places far enough apart to be two hunks, and `new.txt`
 /// untracked.
 pub fn with_changes(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jellygit-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let git = |args: &[&str]| run_git(&dir, args);
@@ -137,7 +137,7 @@ pub fn with_changes(name: &str) -> PathBuf {
 /// A bare repository standing in for a server, and a clone of it with one
 /// commit pushed: `(clone, server)`.
 pub fn with_remote(name: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("jellygit-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let (server, clone) = (root.join("server.git"), root.join("clone"));
@@ -177,7 +177,7 @@ pub fn pushed_elsewhere(server: &Path, message: &str) {
 /// A repository stopped mid-merge: `main` and `other` both changed the one
 /// line of `a.txt`, and `main` is merging `other`.
 pub fn with_a_conflict(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jellygit-gpui-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jellygit-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     run_git(&dir, &["init", "-q", "-b", "main"]);

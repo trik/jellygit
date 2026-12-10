@@ -28,11 +28,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Only what the workspace needs to *build*: eframe reaches Wayland, X11
-      # and the GPU through dlopen at runtime, and rfd is built against
-      # xdg-portal rather than GTK, so none of that needs headers here.
+      # What GPUI links against on Linux: xcb and xkbcommon for X11, Wayland,
+      # and fontconfig and freetype for its text system.
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev
+          libwayland-dev libfontconfig-dev libfreetype-dev
 
       - uses: Swatinem/rust-cache@v2
 
@@ -58,7 +60,10 @@ jobs:
 
       - name: Install build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev
+          libwayland-dev libfontconfig-dev libfreetype-dev
 
       # The suite builds fixtures with the real `git` binary rather than
       # mocking it, so the git on the runner is part of what is under test.

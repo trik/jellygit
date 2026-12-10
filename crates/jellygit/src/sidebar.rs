@@ -2,8 +2,8 @@
 //! grouped by the prefixes in their names; a click goes to the commit a ref
 //! points at, and the eye beside one keeps it out of the history.
 //!
-//! What is folded is the app's setting, shared with the egui app's sidebar,
-//! so a section folded once stays folded.
+//! What is folded is the app's setting, one for every tab, so a section
+//! folded once stays folded.
 
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;

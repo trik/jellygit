@@ -2,8 +2,8 @@
 //! it is drawn (`changes.rs`).
 //!
 //! The rules — what can be committed, which files a click picks, which lines
-//! of a patch — are `jg_app::changes`, shared with the egui app. What is here
-//! is how they meet GPUI: the text boxes, the diff view built from a patch,
+//! of a patch — are `jg_app::changes`. What is here is how
+//! they meet GPUI: the text boxes, the diff view built from a patch,
 //! and the writes sent to the worker.
 
 use std::rc::Rc;

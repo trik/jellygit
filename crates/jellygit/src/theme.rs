@@ -12,7 +12,7 @@ use jg_app::tokens::{self, Theme};
 /// The palette, already in GPUI's colour type. See [`tokens::Palette`].
 pub type Palette = tokens::Palette<Hsla>;
 
-/// The UI face and the code face, as the egui app embeds them.
+/// The UI face and the code face, embedded.
 pub const UI_FONT: &str = "Hanken Grotesk";
 pub const CODE_FONT: &str = "JetBrains Mono";
 
@@ -45,9 +45,7 @@ impl ActivePalette for App {
 pub fn load_fonts(cx: &App) {
     macro_rules! font {
         ($file:literal) => {
-            std::borrow::Cow::Borrowed(
-                &include_bytes!(concat!("../../jellygit/assets/fonts/", $file))[..],
-            )
+            std::borrow::Cow::Borrowed(&include_bytes!(concat!("../assets/fonts/", $file))[..])
         };
     }
     cx.text_system()

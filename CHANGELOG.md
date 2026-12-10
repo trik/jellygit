@@ -7,6 +7,15 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **jellygit is drawn with GPUI now, not egui.** The same screens and the
+  same design, with the work under the UI — the worker, settings, the session,
+  search, the palette's commands — moved to `jg-app` and shared while the two
+  ran side by side. Settings, the session and the recent list carry over. The
+  egui app as it last was is kept on the `egui-final` branch.
+- **Dialogs close on Escape, or a click beside them.**
+
 ## [0.2.0] - 2026-09-24
 
 Mostly about living in the app rather than visiting it: several repositories

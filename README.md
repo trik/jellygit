@@ -66,7 +66,7 @@ window is tall, not what the repository is big.
 | `jg-graph` | Assigns commits to lanes and emits the segments to paint. Pure; knows nothing about git. |
 | `jg-git`   | Repository access. Reads go through gitoxide; writes shell out to the `git` binary so credential helpers, hooks and config all behave exactly as they do on the command line. |
 | `jg-app`   | Everything under the UI that is not git itself: the worker thread the UI hands git work to, settings, the session, recent repositories, hidden refs, the file watcher, history search, the command palette's commands. Knows no UI toolkit. |
-| `jellygit` | The [egui] application: repository browsing, the graph canvas, diffs. |
+| `jellygit` | The [GPUI] application, on [gpui-kit]: repository browsing, the graph, diffs, the Changes and Conflicts screens. Its tests drive the real window headless, with real clicks against real repositories. |
 
 ## Installing
 
@@ -126,5 +126,6 @@ cargo clippy --all-targets -- -D warnings
 MIT OR Apache-2.0, at your option.
 
 [gitoxide]: https://github.com/GitoxideLabs/gitoxide
-[egui]: https://github.com/emilk/egui
+[GPUI]: https://www.gpui.rs
+[gpui-kit]: https://crates.io/crates/gpui-kit
 [release]: https://github.com/trik/jellygit/releases

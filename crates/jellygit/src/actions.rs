@@ -2,7 +2,7 @@
 //! menus that offer it, and the dialogs that ask before it is done.
 //!
 //! The list of commit actions, their wording and when each is allowed are
-//! `jg_app::actions`, shared with the egui app.
+//! `jg_app::actions`.
 
 use std::collections::HashSet;
 
@@ -427,7 +427,7 @@ impl Tab {
             let tab = tab.clone();
             let enabled = action.enabled(ready, on_branch);
             // A menu item has no tooltip: one that is off says why beneath
-            // itself, as the egui app's does on hover.
+            // itself.
             let item = if enabled {
                 PopupMenuItem::new(action.label())
             } else {

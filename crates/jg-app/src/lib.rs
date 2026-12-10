@@ -3,8 +3,8 @@
 //! recent list, hidden refs, the file watcher, history search and the command
 //! palette's commands.
 //!
-//! Nothing here depends on a UI toolkit, so the egui front end and the GPUI
-//! one share it while the second is being built.
+//! Nothing here depends on a UI toolkit: it is tested without a window, and a
+//! front end is only how it is drawn.
 
 pub mod actions;
 pub mod changes;
