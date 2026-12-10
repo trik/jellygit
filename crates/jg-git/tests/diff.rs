@@ -383,6 +383,58 @@ fn a_large_unchanged_region_is_elided_into_hunks() {
     );
 }
 
+/// Two changes closer together than the context around them: the lines
+/// between belong to both, but are shown once. The first change's trailing
+/// context used to run on into the second, repeating lines — and as a patch
+/// its hunks overlapped, which the diff view refuses to read at all.
+#[test]
+fn changes_close_together_share_their_context_without_repeating_it() {
+    let f = Fixture::empty();
+    let body: String = (0..30)
+        .map(|i| {
+            format!(
+                "line {i}
+"
+            )
+        })
+        .collect();
+    std::fs::write(f.path().join("f.txt"), &body).unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "--quiet", "-m", "base"]);
+
+    let changed = body
+        .replace(
+            "line 10
+", "ten
+",
+        )
+        .replace(
+            "line 12
+", "twelve
+",
+        );
+    std::fs::write(f.path().join("f.txt"), &changed).unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "--quiet", "-m", "change"]);
+
+    let repo = Repo::open(f.path()).unwrap();
+    let diff = repo.file_diff(head_of(&repo), "f.txt").unwrap();
+
+    let old: Vec<u32> = diff
+        .lines
+        .iter()
+        .filter_map(|l| match l {
+            DiffLine::Context { old, .. } | DiffLine::Removed { old, .. } => Some(*old),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        old.windows(2).all(|w| w[0] < w[1]),
+        "each old line once, in order: {old:?}"
+    );
+    assert_eq!(old, (8..=16).collect::<Vec<_>>());
+}
+
 #[test]
 fn asking_for_a_path_that_did_not_change_is_an_empty_diff() {
     let f = Fixture::empty();

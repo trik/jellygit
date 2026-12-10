@@ -70,6 +70,9 @@ pub enum Shown {
     Binary,
     /// Nothing changed in the text: a mode change, or an empty file added.
     Empty,
+    /// A diff the view could not read, and why: said, rather than passed off
+    /// as a file with nothing in it.
+    Unreadable(String),
 }
 
 pub struct Tab {
@@ -516,7 +519,7 @@ impl Tab {
         } else {
             match DiffFile::parse(&patch::text(path, diff)) {
                 Ok(files) => Shown::Diff(cx.new(|cx| DiffState::new(files, cx))),
-                Err(_) => Shown::Empty,
+                Err(e) => Shown::Unreadable(e.to_string()),
             }
         });
     }

@@ -39,6 +39,8 @@ pub enum WorkDiff {
     Whole(Entity<DiffState>),
     Binary,
     Empty,
+    /// A diff the view could not read, and why.
+    Unreadable(String),
 }
 
 /// The stash dialog, while it is open.
@@ -472,7 +474,7 @@ fn work_diff(
         return match whole.filter(|w| !w.lines.is_empty()) {
             Some(whole) => match DiffFile::parse(&patch::text(path, whole)) {
                 Ok(files) => WorkDiff::Whole(cx.new(|cx| DiffState::new(files, cx))),
-                Err(_) => WorkDiff::Empty,
+                Err(e) => WorkDiff::Unreadable(e.to_string()),
             },
             None => WorkDiff::Empty,
         };
@@ -505,13 +507,13 @@ fn work_diff(
             lines,
             binary: false,
         };
-        if let Ok(mut file) = DiffFile::parse(&patch::text(&name, &one)) {
-            parsed.append(&mut file);
-            files.push(name);
+        match DiffFile::parse(&patch::text(&name, &one)) {
+            Ok(mut file) => {
+                parsed.append(&mut file);
+                files.push(name);
+            }
+            Err(e) => return WorkDiff::Unreadable(e.to_string()),
         }
-    }
-    if files.len() != patch.hunks.len() {
-        return WorkDiff::Empty;
     }
     WorkDiff::Hunks {
         state: cx.new(|cx| DiffState::new(parsed, cx)),

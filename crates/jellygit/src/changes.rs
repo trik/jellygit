@@ -547,6 +547,9 @@ impl Tab {
                 note("A binary file: there are no lines to show.", p.fg_muted)
             }
             (Some(_), Some(WorkDiff::Empty)) => note("No changes to the text.", p.fg_muted),
+            (Some(_), Some(WorkDiff::Unreadable(why))) => {
+                note(format!("This diff could not be shown: {why}"), p.danger)
+            }
             (Some(_), Some(WorkDiff::Whole(state))) => Diff::new(state)
                 .line_number(true)
                 .soft_wrap(self.wrap)
@@ -848,7 +851,7 @@ fn status_color(p: &Palette, entry: &StatusEntry, side: Side) -> Hsla {
     }
 }
 
-fn note(message: &'static str, color: Hsla) -> AnyElement {
+fn note(message: impl Into<SharedString>, color: Hsla) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -856,7 +859,7 @@ fn note(message: &'static str, color: Hsla) -> AnyElement {
         .justify_center()
         .text_size(px(text::FS_12))
         .text_color(color)
-        .child(message)
+        .child(message.into())
         .into_any_element()
 }
 

@@ -249,3 +249,40 @@ fn a_stash_opens_in_the_commit_pane(cx: &mut TestAppContext) {
         })
     });
 }
+
+/// A commit that changes one file shows that file's diff, not a note that
+/// there is nothing in it.
+#[gpui_kit::test]
+fn a_commit_of_one_file_shows_its_diff(cx: &mut TestAppContext) {
+    let dir = with_a_stash("one-file");
+    let (window, _app, tab) = opened_at(cx, dir);
+    let second = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let State::Open(loaded) = &tab.read(cx).state else {
+                return None;
+            };
+            loaded
+                .commits
+                .iter()
+                .position(|c| c.summary() == Some("second"))
+        })
+    };
+    until(cx, "the commit's text", |cx| second(cx).is_some());
+    let row = second(cx).unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("commit", row), cx);
+    })
+    .unwrap();
+    until(cx, "the diff", |cx| {
+        cx.read(|cx| tab.read(cx).detail.diff.is_some())
+    });
+    cx.read(|cx| {
+        let d = &tab.read(cx).detail;
+        assert!(
+            matches!(d.diff, Some(Shown::Diff(_))),
+            "a diff for {:?}",
+            d.file
+        );
+    });
+}

@@ -284,17 +284,20 @@ impl Tab {
                 .into_any_element(),
             Some(Shown::Binary) => note("A binary file: there are no lines to show.", p.fg_muted),
             Some(Shown::Empty) => note("No changes to the text.", p.fg_muted),
+            Some(Shown::Unreadable(why)) => {
+                note(format!("This diff could not be shown: {why}"), p.danger)
+            }
             None if self.detail.file.is_some() => note("reading the diff…", p.fg_muted),
             None => div().into_any_element(),
         }
     }
 }
 
-fn note(text: &'static str, color: Hsla) -> AnyElement {
+fn note(message: impl Into<SharedString>, color: Hsla) -> AnyElement {
     div()
         .p(px(space::SP_6))
         .text_size(px(text::FS_12))
         .text_color(color)
-        .child(text)
+        .child(message.into())
         .into_any_element()
 }

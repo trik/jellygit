@@ -950,7 +950,8 @@ fn unified(path: Option<&str>, before: &[u8], after: &[u8], context_lines: u32) 
         text,
     };
 
-    for hunk in diff.hunks() {
+    let hunks: Vec<_> = diff.hunks().collect();
+    for (i, hunk) in hunks.iter().enumerate() {
         let leading = hunk.before.start.saturating_sub(context_lines);
         if leading > cursor || out.is_empty() && leading > 0 {
             let section = path
@@ -987,7 +988,11 @@ fn unified(path: Option<&str>, before: &[u8], after: &[u8], context_lines: u32) 
         drift += hunk.after.len() as i64 - hunk.before.len() as i64;
 
         // Trailing context, bounded by the start of whatever comes next.
-        let trailing = (hunk.before.end + context_lines).min(input.before.len() as u32);
+        // A change closer than that is the next hunk's, and its own lines.
+        let next = hunks
+            .get(i + 1)
+            .map_or(input.before.len() as u32, |h| h.before.start);
+        let trailing = (hunk.before.end + context_lines).min(next);
         for line in hunk.before.end..trailing {
             out.push(context(line, drift, text(input.before[line as usize])));
         }
