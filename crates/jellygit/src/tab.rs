@@ -115,8 +115,9 @@ pub struct Tab {
     saves: bool,
     watch: Option<Watch>,
     watching: Option<PathBuf>,
-    /// What is going on inside each cloned submodule, by path.
-    pub submodule_states: std::collections::HashMap<String, jg_git::Submodule>,
+    /// What is going on inside each cloned submodule, by path, once it has
+    /// been read. One with nothing going on is left out.
+    pub submodule_states: Option<std::collections::HashMap<String, jg_git::Submodule>>,
     /// Where the focus is held while a dialog is open.
     pub dialog_focus: FocusHandle,
     /// Whether the rows' text is still being read, which a search counts over.
@@ -498,6 +499,24 @@ impl Tab {
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
+    /// Whether the submodule `entry` is checked out somewhere other than
+    /// where this repository records it, and whether it has changes of its
+    /// own.
+    ///
+    /// The status, refreshed whenever the files change, has the last word:
+    /// `entry` was read with the history, which is not read again when only
+    /// a submodule moves, so on its own it goes on saying "moved" after the
+    /// submodule is put back.
+    pub fn submodule_shows(&self, entry: &jg_git::SubmoduleEntry) -> (bool, bool) {
+        match &self.submodule_states {
+            Some(states) => {
+                let state = states.get(&entry.path).copied().unwrap_or_default();
+                (state.commit_changed, state.dirty())
+            }
+            None => (entry.moved(), false),
+        }
+    }
+
     pub fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(id) = self.detail.commit else { return };
         self.detail.file = Some(path.clone());
@@ -615,7 +634,7 @@ impl Tab {
                         self.filling = false;
                     }
                 }
-                Reply::Submodules(states) => self.submodule_states = states,
+                Reply::Submodules(states) => self.submodule_states = Some(states),
                 Reply::Conflict { path, file } => self.conflicts.loaded(&path, file.map(|f| *f)),
                 Reply::SubmoduleConflict { path, conflict } => {
                     self.conflicts.loaded_submodule(&path, conflict)

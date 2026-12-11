@@ -105,6 +105,19 @@ pub fn classify(path: &Path, git_dir: &Path) -> Change {
         // status rather than with the history.
         "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "REBASE_HEAD" | "MERGE_MSG"
         | "rebase-merge" | "rebase-apply" | "sequencer" => Change::Work,
+        // A submodule's own administrative files, `modules/<path>/…`. Its
+        // `HEAD`, branches and index are what decide whether it is where
+        // this repository records it, and committing or resetting in it can
+        // move them without touching one file of its working tree. Its
+        // objects and logs are churn here as at the top.
+        "modules" => {
+            let rest: Vec<&str> = parts.collect();
+            let moves = rest
+                .iter()
+                .any(|part| matches!(*part, "HEAD" | "index" | "refs" | "packed-refs"))
+                && !rest.iter().any(|part| matches!(*part, "objects" | "logs"));
+            if moves { Change::Work } else { Change::Nothing }
+        }
         // Loose and packed objects, reflogs, hooks, the editor's scratch
         // message, `FETCH_HEAD`, `ORIG_HEAD`, config, worktree metadata. A
         // fetch writes tens of thousands of these and none of them changes
@@ -269,6 +282,22 @@ mod tests {
     #[test]
     fn a_build_directory_is_still_the_working_tree() {
         assert_eq!(of("/repo/target/debug/thing"), Change::Work);
+    }
+
+    /// The superproject's status is what says a submodule moved, so its
+    /// `HEAD` or a branch in it moving is worth one; its objects are not.
+    #[test]
+    fn a_submodule_moving_is_worth_a_status() {
+        assert_eq!(of("/repo/.git/modules/lib/HEAD"), Change::Work);
+        assert_eq!(of("/repo/.git/modules/lib/refs/heads/main"), Change::Work);
+        assert_eq!(of("/repo/.git/modules/lib/index"), Change::Work);
+        assert_eq!(of("/repo/.git/modules/a/b/modules/c/HEAD"), Change::Work);
+        assert_eq!(
+            of("/repo/.git/modules/lib/objects/ab/cdef"),
+            Change::Nothing
+        );
+        assert_eq!(of("/repo/.git/modules/lib/logs/HEAD"), Change::Nothing);
+        assert_eq!(of("/repo/.git/modules/lib/HEAD.lock"), Change::Nothing);
     }
 
     #[test]

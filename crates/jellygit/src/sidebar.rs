@@ -552,18 +552,14 @@ impl Tab {
             .iter()
             .enumerate()
             .map(|(i, entry)| {
-                let state = self
-                    .submodule_states
-                    .get(&entry.path)
-                    .copied()
-                    .unwrap_or_default();
+                let (moved, dirty) = self.submodule_shows(entry);
                 // Both at once is the ordinary case for a submodule being
                 // worked in, and they call for different things: both said.
                 let mut notes = Vec::new();
-                if entry.moved() || state.commit_changed {
+                if moved {
                     notes.push("moved");
                 }
-                if state.dirty() {
+                if dirty {
                     notes.push("changes inside");
                 }
                 // Not cloned overrides: an empty directory has nothing in it

@@ -211,6 +211,64 @@ fn a_submodule_opens_in_a_tab(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| app.read(cx).tabs.len()), 2);
 }
 
+/// What the sidebar says about the one submodule: (moved, changes inside).
+fn submodule_shows(
+    tab: &gpui_kit::Entity<crate::tab::Tab>,
+    cx: &mut TestAppContext,
+) -> (bool, bool) {
+    cx.read(|cx| {
+        let t = tab.read(cx);
+        let entry = &t.loaded().expect("open").submodules[0];
+        t.submodule_shows(entry)
+    })
+}
+
+/// Work done inside a submodule — in its own tab, or anywhere — shows in
+/// the superproject's sidebar as it happens. Opened while the submodule is
+/// moved, it says so; put back, it stops saying so, even when only the
+/// submodule's `HEAD` went back and not one file; committed in again, it
+/// says so again.
+#[gpui_kit::test]
+fn the_submodules_panel_follows_work_inside_one(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("follow-inner");
+    let outer = with_changes("follow-outer");
+    run_git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    run_git(&outer, &["commit", "-q", "-m", "a submodule"]);
+    let lib = outer.join("lib");
+    std::fs::write(lib.join("more.txt"), "more\n").unwrap();
+    run_git(&lib, &["add", "."]);
+    run_git(&lib, &["commit", "-q", "-m", "more"]);
+
+    let (_window, _app, tab) = opened_at(cx, outer.clone());
+    until(cx, "the submodule's state", |cx| {
+        cx.read(|cx| tab.read(cx).submodule_states.is_some())
+    });
+    assert_eq!(submodule_shows(&tab, cx), (true, false));
+
+    run_git(&lib, &["reset", "-q", "--soft", "HEAD~1"]);
+    until(
+        cx,
+        "the submodule to show as back, with a change inside",
+        |cx| submodule_shows(&tab, cx) == (false, true),
+    );
+
+    run_git(&lib, &["commit", "-q", "-m", "more again"]);
+    until(cx, "the submodule to show as moved again", |cx| {
+        submodule_shows(&tab, cx) == (true, false)
+    });
+}
+
 /// Escape in the search box clears the search.
 #[gpui_kit::test]
 fn escape_clears_the_search(cx: &mut TestAppContext) {
