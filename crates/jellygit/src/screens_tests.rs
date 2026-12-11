@@ -144,7 +144,7 @@ fn the_palette_runs_what_was_typed(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| app.read(cx).palette.commands.open));
 }
 
-/// Ctrl+Enter in the message box commits what is staged.
+/// Ctrl+Enter (Cmd+Enter on macOS) in the message box commits what is staged.
 #[gpui_kit::test]
 fn ctrl_enter_commits(cx: &mut TestAppContext) {
     let dir = with_changes("ctrl-enter");
@@ -156,7 +156,7 @@ fn ctrl_enter_commits(cx: &mut TestAppContext) {
     });
     type_into(window, "summary", "by the keyboard", cx);
     cx.update_window(window.into(), |_, window, cx| {
-        window.press("ctrl-enter", cx)
+        window.press("secondary-enter", cx)
     })
     .unwrap();
     until(cx, "the commit", |cx| {
@@ -281,7 +281,7 @@ fn escape_clears_the_search(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| tab.read(cx).search.query.is_empty()));
 }
 
-/// Ctrl+S lists the stashes; Pop there puts one back.
+/// Ctrl+S (Cmd+S on macOS) lists the stashes; Pop there puts one back.
 #[gpui_kit::test]
 fn ctrl_s_lists_the_stashes(cx: &mut TestAppContext) {
     let dir = crate::testing::with_a_stash("stash-list");
@@ -289,8 +289,10 @@ fn ctrl_s_lists_the_stashes(cx: &mut TestAppContext) {
     until(cx, "the stashes", |cx| {
         cx.read(|cx| !tab.read(cx).stashes.is_empty())
     });
-    cx.update_window(window.into(), |_, window, cx| window.press("ctrl-s", cx))
-        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("secondary-s", cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     assert!(cx.read(|cx| tab.read(cx).acts.stashes), "the list is open");
     click(window, "list-pop-0", cx);
@@ -300,12 +302,14 @@ fn ctrl_s_lists_the_stashes(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| tab.read(cx).acts.stashes));
 }
 
-/// Ctrl+K opens the palette with nothing focused yet, as at startup.
+/// Ctrl+K (Cmd+K on macOS) opens the palette with nothing focused yet, as at startup.
 #[gpui_kit::test]
 fn ctrl_k_opens_the_palette(cx: &mut TestAppContext) {
     let (window, app, _tab) = opened_at(cx, with_changes("ctrl-k"));
-    cx.update_window(window.into(), |_, window, cx| window.press("ctrl-k", cx))
-        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("secondary-k", cx)
+    })
+    .unwrap();
     cx.run_until_parked();
     assert!(cx.read(|cx| app.read(cx).palette.commands.open));
 }
