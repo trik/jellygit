@@ -601,3 +601,34 @@ fn hiding_the_checked_out_branch_keeps_it() {
 
     assert_eq!(log.len(), 1);
 }
+
+/// Commits made in the same second, with a branch on every one: newest
+/// first cannot tell them apart, so the walk has to put each child before
+/// its parent itself. A parent above its child drew the graph upside down
+/// there, and left the row under HEAD something other than its parent.
+#[test]
+fn commits_made_in_the_same_second_come_children_first() {
+    let f = Fixture::empty();
+    f.commit("base");
+    f.freeze(true);
+    for n in 0..8 {
+        f.commit(&format!("c{n}"));
+        f.git(&["branch", &format!("at-{n}")]);
+    }
+    f.freeze(false);
+
+    let walk = f.repo().walk(100, Scope::All).unwrap();
+
+    let row: std::collections::HashMap<_, _> =
+        walk.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    for (i, commit) in walk.iter().enumerate() {
+        for parent in &commit.parents {
+            assert!(
+                row[parent] > i,
+                "row {i} has its parent above it, at {}",
+                row[parent]
+            );
+        }
+    }
+    assert_eq!(walk.len(), 9);
+}

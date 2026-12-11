@@ -668,7 +668,7 @@ impl Repo {
             });
         }
 
-        Ok(out)
+        Ok(children_first(out))
     }
 
     /// Read the message and author of each of `ids`, in the order given.
@@ -858,6 +858,54 @@ impl Repo {
 
         Ok(Some(object.data.clone()))
     }
+}
+
+/// `commits` in the order they came, except that none is before a child of
+/// its that is also listed.
+///
+/// Newest first is the order the walk is asked for, and between two
+/// branches' tips made in the same second it has nothing to go by: a rebase
+/// or a script makes whole runs of commits in one second, and the parent of
+/// one tip could come out above it. Everything that newest first does
+/// decide is kept: an order that already has every child above its parents
+/// comes back as it was. Kahn's sort, always taking the earliest commit that
+/// is free to go.
+fn children_first(commits: Vec<Commit>) -> Vec<Commit> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+
+    let row: HashMap<ObjectId, usize> =
+        commits.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    // How many of each commit's children are still to be placed.
+    let mut waiting = vec![0usize; commits.len()];
+    for commit in &commits {
+        for parent in &commit.parents {
+            if let Some(&p) = row.get(parent) {
+                waiting[p] += 1;
+            }
+        }
+    }
+    let mut free: BinaryHeap<Reverse<usize>> = (0..commits.len())
+        .filter(|&i| waiting[i] == 0)
+        .map(Reverse)
+        .collect();
+    let mut order = Vec::with_capacity(commits.len());
+    while let Some(Reverse(i)) = free.pop() {
+        order.push(i);
+        for parent in &commits[i].parents {
+            if let Some(&p) = row.get(parent) {
+                waiting[p] -= 1;
+                if waiting[p] == 0 {
+                    free.push(Reverse(p));
+                }
+            }
+        }
+    }
+    if order.iter().enumerate().all(|(at, &i)| at == i) {
+        return commits;
+    }
+    let mut slots: Vec<Option<Commit>> = commits.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Diff two versions of a file, either of which may be absent.

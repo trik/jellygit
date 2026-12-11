@@ -56,7 +56,11 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      # The whole history: some of the app's tests are about jellygit's own,
+      # and a shallow clone is one commit of it.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install build dependencies
         if: runner.os == 'Linux'
@@ -74,5 +78,7 @@ jobs:
 
       # Builds the binary as well as the libraries, which is what makes this a
       # genuine answer to "does it compile on Windows and macOS".
+      # Every crate's tests, even after one crate's fail: a failure in one
+      # should not hide what the others would have said.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

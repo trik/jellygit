@@ -22,6 +22,8 @@ pub struct Fixture {
     /// time. Equal timestamps would leave newest-first ordering ambiguous and
     /// make the history tests flaky.
     tick: Cell<i64>,
+    /// Holds the clock still, for the tests that are about equal times.
+    frozen: Cell<bool>,
 }
 
 impl Fixture {
@@ -31,6 +33,7 @@ impl Fixture {
         let f = Fixture {
             dir,
             tick: Cell::new(0),
+            frozen: Cell::new(false),
         };
         f.git(&["init", "-b", "main", "--quiet"]);
         f.git(&["config", "user.name", "Test"]);
@@ -49,6 +52,12 @@ impl Fixture {
         // it here is what makes them agree.
         f.git(&["config", "core.autocrlf", "false"]);
         f
+    }
+
+    /// Stop the clock, or start it again: while stopped, every commit is
+    /// made at the same second, as a rebase or a script makes them.
+    pub fn freeze(&self, frozen: bool) {
+        self.frozen.set(frozen);
     }
 
     pub fn path(&self) -> &Path {
@@ -89,7 +98,9 @@ impl Fixture {
     /// *wants* to fail — a conflicting merge, say.
     pub fn try_git(&self, args: &[&str]) -> Result<String, String> {
         let at = format!("@{} +0000", EPOCH + self.tick.get() * 60);
-        self.tick.set(self.tick.get() + 1);
+        if !self.frozen.get() {
+            self.tick.set(self.tick.get() + 1);
+        }
 
         let out = Command::new("git")
             .args(args)

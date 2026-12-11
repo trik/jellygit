@@ -103,6 +103,7 @@ pub fn with_a_stash(name: &str) -> PathBuf {
         );
     };
     git(&["init", "-q", "-b", "main"]);
+    settle_config(&dir);
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "first"]);
@@ -122,6 +123,7 @@ pub fn with_changes(name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let git = |args: &[&str]| run_git(&dir, args);
     git(&["init", "-q", "-b", "main"]);
+    settle_config(&dir);
     let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
     std::fs::write(dir.join("a.txt"), lines.join("\n") + "\n").unwrap();
     git(&["add", "."]);
@@ -143,6 +145,7 @@ pub fn with_remote(name: &str) -> (PathBuf, PathBuf) {
     let (server, clone) = (root.join("server.git"), root.join("clone"));
     run_git(&root, &["init", "-q", "--bare", "-b", "main", "server.git"]);
     run_git(&root, &["clone", "-q", "server.git", "clone"]);
+    settle_config(&clone);
     std::fs::write(clone.join("a.txt"), "one\n").unwrap();
     run_git(&clone, &["add", "."]);
     run_git(&clone, &["commit", "-q", "-m", "first"]);
@@ -181,6 +184,7 @@ pub fn with_a_conflict(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     run_git(&dir, &["init", "-q", "-b", "main"]);
+    settle_config(&dir);
     commit_file(&dir, "a.txt", "base");
     run_git(&dir, &["checkout", "-q", "-b", "other"]);
     commit_file(&dir, "a.txt", "theirs");
@@ -193,6 +197,21 @@ pub fn with_a_conflict(name: &str) -> PathBuf {
         .args(["merge", "-q", "other"])
         .output();
     dir
+}
+
+/// Give the repository at `dir` what the app's own git needs from config,
+/// in its local config.
+///
+/// The fixtures' own commands name a test user with `-c`, but what the app
+/// runs takes the machine's config, and a CI runner has no identity in it:
+/// every commit, reword, rebase and merge the app made there failed. A
+/// signing key, where one is configured, would be needed for the same
+/// reason, and `core.autocrlf` would change what a reset writes back.
+fn settle_config(dir: &Path) {
+    run_git(dir, &["config", "user.name", "Test"]);
+    run_git(dir, &["config", "user.email", "test@example.com"]);
+    run_git(dir, &["config", "commit.gpgsign", "false"]);
+    run_git(dir, &["config", "core.autocrlf", "false"]);
 }
 
 /// Run git in `dir` as a test user, and return what it printed.
