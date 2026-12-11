@@ -475,12 +475,20 @@ impl Tab {
         };
         let mut menu = menu;
         if !is_head {
+            // A remote branch is checked out as a local one: checking out
+            // the remote ref itself would leave `HEAD` detached.
+            let remote = kind == RefKind::RemoteBranch;
             let n = name.clone();
             menu = menu.item(
                 PopupMenuItem::new("Check out")
                     .disabled(!ready)
                     .on_click(act(Box::new(move |t, _, cx| {
-                        t.write(Write::Checkout(n.clone()), cx)
+                        let write = if remote {
+                            Write::CheckoutRemote(n.clone())
+                        } else {
+                            Write::Checkout(n.clone())
+                        };
+                        t.write(write, cx)
                     }))),
             );
         }

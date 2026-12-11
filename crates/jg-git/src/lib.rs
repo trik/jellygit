@@ -25,7 +25,8 @@ pub use conflict::{
 pub use patch::{Chosen, Patch, PatchHunk, PatchLine, PatchLineKind};
 pub use stash::{Applied, Stash, StashScope};
 pub use work::{
-    FileStatus, Integrate, Integrated, Lines, Pulled, Pushed, Reset, Status, StatusEntry, Submodule,
+    FileStatus, Followed, Integrate, Integrated, Lines, Pulled, Pushed, RemoteCheckout, Reset,
+    Status, StatusEntry, Submodule,
 };
 
 /// Anything that can go wrong reading or changing a repository.

@@ -604,6 +604,61 @@ fn checking_out_a_commit_detaches_head() {
     );
 }
 
+/// A fixture with `team/topic` on `origin` only, a commit past `main`.
+fn with_a_remote_branch(f: &Fixture) -> (tempfile::TempDir, String) {
+    f.commit("one");
+    let origin = f.add_remote("origin");
+    f.git(&["checkout", "--quiet", "-b", "team/topic"]);
+    let tip = f.commit("two");
+    f.git(&["push", "--quiet", "origin", "team/topic"]);
+    f.git(&["checkout", "--quiet", "main"]);
+    f.git(&["branch", "--quiet", "-D", "team/topic"]);
+    (origin, tip)
+}
+
+/// Picking `origin/team/topic` lands on a branch, not a detached `HEAD`:
+/// a new `team/topic`, tracking it.
+#[test]
+fn checking_out_a_remote_branch_makes_a_local_one_that_tracks_it() {
+    let f = Fixture::empty();
+    let (_origin, tip) = with_a_remote_branch(&f);
+
+    let done = f
+        .repo()
+        .checkout_remote("origin/team/topic")
+        .expect("checkout");
+
+    assert_eq!(done.branch, "team/topic");
+    assert!(done.created);
+    let head = f.repo().head().expect("head");
+    assert_eq!(head.branch.as_deref(), Some("team/topic"));
+    assert_eq!(head.target.map(|id| id.to_string()), Some(tip));
+    assert_eq!(
+        f.git(&["rev-parse", "--abbrev-ref", "team/topic@{upstream}"]),
+        "origin/team/topic"
+    );
+}
+
+/// With a local branch of that name already, that is the one checked out,
+/// where it is: nothing is made or moved.
+#[test]
+fn checking_out_a_remote_branch_uses_the_local_one_already_there() {
+    let f = Fixture::empty();
+    let (_origin, _tip) = with_a_remote_branch(&f);
+    let main = f.git(&["rev-parse", "main"]);
+    f.git(&["branch", "--quiet", "team/topic", "main"]);
+
+    let done = f
+        .repo()
+        .checkout_remote("origin/team/topic")
+        .expect("checkout");
+
+    assert!(!done.created);
+    let head = f.repo().head().expect("head");
+    assert_eq!(head.branch.as_deref(), Some("team/topic"));
+    assert_eq!(head.target.map(|id| id.to_string()), Some(main));
+}
+
 #[test]
 fn deleting_a_branch_removes_it() {
     let f = Fixture::empty();

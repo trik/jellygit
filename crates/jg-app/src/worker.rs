@@ -370,6 +370,8 @@ pub enum Write {
     /// Drop one, and the remote-tracking branches under it.
     RemoteRemove(String),
     Checkout(String),
+    /// A remote-tracking branch, checked out as a local branch of its own.
+    CheckoutRemote(String),
     CreateBranch {
         name: String,
         start: Option<String>,
@@ -975,6 +977,21 @@ fn fold(queue: &mut VecDeque<Request>) {
 /// The same request carries a branch name and a raw commit id, and only one of
 /// the two is worth printing whole: forty characters of hex in the status bar
 /// is not something anybody reads.
+/// `what` a checkout did, and what its submodules did with it. One that
+/// could not follow is a failure to say, though the checkout stands.
+fn with_submodules(what: String, followed: jg_git::Followed) -> Result<String, String> {
+    if let Some(why) = followed.failed {
+        return Err(format!(
+            "{what}, but its submodules could not be moved to the commits it records: {why}"
+        ));
+    }
+    Ok(match followed.moved.as_slice() {
+        [] => what,
+        [one] => format!("{what}, and moved {one} to match"),
+        many => format!("{what}, and moved {} submodules to match", many.len()),
+    })
+}
+
 fn readable(target: &str) -> String {
     if target.len() == 40 && target.bytes().all(|b| b.is_ascii_hexdigit()) {
         target[..7].to_owned()
@@ -1124,8 +1141,17 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             format!("Removed the remote {name}")
         }
         Write::Checkout(target) => {
-            repo.checkout(&target).map_err(|e| e.to_string())?;
-            format!("Checked out {}", readable(&target))
+            let followed = repo.checkout(&target).map_err(|e| e.to_string())?;
+            with_submodules(format!("Checked out {}", readable(&target)), followed)?
+        }
+        Write::CheckoutRemote(name) => {
+            let done = repo.checkout_remote(&name).map_err(|e| e.to_string())?;
+            let what = if done.created {
+                format!("Checked out {}, a new branch tracking {name}", done.branch)
+            } else {
+                format!("Checked out {}", done.branch)
+            };
+            with_submodules(what, done.followed)?
         }
         Write::CreateBranch { name, start } => {
             repo.create_branch(&name, start.as_deref())

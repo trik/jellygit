@@ -33,6 +33,61 @@ fn with_a_submodule() -> (Fixture, Fixture) {
     (app, upstream)
 }
 
+/// `with_a_submodule`, with a second branch, `newer`, that moves the
+/// submodule on a commit. `main` stays checked out. Returns the commit the
+/// submodule is at on `main`, then the one `newer` records.
+fn with_a_branch_that_moves_it(app: &Fixture, upstream: &Fixture) -> (String, String) {
+    let old = app.git(&["-C", "vendor/lib", "rev-parse", "HEAD"]);
+    let new = upstream.commit("lib two");
+    app.git(&["checkout", "--quiet", "-b", "newer"]);
+    app.git(&["-C", "vendor/lib", "fetch", "--quiet", "origin"]);
+    app.git(&["-C", "vendor/lib", "checkout", "--quiet", &new]);
+    app.git(&["commit", "--quiet", "-am", "move the submodule"]);
+    app.git(&["checkout", "--quiet", "main"]);
+    app.git(&["-C", "vendor/lib", "checkout", "--quiet", &old]);
+    (old, new)
+}
+
+/// A checkout takes a submodule that was where the old commit recorded it
+/// to where the new one does, rather than leaving it behind as a change.
+#[test]
+fn a_checkout_takes_a_submodule_in_step_along() {
+    let (app, upstream) = with_a_submodule();
+    let (old, new) = with_a_branch_that_moves_it(&app, &upstream);
+
+    let followed = app.repo().checkout("newer").expect("checkout");
+    assert_eq!(followed.moved, ["vendor/lib"]);
+    assert_eq!(followed.failed, None);
+    assert_eq!(app.git(&["-C", "vendor/lib", "rev-parse", "HEAD"]), new);
+
+    let back = app.repo().checkout("main").expect("checkout");
+    assert_eq!(back.moved, ["vendor/lib"]);
+    assert_eq!(app.git(&["-C", "vendor/lib", "rev-parse", "HEAD"]), old);
+    assert_eq!(
+        app.git(&["status", "--porcelain"]),
+        "",
+        "nothing left changed"
+    );
+}
+
+/// One checked out somewhere else was put there on purpose: it stays.
+#[test]
+fn a_checkout_leaves_a_submodule_someone_moved() {
+    let (app, upstream) = with_a_submodule();
+    let (_old, _new) = with_a_branch_that_moves_it(&app, &upstream);
+    let elsewhere = upstream.commit("lib three");
+    app.git(&["-C", "vendor/lib", "fetch", "--quiet", "origin"]);
+    app.git(&["-C", "vendor/lib", "checkout", "--quiet", &elsewhere]);
+
+    let followed = app.repo().checkout("newer").expect("checkout");
+
+    assert!(followed.moved.is_empty());
+    assert_eq!(
+        app.git(&["-C", "vendor/lib", "rev-parse", "HEAD"]),
+        elsewhere
+    );
+}
+
 #[test]
 fn a_repository_with_no_submodules_has_none_rather_than_failing() {
     let f = Fixture::empty();

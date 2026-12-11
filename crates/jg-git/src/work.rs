@@ -680,11 +680,134 @@ impl Repo {
     }
 
     /// Check out a branch, tag or commit. A commit detaches `HEAD`.
-    pub fn checkout(&self, target: &str) -> Result<(), Error> {
+    ///
+    /// The submodules that were where the old checkout recorded them follow
+    /// to where the new one does: see [`Followed`].
+    pub fn checkout(&self, target: &str) -> Result<Followed, Error> {
+        let in_step = self.submodules_in_step();
         // The trailing `--` settles the argument as a revision, so a branch
         // sharing its name with a file still checks out the branch.
         self.git(&["checkout", "--quiet", target, "--"])?;
-        Ok(())
+        Ok(self.follow(&in_step))
+    }
+
+    /// Check out the remote-tracking branch `name` — `origin/topic` — as a
+    /// branch of its own, as `git switch topic` does: the local `topic` if
+    /// there is one, or a new `topic` tracking `name`. Checking out `name`
+    /// itself would detach `HEAD`, which is never what picking a branch means.
+    pub fn checkout_remote(&self, name: &str) -> Result<RemoteCheckout, Error> {
+        let remotes = self.remotes()?;
+        let branch = crate::remote_of(name, &remotes).1.to_owned();
+        let created = self
+            .inner
+            .try_find_reference(format!("refs/heads/{branch}").as_str())
+            .ok()
+            .flatten()
+            .is_none();
+        let in_step = self.submodules_in_step();
+        if created {
+            self.git(&["checkout", "--quiet", "--track", "-b", &branch, name, "--"])?;
+        } else {
+            self.git(&["checkout", "--quiet", &branch, "--"])?;
+        }
+        Ok(RemoteCheckout {
+            branch,
+            created,
+            followed: self.follow(&in_step),
+        })
+    }
+
+    /// The cloned submodules checked out where the superproject records
+    /// them, with that commit. The ones a checkout should take along: one
+    /// checked out anywhere else was put there by someone, and stays.
+    fn submodules_in_step(&self) -> Vec<(String, ObjectId)> {
+        let cloned: Vec<(String, ObjectId)> = self
+            .submodules()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.cloned)
+            .filter_map(|s| Some((s.path, s.checked_out?)))
+            .collect();
+        let paths: Vec<String> = cloned.iter().map(|(p, _)| p.clone()).collect();
+        let recorded = self.gitlinks(&paths).unwrap_or_default();
+        cloned
+            .into_iter()
+            .filter(|(path, at)| recorded.get(path) == Some(at))
+            .collect()
+    }
+
+    /// Move the submodules that were `in_step` to the commits the index
+    /// records now, where that changed. Fetched first if the commit is not
+    /// there, as `git submodule update` does.
+    fn follow(&self, in_step: &[(String, ObjectId)]) -> Followed {
+        if in_step.is_empty() {
+            return Followed::default();
+        }
+        let paths: Vec<String> = in_step.iter().map(|(p, _)| p.clone()).collect();
+        let now = match self.gitlinks(&paths) {
+            Ok(now) => now,
+            Err(e) => {
+                return Followed {
+                    moved: Vec::new(),
+                    failed: Some(e.to_string()),
+                };
+            }
+        };
+        // Gone from the index means removed by this checkout: nothing to
+        // move it to.
+        let changed: Vec<String> = in_step
+            .iter()
+            .filter(|(path, was)| now.get(path).is_some_and(|id| id != was))
+            .map(|(path, _)| path.clone())
+            .collect();
+        if changed.is_empty() {
+            return Followed::default();
+        }
+        let mut args = vec![
+            "submodule".to_owned(),
+            "update".to_owned(),
+            "--recursive".to_owned(),
+            "--".to_owned(),
+        ];
+        args.extend(changed.iter().cloned());
+        match self.git(&args) {
+            Ok(_) => Followed {
+                moved: changed,
+                failed: None,
+            },
+            Err(e) => Followed {
+                moved: Vec::new(),
+                failed: Some(e.to_string()),
+            },
+        }
+    }
+
+    /// The commit the index records for each of `paths` that is a submodule.
+    fn gitlinks(&self, paths: &[String]) -> Result<HashMap<String, ObjectId>, Error> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args = vec![
+            "ls-files".to_owned(),
+            "-s".to_owned(),
+            "-z".to_owned(),
+            "--".to_owned(),
+        ];
+        args.extend(paths.iter().map(pathspec));
+        let out = self.git(&args)?;
+        // `<mode> <id> <stage>\t<path>`.
+        Ok(out
+            .split('\0')
+            .filter_map(|record| {
+                let (head, path) = record.split_once('\t')?;
+                let mut fields = head.split(' ');
+                if fields.next()? != "160000" {
+                    return None;
+                }
+                let id = ObjectId::from_hex(fields.next()?.as_bytes()).ok()?;
+                Some((path.to_owned(), id))
+            })
+            .collect())
     }
 
     /// Delete a branch. Without `force`, git refuses one that is not merged.
@@ -1323,6 +1446,26 @@ fn failure(args: &[impl AsRef<str>], out: &std::process::Output) -> Error {
 /// stage its neighbours instead.
 pub(crate) fn pathspec(path: impl AsRef<str>) -> String {
     format!(":(literal,top){}", path.as_ref())
+}
+
+/// What a checkout did with the submodules that were checked out where the
+/// commit it left recorded them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Followed {
+    /// Moved to the commit the new checkout records.
+    pub moved: Vec<String>,
+    /// They could not be, and why. The checkout itself still stands.
+    pub failed: Option<String>,
+}
+
+/// A remote branch, checked out as a local one.
+#[derive(Debug)]
+pub struct RemoteCheckout {
+    /// The local branch now checked out.
+    pub branch: String,
+    /// It was made for this, tracking the remote branch.
+    pub created: bool,
+    pub followed: Followed,
 }
 
 /// Parse the NUL-separated records of `git status --porcelain=v2 -z`.
