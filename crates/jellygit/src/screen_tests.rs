@@ -286,3 +286,39 @@ fn a_commit_of_one_file_shows_its_diff(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// The commit's header is text to copy from: a drag across the hash selects
+/// it, and the platform's copy puts it on the clipboard.
+#[gpui_kit::test]
+fn the_commit_header_selects_and_copies(cx: &mut TestAppContext) {
+    let (window, _app, tab) = opened(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("commit", 1usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let hash = cx.read(|cx| {
+        let t = tab.read(cx);
+        jg_app::present::short_hash(&t.loaded().unwrap().commits[1].id)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        let b = window.find("hash").bounds();
+        let y = b.center().y;
+        window.drag(
+            gpui_kit::point(b.left() + gpui_kit::px(1.), y),
+            gpui_kit::point(b.right() + gpui_kit::px(4.), y),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            gpui_kit::base::TextSelection::selected_text(window, cx),
+            hash
+        );
+        window.press("secondary-c", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some(hash.as_str()));
+}

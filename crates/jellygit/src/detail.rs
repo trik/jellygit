@@ -1,6 +1,7 @@
 //! The selected commit: who wrote it and when, its message, the files it
 //! changed, and the diff of the one picked.
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::Diff;
@@ -91,6 +92,8 @@ impl Tab {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::ToggleWrap)))
     }
 
+    /// Each line here is selectable text: drag across it, then copy, as egui's
+    /// labels allowed. gpui-kit's root draws the selection and binds the copy.
     fn commit_header(&self, commit: &Commit, cx: &App) -> AnyElement {
         let p = cx.palette();
         let details = commit.details.clone();
@@ -102,7 +105,8 @@ impl Tab {
                 div()
                     .text_size(px(text::FS_15))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(
+                    .child(SelectableText::new(
+                        "commit-summary",
                         details
                             .as_ref()
                             .map_or("…".to_owned(), |d| d.summary.clone()),
@@ -115,23 +119,23 @@ impl Tab {
                     .text_size(px(text::FS_12))
                     .child(
                         div()
+                            .id("hash")
+                            .test_support()
                             .font_family(CODE_FONT)
                             .text_color(p.accent)
-                            .child(SharedString::from(short_hash(&commit.id))),
+                            .child(SelectableText::new("commit-hash", short_hash(&commit.id))),
                     )
                     .children(details.as_ref().map(|d| {
-                        div()
-                            .text_color(p.fg_secondary)
-                            .child(SharedString::from(format!(
-                                "{} <{}>",
-                                d.author_name, d.author_email
-                            )))
+                        div().text_color(p.fg_secondary).child(SelectableText::new(
+                            "commit-author",
+                            format!("{} <{}>", d.author_name, d.author_email),
+                        ))
                     }))
                     .children(details.as_ref().map(|d| {
                         div()
                             .font_family(CODE_FONT)
                             .text_color(p.fg_muted)
-                            .child(SharedString::from(format_date(d.time)))
+                            .child(SelectableText::new("commit-date", format_date(d.time)))
                     })),
             )
             .when_some(details.filter(|d| !d.body.is_empty()), |h, d| {
@@ -142,7 +146,7 @@ impl Tab {
                         .overflow_y_scroll()
                         .text_size(px(text::FS_12))
                         .text_color(p.fg_secondary)
-                        .child(SharedString::from(d.body)),
+                        .child(SelectableText::new("commit-body-text", d.body)),
                 )
             })
             .into_any_element()
@@ -159,29 +163,26 @@ impl Tab {
                 div()
                     .text_size(px(text::FS_15))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(stash.message.clone())),
+                    .child(SelectableText::new("stash-message", stash.message.clone())),
             )
             .child(
                 h_flex()
                     .gap(px(space::SP_4))
                     .flex_wrap()
                     .text_size(px(text::FS_12))
-                    .child(
-                        div()
-                            .font_family(CODE_FONT)
-                            .text_color(p.accent)
-                            .child(SharedString::from(format!("stash@{{{}}}", stash.index))),
-                    )
+                    .child(div().font_family(CODE_FONT).text_color(p.accent).child(
+                        SelectableText::new("stash-ref", format!("stash@{{{}}}", stash.index)),
+                    ))
                     .children(stash.branch.clone().map(|b| {
                         div()
                             .text_color(p.fg_secondary)
-                            .child(SharedString::from(format!("on {b}")))
+                            .child(SelectableText::new("stash-branch", format!("on {b}")))
                     }))
                     .child(
                         div()
                             .font_family(CODE_FONT)
                             .text_color(p.fg_muted)
-                            .child(SharedString::from(format_date(stash.time))),
+                            .child(SelectableText::new("stash-date", format_date(stash.time))),
                     ),
             )
             .into_any_element()
