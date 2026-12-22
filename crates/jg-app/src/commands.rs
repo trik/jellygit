@@ -32,6 +32,8 @@ pub struct Command {
 pub enum Action {
     Go(Screen),
     Open,
+    /// A tab with nothing open yet, to pick a repository in.
+    NewTab,
     /// Shut the tab in front. Not "quit": the last one leaves an empty tab.
     CloseTab,
     Refresh,

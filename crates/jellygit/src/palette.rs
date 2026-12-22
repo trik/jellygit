@@ -88,12 +88,7 @@ impl JellyApp {
                 Some("Ctrl+O"),
                 Action::Open,
             ),
-            command(
-                "Open another repository in a tab",
-                "Repository",
-                Some("Ctrl+T"),
-                Action::Open,
-            ),
+            command("New tab", "Repository", Some("Ctrl+T"), Action::NewTab),
             command(
                 "Close this tab",
                 "Repository",
@@ -172,6 +167,7 @@ impl JellyApp {
                 tab.update(cx, |t, cx| t.show_view(view, cx));
             }
             Action::Open => self.pick_folder(cx),
+            Action::NewTab => self.new_tab(cx),
             Action::CloseTab => self.close(self.current, cx),
             Action::Refresh => tab.update(cx, |t, _| t.reload()),
             Action::Fetch => tab.update(cx, |t, cx| t.fetch(cx)),

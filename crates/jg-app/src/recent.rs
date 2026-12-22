@@ -22,6 +22,14 @@ pub struct Recent {
     paths: Vec<PathBuf>,
 }
 
+/// A list as given, written nowhere: for a start that must not touch the
+/// user's own.
+impl From<Vec<PathBuf>> for Recent {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self { paths }
+    }
+}
+
 impl Recent {
     /// Read the list, or an empty one where there is nothing to read. A
     /// missing, unreadable or nonsensical file is not worth reporting: the

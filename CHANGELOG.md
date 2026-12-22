@@ -23,6 +23,11 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Changed
 
+- **A new tab starts empty.** The tab strip's `+`, Ctrl+T and the palette's
+  "New tab" bring up a tab with nothing open, whose welcome lists the
+  recent repositories beside Open and Clone; one already open in another tab
+  is brought forward instead. The repository screen's "Open repository…"
+  button is gone — Ctrl+O still opens a folder.
 - **jellygit is drawn with GPUI now, not egui.** The same screens and the
   same design, with the work under the UI — the worker, settings, the session,
   search, the palette's commands — moved to `jg-app` and shared while the two

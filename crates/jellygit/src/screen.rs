@@ -283,23 +283,6 @@ impl Tab {
             .border_color(p.border_subtle)
             .child(
                 div()
-                    .id("open-another")
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::SP_3))
-                    .px(px(space::SP_5))
-                    .py(px(space::SP_3))
-                    .rounded(px(f32::from(radius::MD)))
-                    .border_1()
-                    .border_color(p.border_default)
-                    .hover(|b| b.bg(p.bg_hover))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::OpenAnother)))
-                    .child(Icon::Folder.el(14.0, p.fg_secondary))
-                    .child("Open repository…"),
-            )
-            .child(
-                div()
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)

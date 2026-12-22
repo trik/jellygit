@@ -189,6 +189,22 @@ impl JellyApp {
         self.current = self.tabs.len() - 1;
     }
 
+    /// Bring forward a tab with nothing open, making one if there is none:
+    /// its welcome screen lists the recent repositories to pick from.
+    pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
+        self.screen = None;
+        match self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.read(cx).state, State::Empty))
+        {
+            Some(at) => self.current = at,
+            None => self.add_tab(None, cx),
+        }
+        self.save_session(None, cx);
+        cx.notify();
+    }
+
     /// Open `path`: in the tab in front if that one is empty, in a new tab
     /// otherwise, and not at all if a tab already has it — that one is
     /// brought forward instead.
@@ -198,7 +214,15 @@ impl JellyApp {
             .iter()
             .position(|t| t.read(cx).path.as_deref() == Some(path.as_path()))
         {
-            self.current = at;
+            // An empty tab in front was only there to open something; what it
+            // asked for is already open elsewhere, so it has no more use.
+            let before = self.current;
+            if before != at && matches!(self.tabs[before].read(cx).state, State::Empty) {
+                self.tabs.remove(before);
+                self.current = if at > before { at - 1 } else { at };
+            } else {
+                self.current = at;
+            }
         } else if let Some(tab) = self
             .tabs
             .get(self.current)
@@ -400,12 +424,10 @@ impl JellyApp {
                     .text_color(p.fg_muted)
                     .hover(|x| x.bg(p.bg_hover).text_color(p.fg_primary))
                     .tooltip(|w, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "Open a repository in a new tab  ·  Ctrl+T",
-                        )
-                        .build(w, cx)
+                        gpui_kit::component::tooltip::Tooltip::new("New tab  ·  Ctrl+T")
+                            .build(w, cx)
                     })
-                    .on_click(cx.listener(|app, _, _, cx| app.pick_folder(cx)))
+                    .on_click(cx.listener(|app, _, _, cx| app.new_tab(cx)))
                     .child("+"),
             )
     }
@@ -497,12 +519,12 @@ impl JellyApp {
                     .w(px(520.))
                     .gap(px(space::SP_5))
                     .child(div().text_size(px(text::FS_11)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child("JELLYGIT"))
-                    .child(div().text_size(px(text::FS_24)).font_weight(FontWeight::SEMIBOLD).child("Nothing open."))
+                    .child(div().text_size(px(text::FS_24)).font_weight(FontWeight::SEMIBOLD).child("Open a repository."))
                     .child(
                         div()
                             .text_size(px(text::FS_13))
                             .text_color(p.fg_secondary)
-                            .child("Open a repository that is already on this machine, or clone one that is not."),
+                            .child("Pick one opened before, open one that is already on this machine, or clone one that is not."),
                     )
                     .child(
                         h_flex()
@@ -551,7 +573,7 @@ impl Render for JellyApp {
             .relative()
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|app, _: &OpenRepository, _, cx| app.pick_folder(cx)))
-            .on_action(cx.listener(|app, _: &NewTab, _, cx| app.pick_folder(cx)))
+            .on_action(cx.listener(|app, _: &NewTab, _, cx| app.new_tab(cx)))
             .on_action(cx.listener(|app, _: &CloseTab, _, cx| app.close(app.current, cx)))
             .on_action(cx.listener(|app, _: &ShowStashes, _, cx| {
                 app.show(None, cx);
