@@ -7,6 +7,20 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **A clone brings its submodules down too.** On by default, with a box on
+  the Clone screen and a switch in Settings to leave them. They are cloned
+  once the repository itself is down, so a submodule that cannot be reached
+  is reported beside the finished clone instead of undoing it.
+- **A right-click menu on submodules.** On one: open it in a tab, clone it,
+  update it to the commit recorded here or to its upstream's latest, sync its
+  URL from `.gitmodules`, copy its path or URL, show it in the file manager,
+  or deinitialize it. On the Submodules heading: the same for all of them.
+- **Asked before what cannot be undone.** Deleting a branch that is not
+  merged, and deinitializing a submodule along with the changes in it, each
+  open a dialog first.
+
 ### Changed
 
 - **jellygit is drawn with GPUI now, not egui.** The same screens and the
@@ -15,6 +29,13 @@ The format follows [Keep a Changelog], and the project adheres to
   ran side by side. Settings, the session and the recent list carry over. The
   egui app as it last was is kept on the `egui-final` branch.
 - **Dialogs close on Escape, or a click beside them.**
+
+### Fixed
+
+- **The commit header's text can be selected and copied again**, as it could
+  in the egui app.
+- **A failed clone no longer deletes a folder that was there before it.** Only
+  a folder the clone made itself is taken away again.
 
 ## [0.2.0] - 2026-09-24
 

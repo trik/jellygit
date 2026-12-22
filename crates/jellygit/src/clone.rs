@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,7 +27,9 @@ pub enum CloneState {
     #[default]
     Idle,
     Running(Option<Progress>),
-    Done(PathBuf),
+    /// Down, at this path; with what did not go to plan on the way, if
+    /// anything did — submodules that could not be cloned.
+    Done(PathBuf, Option<String>),
     Failed(String),
 }
 
@@ -59,7 +62,7 @@ impl JellyApp {
                     if matches!(e, InputEvent::Change)
                         && matches!(
                             app.cloning.state,
-                            CloneState::Done(_) | CloneState::Failed(_)
+                            CloneState::Done(..) | CloneState::Failed(_)
                         )
                     {
                         app.cloning.state = CloneState::Idle;
@@ -108,7 +111,11 @@ impl JellyApp {
         let worker = Worker::spawn(move || {
             let _ = wake.unbounded_send(());
         });
-        worker.send(Request::Clone { url, into });
+        worker.send(Request::Clone {
+            url,
+            into,
+            submodules: self.settings.clone_submodules,
+        });
         self.cloning._replies = Some(cx.spawn(async move |this, cx| {
             while woken.next().await.is_some() {
                 while woken.try_recv().is_ok() {}
@@ -132,7 +139,7 @@ impl JellyApp {
                 Reply::Cloning(progress) => {
                     self.cloning.state = CloneState::Running(Some(progress))
                 }
-                Reply::Cloned(path) => self.cloning.state = CloneState::Done(path),
+                Reply::Cloned { path, note } => self.cloning.state = CloneState::Done(path, note),
                 // Stopping on request is not a failure.
                 Reply::CloneEnded(None) => self.cloning.state = CloneState::Idle,
                 Reply::CloneEnded(Some(why)) => self.cloning.state = CloneState::Failed(why),
@@ -269,7 +276,7 @@ impl JellyApp {
                     )
                     .into_any_element()
             }
-            CloneState::Done(path) => {
+            CloneState::Done(path, note) => {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -283,6 +290,14 @@ impl JellyApp {
                         p.success,
                         &p,
                     ))
+                    .children(note.as_ref().map(|why| {
+                        callout(
+                            "Not everything came down",
+                            &format!("{why}\nRight-click a submodule in the sidebar to try again."),
+                            p.warning,
+                            &p,
+                        )
+                    }))
                     .child(
                         Button::new("clone-open")
                             .primary()
@@ -330,6 +345,20 @@ impl JellyApp {
                             .disabled(running)
                             .on_click(cx.listener(|app, _, _, cx| app.browse_for_clone(cx))),
                     ),
+            )
+            .child(
+                Checkbox::new("clone-submodules")
+                    .label("Clone submodules too")
+                    .tooltip(
+                        "Once the repository is down, clone the submodules it records, \
+                         and theirs. One that cannot be reached does not undo the clone.",
+                    )
+                    .checked(self.settings.clone_submodules)
+                    .disabled(running)
+                    .on_click(cx.listener(|app, checked: &bool, _, cx| {
+                        let checked = *checked;
+                        app.set(|s| s.clone_submodules = checked, cx);
+                    })),
             )
             .child(state)
             .children(self.recent_rows("Open this repository", cx));

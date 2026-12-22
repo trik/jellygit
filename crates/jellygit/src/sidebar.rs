@@ -179,6 +179,13 @@ impl Tab {
                     rows,
                     cx,
                 )
+                .context_menu({
+                    let tab = cx.entity().downgrade();
+                    move |menu, _, cx| match tab.upgrade() {
+                        Some(t) => t.update(cx, |t, cx| t.submodules_menu(menu, cx)),
+                        None => menu,
+                    }
+                })
                 .into_any_element(),
             );
         }
@@ -538,9 +545,10 @@ impl Tab {
             .collect()
     }
 
-    /// The submodules: each one's path, what is going on in it, and a click
-    /// that opens it in a tab of its own — everything else about a submodule
-    /// is a repository of its own, which a tab already shows.
+    /// The submodules: each one's path, what is going on in it, a click that
+    /// opens it in a tab of its own, and a right-click for what `git
+    /// submodule` does to it — everything else about a submodule is a
+    /// repository of its own, which a tab already shows.
     fn submodule_rows(
         &self,
         submodules: &[jg_git::SubmoduleEntry],
@@ -572,14 +580,15 @@ impl Tab {
                     (Some(notes.join(" · ")), p.warning)
                 };
                 let tip: SharedString = match (&entry.url, entry.cloned) {
-                    (_, false) => {
-                        "Not cloned yet — `git submodule update --init` in a terminal".into()
+                    (_, false) => "Not cloned yet — right-click to clone it".into(),
+                    (Some(url), _) => {
+                        format!("Open in a tab  ·  {url}\nRight-click for more").into()
                     }
-                    (Some(url), _) => format!("Open in a tab  ·  {url}").into(),
-                    (None, _) => "Open in a tab".into(),
+                    (None, _) => "Open in a tab\nRight-click for more".into(),
                 };
                 let path = root.join(&entry.path);
                 let cloned = entry.cloned;
+                let menu_entry = entry.clone();
                 h_flex()
                     .id(("submodule", i))
                     .test_support()
@@ -596,6 +605,15 @@ impl Tab {
                             cx.emit(crate::tab::Event::OpenSubmodule(path.clone()));
                         }
                     }))
+                    .context_menu({
+                        let tab = cx.entity().downgrade();
+                        move |menu, _, cx| match tab.upgrade() {
+                            Some(t) => {
+                                t.update(cx, |t, cx| t.submodule_menu(&menu_entry, menu, cx))
+                            }
+                            None => menu,
+                        }
+                    })
                     .child(
                         div()
                             .flex_1()

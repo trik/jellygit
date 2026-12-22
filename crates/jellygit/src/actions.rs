@@ -22,8 +22,42 @@ use crate::tab::Tab;
 use crate::theme::{ActivePalette as _, CODE_FONT};
 use crate::ui;
 
+/// What the platform calls its file manager, for the item that opens one.
+const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else if cfg!(target_os = "windows") {
+    "Show in Explorer"
+} else {
+    "Show in file manager"
+};
+
+/// A menu item that puts `text` on the clipboard, and says so.
+fn copy_item(label: &'static str, text: String, tab: &WeakEntity<Tab>) -> PopupMenuItem {
+    let tab = tab.clone();
+    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        if let Some(t) = tab.upgrade() {
+            t.update(cx, |t, cx| {
+                t.note = Some(format!("Copied {text}").into());
+                cx.notify();
+            });
+        }
+    })
+}
+
 /// Something a menu item does to the tab it was opened from.
 type TabAction = Box<dyn Fn(&mut Tab, &mut Window, &mut Context<Tab>)>;
+
+/// A write that cannot be undone, and what the dialog asking about it says.
+pub struct Confirm {
+    pub title: &'static str,
+    /// What it is done to, set as code under the title.
+    pub subject: String,
+    pub says: &'static str,
+    /// The button that does it.
+    pub label: &'static str,
+    pub write: Write,
+}
 
 /// A remote being added or changed, and what has been typed about it.
 pub enum RemoteEdit {
@@ -59,6 +93,8 @@ pub struct Acts {
     /// Rebase onto: the commit, and what to call it.
     pub rebasing: Option<(ObjectId, String)>,
     pub remote: Option<RemoteEdit>,
+    /// A write that cannot be undone, held until it is confirmed.
+    pub confirming: Option<Confirm>,
     /// The list of stashes, on Ctrl+S.
     pub stashes: bool,
     /// `HEAD`'s line, for the walk it was worked out over.
@@ -267,6 +303,22 @@ impl Tab {
             && let Some(how) = how
         {
             self.write(Write::ResetTo { id, how }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask before `confirm`'s write: it happens only on its button.
+    pub fn confirm(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
+        self.acts.confirming = Some(confirm);
+        self.focus_dialog = true;
+        cx.notify();
+    }
+
+    pub fn answer_confirm(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.acts.confirming.take()
+            && yes
+        {
+            self.write(confirm.write, cx);
         }
         cx.notify();
     }
@@ -540,14 +592,21 @@ impl Tab {
                         }))),
                 )
                 .item(
-                    PopupMenuItem::new("Delete even if unmerged")
+                    PopupMenuItem::new("Delete even if unmerged…")
                         .danger()
                         .disabled(!ready)
                         .on_click(act(Box::new(move |t, _, cx| {
-                            t.write(
-                                Write::DeleteBranch {
-                                    name: b.clone(),
-                                    force: true,
+                            t.confirm(
+                                Confirm {
+                                    title: "Delete a branch that is not merged",
+                                    subject: b.clone(),
+                                    says: "Its commits that are on no other branch stop being on any. \
+                                           git keeps them for a while, but nothing here will show them again.",
+                                    label: "Delete",
+                                    write: Write::DeleteBranch {
+                                        name: b.clone(),
+                                        force: true,
+                                    },
                                 },
                                 cx,
                             )
@@ -603,6 +662,141 @@ impl Tab {
         menu.item(item("Pop", pop))
             .item(item("Apply", apply))
             .item(item("Drop", drop_stash))
+    }
+
+    /// The menu on a submodule in the sidebar: open it, bring it to the
+    /// commit recorded here or to its upstream's latest, and the rest of what
+    /// `git submodule` does to one.
+    pub fn submodule_menu(
+        &mut self,
+        entry: &jg_git::SubmoduleEntry,
+        menu: PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let ready = !self.busy;
+        let tab = cx.entity().downgrade();
+        let act = |f: TabAction| {
+            let tab = tab.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(t) = tab.upgrade() {
+                    t.update(cx, |t, cx| f(t, window, cx));
+                }
+            }
+        };
+        let write = |label: &'static str, write: fn(Vec<String>) -> Write, path: &str| {
+            let path = path.to_owned();
+            PopupMenuItem::new(label)
+                .disabled(!ready)
+                .on_click(act(Box::new(move |t, _, cx| {
+                    t.write(write(vec![path.clone()]), cx)
+                })))
+        };
+        let path = entry.path.clone();
+        let full = self.loaded().map(|l| l.path.join(&entry.path));
+        let mut menu = menu;
+        if entry.cloned {
+            if let Some(full) = full.clone() {
+                menu = menu
+                    .item(PopupMenuItem::new("Open in a tab").on_click(act(Box::new(
+                        move |_, _, cx| cx.emit(crate::tab::Event::OpenSubmodule(full.clone())),
+                    ))))
+                    .separator();
+            }
+            menu = menu
+                .item(write(
+                    "Update to the recorded commit",
+                    Write::SubmoduleUpdate,
+                    &path,
+                ))
+                .item(write(
+                    "Update to upstream's latest",
+                    Write::SubmoduleUpdateRemote,
+                    &path,
+                ));
+        } else {
+            menu = menu.item(write("Clone it", Write::SubmoduleUpdate, &path));
+        }
+        menu = menu
+            .item(write(
+                "Sync its URL from .gitmodules",
+                Write::SubmoduleSync,
+                &path,
+            ))
+            .separator()
+            .item(copy_item("Copy path", path.clone(), &tab));
+        if let Some(url) = entry.url.clone() {
+            menu = menu.item(copy_item("Copy URL", url, &tab));
+        }
+        if entry.cloned {
+            if let Some(full) = full {
+                menu = menu.item(
+                    PopupMenuItem::new(REVEAL).on_click(move |_, _, cx| cx.reveal_path(&full)),
+                );
+            }
+            let (a, b) = (path.clone(), path);
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new("Deinitialize")
+                        .disabled(!ready)
+                        .on_click(act(Box::new(move |t, _, cx| {
+                            t.write(
+                                Write::SubmoduleDeinit {
+                                    paths: vec![a.clone()],
+                                    force: false,
+                                },
+                                cx,
+                            )
+                        }))),
+                )
+                .item(
+                    PopupMenuItem::new("Deinitialize, discarding its changes…")
+                        .danger()
+                        .disabled(!ready)
+                        .on_click(act(Box::new(move |t, _, cx| {
+                            t.confirm(
+                                Confirm {
+                                    title: "Deinitialize, discarding its changes",
+                                    subject: b.clone(),
+                                    says: "Its checkout is taken away, with every change in it that was \
+                                           not committed and pushed. There is no undo for this one.",
+                                    label: "Discard and deinitialize",
+                                    write: Write::SubmoduleDeinit {
+                                        paths: vec![b.clone()],
+                                        force: true,
+                                    },
+                                },
+                                cx,
+                            )
+                        }))),
+                );
+        }
+        menu
+    }
+
+    /// The menu on the Submodules heading: the same, for all of them at once.
+    pub fn submodules_menu(&mut self, menu: PopupMenu, cx: &mut Context<Self>) -> PopupMenu {
+        let ready = !self.busy;
+        let tab = cx.entity().downgrade();
+        let item = |label: &'static str, write: fn(Vec<String>) -> Write| {
+            let tab = tab.clone();
+            PopupMenuItem::new(label)
+                .disabled(!ready)
+                .on_click(move |_, _, cx| {
+                    if let Some(t) = tab.upgrade() {
+                        t.update(cx, |t, cx| t.write(write(Vec::new()), cx));
+                    }
+                })
+        };
+        menu.item(item(
+            "Clone and update all to the recorded commits",
+            Write::SubmoduleUpdate,
+        ))
+        .item(item(
+            "Update all to upstream's latest",
+            Write::SubmoduleUpdateRemote,
+        ))
+        .item(item("Sync all URLs from .gitmodules", Write::SubmoduleSync))
     }
 
     pub fn stash_buttons(&mut self, stash: &Stash, cx: &mut Context<Self>) -> AnyElement {
@@ -785,6 +979,28 @@ impl Tab {
                 .child(buttons(
                     Button::new("rebase-confirm").primary().label("Rebase").disabled(busy).on_click(cx.listener(|t, _, _, cx| t.answer_rebase(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_rebase(false, cx)),
+                ));
+            out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
+        }
+
+        if let Some(confirm) = &self.acts.confirming {
+            let card = ui::card(confirm.title)
+                .w(px(400.))
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(text::FS_12))
+                        .text_color(p.fg_muted)
+                        .child(SharedString::from(confirm.subject.clone())),
+                )
+                .child(body(confirm.says.into()))
+                .child(buttons(
+                    Button::new("confirm-yes")
+                        .danger()
+                        .label(confirm.label)
+                        .disabled(busy)
+                        .on_click(cx.listener(|t, _, _, cx| t.answer_confirm(true, cx))),
+                    cx.listener(|t, _, _, cx| t.answer_confirm(false, cx)),
                 ));
             out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }

@@ -340,6 +340,54 @@ impl Repo {
             .collect())
     }
 
+    /// Clone each submodule at `paths` that is not cloned yet, and check every
+    /// one out at the commit this repository records, theirs too:
+    /// `git submodule update --init --recursive`. Empty `paths` means all.
+    pub fn submodule_update(&self, paths: &[String]) -> Result<(), Error> {
+        self.submodule(&["update", "--init", "--recursive"], paths)
+    }
+
+    /// Move the submodules at `paths` to the tip of the branch each tracks on
+    /// its remote, fetching it first: `git submodule update --remote`. That
+    /// moves them away from what this repository records, which then shows as
+    /// a change here to commit. Empty `paths` means all.
+    pub fn submodule_update_remote(&self, paths: &[String]) -> Result<(), Error> {
+        self.submodule(&["update", "--init", "--recursive", "--remote"], paths)
+    }
+
+    /// Copy each submodule's URL from `.gitmodules` into its configuration,
+    /// after the URL there changed: `git submodule sync --recursive`.
+    pub fn submodule_sync(&self, paths: &[String]) -> Result<(), Error> {
+        self.submodule(&["sync", "--recursive"], paths)
+    }
+
+    /// Take away the checkout of the submodules at `paths`, leaving them listed
+    /// but not cloned: `git submodule deinit`. git refuses one with changes of
+    /// its own, unless `force`, which throws them away.
+    pub fn submodule_deinit(&self, paths: &[String], force: bool) -> Result<(), Error> {
+        let mut args = vec!["deinit"];
+        if force {
+            args.push("--force");
+        }
+        if paths.is_empty() {
+            args.push("--all");
+        }
+        self.submodule(&args, paths)
+    }
+
+    /// `git submodule <args> -- <paths>`. Paths as given, not as pathspecs:
+    /// `git submodule` matches them itself.
+    fn submodule(&self, args: &[&str], paths: &[String]) -> Result<(), Error> {
+        let mut all: Vec<String> = std::iter::once("submodule")
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        all.push("--".to_owned());
+        all.extend(paths.iter().cloned());
+        self.git(&all)?;
+        Ok(())
+    }
+
     /// Fill in each entry's line counts.
     ///
     /// The tracked side comes from `--numstat`, for the same reason the status

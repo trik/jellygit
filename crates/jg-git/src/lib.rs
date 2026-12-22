@@ -17,7 +17,7 @@ mod funcname;
 mod patch;
 mod stash;
 mod work;
-pub use clone::{Progress, clone, destination, init};
+pub use clone::{Progress, clone, clone_submodules, destination, init};
 pub use conflict::{
     Block, ConflictFile, Hunk, InProgress, InlineLine, Operation, Origin, Region,
     SubmoduleConflict, Take, conflict_starts, parse as parse_conflicts,

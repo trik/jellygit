@@ -272,6 +272,8 @@ pub enum Request {
     Clone {
         url: String,
         into: PathBuf,
+        /// Clone its submodules too, once it is down.
+        submodules: bool,
     },
     CancelClone,
     /// Read the repository with these from now on. Held here rather than sent
@@ -430,6 +432,18 @@ pub enum Write {
         path: String,
         commit: ObjectId,
     },
+    /// Clone the submodules at these paths where they are not, and check them
+    /// out at the commits recorded here. Empty means all of them.
+    SubmoduleUpdate(Vec<String>),
+    /// Move them to the tip of the branch each tracks on its remote.
+    SubmoduleUpdateRemote(Vec<String>),
+    /// Take each one's URL from `.gitmodules` again.
+    SubmoduleSync(Vec<String>),
+    /// Take their checkouts away, leaving them listed but not cloned.
+    SubmoduleDeinit {
+        paths: Vec<String>,
+        force: bool,
+    },
     Abort,
     Resume,
 }
@@ -500,8 +514,13 @@ pub enum Reply {
     },
     /// One step of a clone, as git reported it.
     Cloning(Progress),
-    /// A clone finished, and the repository is on disk at this path.
-    Cloned(PathBuf),
+    /// A clone finished, and the repository is on disk at `path`. `note` says
+    /// what did not go to plan on the way without undoing it: submodules that
+    /// could not be cloned.
+    Cloned {
+        path: PathBuf,
+        note: Option<String>,
+    },
     /// A clone stopped: `None` where the user asked it to, which is not an
     /// error and should not be shown as one.
     CloneEnded(Option<String>),
@@ -605,7 +624,11 @@ impl Worker {
                         // where the state they change lives. What comes out is
                         // the request still to serve.
                         let request = match request {
-                            Request::Clone { url, into } => {
+                            Request::Clone {
+                                url,
+                                into,
+                                submodules,
+                            } => {
                                 let cancel = Arc::new(AtomicBool::new(false));
                                 cloning = Some(Arc::clone(&cancel));
                                 let replies = replies.clone();
@@ -613,7 +636,9 @@ impl Worker {
                                 std::thread::Builder::new()
                                     .name("jellygit-clone".into())
                                     .spawn(move || {
-                                        run_clone(&url, &into, &cancel, &replies, &*wake)
+                                        run_clone(
+                                            &url, &into, submodules, &cancel, &replies, &*wake,
+                                        )
                                     })
                                     .expect("spawn the clone thread");
                                 continue;
@@ -945,6 +970,15 @@ impl Write {
                 | Write::StashApply { .. }
                 | Write::StashDrop { .. }
         )
+    }
+}
+
+/// What a submodule write acted on, for its line in the status bar.
+fn submodules_named(paths: &[String]) -> String {
+    match paths {
+        [] => "every submodule".to_owned(),
+        [one] => one.clone(),
+        many => format!("{} submodules", many.len()),
     }
 }
 
@@ -1291,6 +1325,24 @@ fn perform(repo: &Repo, write: Write, out: &mut Vec<Reply>) -> Result<String, St
             repo.take_file(&path, take).map_err(|e| e.to_string())?;
             format!("Resolved {path}")
         }
+        Write::SubmoduleUpdate(paths) => {
+            repo.submodule_update(&paths).map_err(|e| e.to_string())?;
+            format!("Updated {}", submodules_named(&paths))
+        }
+        Write::SubmoduleUpdateRemote(paths) => {
+            repo.submodule_update_remote(&paths)
+                .map_err(|e| e.to_string())?;
+            format!("Updated {} from upstream", submodules_named(&paths))
+        }
+        Write::SubmoduleSync(paths) => {
+            repo.submodule_sync(&paths).map_err(|e| e.to_string())?;
+            format!("Synced the URL of {}", submodules_named(&paths))
+        }
+        Write::SubmoduleDeinit { paths, force } => {
+            repo.submodule_deinit(&paths, force)
+                .map_err(|e| e.to_string())?;
+            format!("Deinitialized {}", submodules_named(&paths))
+        }
         Write::TakeSubmodule { path, commit } => {
             let short = &commit.to_string()[..7];
             if repo
@@ -1384,6 +1436,7 @@ fn load(
 fn run_clone(
     url: &str,
     into: &Path,
+    submodules: bool,
     cancel: &AtomicBool,
     replies: &Sender<Reply>,
     wake: &(dyn Fn() + Send + Sync),
@@ -1399,7 +1452,12 @@ fn run_clone(
     );
 
     let reply = match sent {
-        Ok(()) => Reply::Cloned(into.to_path_buf()),
+        Ok(()) => Reply::Cloned {
+            path: into.to_path_buf(),
+            note: (submodules && into.join(".gitmodules").exists())
+                .then(|| clone_submodules(into, cancel, replies, wake))
+                .flatten(),
+        },
         // Stopping on request is an outcome, not a failure — the screen shows
         // it as having gone back to where it started.
         Err(jg_git::Error::Cancelled) => Reply::CloneEnded(None),
@@ -1407,6 +1465,34 @@ fn run_clone(
     };
     let _ = replies.send(reply);
     wake();
+}
+
+/// The second half of a clone: its submodules. What went wrong, if anything,
+/// as a note — the repository itself is down and stays, and the submodules
+/// can be cloned from its sidebar later.
+fn clone_submodules(
+    into: &Path,
+    cancel: &AtomicBool,
+    replies: &Sender<Reply>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> Option<String> {
+    let sent = jg_git::clone_submodules(
+        into,
+        |mut progress| {
+            // The same phases as the clone's, so said to be the submodules'.
+            progress.phase = format!("Submodules · {}", progress.phase);
+            let _ = replies.send(Reply::Cloning(progress));
+            wake();
+        },
+        cancel,
+    );
+    match sent {
+        Ok(()) => None,
+        Err(jg_git::Error::Cancelled) => {
+            Some("Its submodules were not cloned: that was cancelled.".to_owned())
+        }
+        Err(e) => Some(format!("Its submodules could not all be cloned: {e}")),
+    }
 }
 
 /// Read the repository again, in place.

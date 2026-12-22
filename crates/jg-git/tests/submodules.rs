@@ -6,6 +6,9 @@
 
 mod support;
 
+use std::sync::atomic::AtomicBool;
+
+use jg_git::{Error, clone_submodules};
 use support::Fixture;
 
 /// A superproject with `lib` added at `vendor/lib`, and the upstream it came
@@ -402,4 +405,117 @@ fn a_submodule_both_sides_moved_is_resolved_by_picking_a_commit() {
         repo.in_progress().expect("state").is_none(),
         "the rebase finished"
     );
+}
+
+// ------------------------------------------------------ acting on them ----
+
+/// Let `git submodule` in `app` reach a submodule over the file transport,
+/// which modern git refuses by default — see [`with_a_submodule`].
+fn allow_file_transport(app: &Fixture) {
+    app.git(&["config", "protocol.file.allow", "always"]);
+}
+
+/// A submodule that was never cloned is cloned by an update, at the commit
+/// the superproject records.
+#[test]
+fn an_update_clones_a_submodule_that_is_not_there() {
+    let (app, _upstream) = with_a_submodule();
+    app.git(&["submodule", "deinit", "--force", "vendor/lib"]);
+    allow_file_transport(&app);
+
+    app.repo().submodule_update(&[]).expect("update");
+
+    let subs = app.repo().submodules().expect("list");
+    assert!(subs[0].cloned);
+    assert_eq!(subs[0].checked_out, subs[0].recorded);
+}
+
+/// Updating from upstream takes the submodule past what is recorded here, to
+/// its remote's latest — which then shows here as a move to commit.
+#[test]
+fn an_update_from_upstream_moves_past_the_recorded_commit() {
+    let (app, upstream) = with_a_submodule();
+    let newer = upstream.commit("lib two");
+    // The fetch runs in the submodule, which reads its own config.
+    app.git(&[
+        "-C",
+        "vendor/lib",
+        "config",
+        "protocol.file.allow",
+        "always",
+    ]);
+
+    app.repo()
+        .submodule_update_remote(&["vendor/lib".to_owned()])
+        .expect("update from upstream");
+
+    let subs = app.repo().submodules().expect("list");
+    assert_eq!(
+        subs[0].checked_out.map(|id| id.to_string()),
+        Some(newer),
+        "at upstream's tip"
+    );
+    assert!(subs[0].moved(), "and so moved from what is recorded");
+}
+
+/// Deinitializing refuses a submodule with work in it, unless told to throw
+/// that work away.
+#[test]
+fn a_deinit_keeps_changes_unless_forced() {
+    let (app, _upstream) = with_a_submodule();
+    std::fs::write(app.path().join("vendor/lib/lib one.txt"), "edited").unwrap();
+    let paths = ["vendor/lib".to_owned()];
+
+    assert!(app.repo().submodule_deinit(&paths, false).is_err());
+    assert!(app.repo().submodules().expect("list")[0].cloned);
+
+    app.repo().submodule_deinit(&paths, true).expect("forced");
+    assert!(!app.repo().submodules().expect("list")[0].cloned);
+}
+
+/// A sync copies the URL `.gitmodules` now gives into the configuration.
+#[test]
+fn a_sync_takes_the_url_from_gitmodules() {
+    let (app, _upstream) = with_a_submodule();
+    app.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.vendor/lib.url",
+        "https://example.com/moved.git",
+    ]);
+
+    app.repo()
+        .submodule_sync(&["vendor/lib".to_owned()])
+        .expect("sync");
+
+    assert_eq!(
+        app.git(&["config", "submodule.vendor/lib.url"]),
+        "https://example.com/moved.git"
+    );
+}
+
+/// A submodule that cannot be reached is an error from the submodule half,
+/// and leaves the repository that did come down where it is.
+#[test]
+fn a_submodule_that_cannot_be_reached_leaves_the_clone_alone() {
+    let (app, _upstream) = with_a_submodule();
+    app.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.vendor/lib.url",
+        "file:///nowhere/at/all.git",
+    ]);
+    app.git(&["commit", "--quiet", "-am", "point it nowhere"]);
+    app.git(&["submodule", "deinit", "--force", "vendor/lib"]);
+    app.git(&["submodule", "sync"]);
+    let lib_git = app.path().join(".git/modules/vendor/lib");
+    let _ = std::fs::remove_dir_all(lib_git);
+
+    let err = clone_submodules(app.path(), |_| {}, &AtomicBool::new(false))
+        .expect_err("nothing there to clone");
+
+    assert!(matches!(err, Error::Command { .. }), "got {err}");
+    assert!(app.path().join(".git").exists());
 }

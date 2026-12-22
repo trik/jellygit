@@ -247,6 +247,10 @@ pub struct Settings {
     /// Asking is the default — which history to write is the user's to choose,
     /// not something a client should decide on their behalf.
     pub pull_asks: bool,
+    /// Whether a clone brings its submodules down too, once the repository
+    /// itself is down. On by default: a repository with submodules is rarely
+    /// usable without them.
+    pub clone_submodules: bool,
     /// What the first branch of a repository created here is called.
     ///
     /// `main`, because that is what this app's author wanted and what most
@@ -280,6 +284,7 @@ impl Default for Settings {
             conflict_view: FileView::default(),
             detail_side: DetailSide::default(),
             pull_asks: true,
+            clone_submodules: true,
             initial_branch: "main".to_owned(),
             watch_files: true,
             diff_wrap: false,
@@ -357,6 +362,7 @@ impl Settings {
                     }
                 }
                 "pull-asks" => set(&mut out.pull_asks, value),
+                "clone-submodules" => set(&mut out.clone_submodules, value),
                 // Not `set`: any string is a legal value here, including the
                 // empty one, which means "let git decide".
                 "initial-branch" => out.initial_branch = value.to_owned(),
@@ -405,6 +411,7 @@ impl Settings {
              conflict-view = {view}\n\
              detail-side = {side}\n\
              pull-asks = {}\n\
+             clone-submodules = {}\n\
              initial-branch = {}\n\
              watch-files = {}\n\
              diff-wrap = {}\n\
@@ -417,6 +424,7 @@ impl Settings {
             o.diff_context,
             self.conflict_context,
             self.pull_asks,
+            self.clone_submodules,
             self.initial_branch,
             self.watch_files,
             self.diff_wrap,
@@ -456,6 +464,7 @@ mod tests {
             conflict_view: FileView::Inline,
             detail_side: DetailSide::Bottom,
             pull_asks: false,
+            clone_submodules: false,
             initial_branch: "trunk".to_owned(),
             watch_files: false,
             diff_wrap: true,

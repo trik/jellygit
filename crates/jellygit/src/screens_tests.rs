@@ -90,7 +90,7 @@ fn a_clone_runs_and_opens(cx: &mut TestAppContext) {
         cx.read(|cx| {
             matches!(
                 app.read(cx).cloning.state,
-                crate::clone::CloneState::Done(_)
+                crate::clone::CloneState::Done(..)
             )
         })
     });
@@ -336,4 +336,197 @@ fn discard_offers_every_picked_file(cx: &mut TestAppContext) {
     click(window, "discard-picked", cx);
     let pending = cx.read(|cx| tab.read(cx).work.state.pending_discard.clone());
     assert_eq!(pending.map(|p| p.len()), Some(2));
+}
+
+/// `outer` with `inner` added as the submodule `lib`, and committed.
+fn with_a_submodule(outer: &std::path::Path, inner: &std::path::Path) {
+    run_git(
+        outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    run_git(outer, &["commit", "-q", "-m", "a submodule"]);
+}
+
+/// A submodule not cloned is cloned from its right-click menu, and the
+/// sidebar stops saying it is not.
+#[gpui_kit::test]
+fn a_submodule_is_cloned_from_its_menu(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("menu-inner");
+    let outer = with_changes("menu-outer");
+    with_a_submodule(&outer, &inner);
+    // Its repository stays in `.git/modules`, so cloning it again needs no
+    // transport — which the file one, here, would be refused.
+    run_git(&outer, &["submodule", "deinit", "-q", "--force", "lib"]);
+    let (window, _app, tab) = opened_at(cx, outer.clone());
+    let cloned = |cx: &mut TestAppContext| {
+        cx.read(|cx| tab.read(cx).loaded().expect("open").submodules[0].cloned)
+    };
+    assert!(!cloned(cx));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(("submodule", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // "Clone it", the menu's first item.
+        window.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    until(cx, "the submodule to be cloned", |cx| {
+        cloned(cx) && !cx.read(|cx| tab.read(cx).busy)
+    });
+    assert!(outer.join("lib/a.txt").exists());
+}
+
+/// With "Clone submodules too" off, a clone leaves them for later.
+#[gpui_kit::test]
+fn a_clone_can_leave_its_submodules(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("leave-inner");
+    let (outer, server) = with_remote("leave-outer");
+    with_a_submodule(&outer, &inner);
+    run_git(&outer, &["push", "-q", "origin", "main"]);
+    let into = server.with_file_name("cloned");
+    let _ = std::fs::remove_dir_all(&into);
+    let (window, app) = launch(cx, startup(None, Session::default()));
+
+    click(window, "welcome-clone", cx);
+    click(window, "clone-submodules", cx);
+    assert!(!cx.read(|cx| app.read(cx).settings.clone_submodules));
+    type_into(window, "clone-url", server.to_str().unwrap(), cx);
+    type_into(window, "clone-into", into.to_str().unwrap(), cx);
+    click(window, "clone-start", cx);
+    until(cx, "the clone", |cx| {
+        cx.read(|cx| {
+            matches!(
+                app.read(cx).cloning.state,
+                crate::clone::CloneState::Done(_, None)
+            )
+        })
+    });
+    assert!(into.join(".gitmodules").exists());
+    assert!(!into.join("lib/a.txt").exists());
+}
+
+/// A submodule that cannot be cloned is said, and does not undo the clone of
+/// the repository around it.
+#[gpui_kit::test]
+fn a_submodule_that_fails_keeps_the_clone(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("fails-inner");
+    let (outer, server) = with_remote("fails-outer");
+    with_a_submodule(&outer, &inner);
+    run_git(
+        &outer,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.lib.url",
+            "file:///nowhere/at/all.git",
+        ],
+    );
+    run_git(&outer, &["commit", "-q", "-am", "point it nowhere"]);
+    run_git(&outer, &["push", "-q", "origin", "main"]);
+    let into = server.with_file_name("cloned");
+    let _ = std::fs::remove_dir_all(&into);
+    let (window, app) = launch(cx, startup(None, Session::default()));
+
+    click(window, "welcome-clone", cx);
+    type_into(window, "clone-url", server.to_str().unwrap(), cx);
+    type_into(window, "clone-into", into.to_str().unwrap(), cx);
+    click(window, "clone-start", cx);
+    until(cx, "the clone", |cx| {
+        cx.read(|cx| {
+            matches!(
+                app.read(cx).cloning.state,
+                crate::clone::CloneState::Done(_, Some(_))
+            )
+        })
+    });
+    assert!(into.join("a.txt").exists(), "the repository stayed");
+}
+
+/// Right-click `row`, then click the menu's item at `item`.
+fn menu_item(
+    window: WindowHandle<Root>,
+    row: impl Into<gpui_kit::ElementId>,
+    item: usize,
+    cx: &mut TestAppContext,
+) {
+    let row = row.into();
+    cx.update_window(window.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(row, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), move |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(item, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Deleting an unmerged branch asks first: Cancel keeps it, Delete does not.
+#[gpui_kit::test]
+fn deleting_an_unmerged_branch_asks_first(cx: &mut TestAppContext) {
+    let dir = with_changes("unmerged");
+    run_git(&dir, &["checkout", "-q", "-b", "side"]);
+    crate::testing::commit_file(&dir, "b.txt", "only on side");
+    run_git(&dir, &["checkout", "-q", "main"]);
+    let (window, _app, tab) = opened_at(cx, dir.clone());
+    let asking = |cx: &mut TestAppContext| cx.read(|cx| tab.read(cx).acts.confirming.is_some());
+    let has_side = || run_git(&dir, &["branch", "--list", "side"]).contains("side");
+
+    // Check out, New branch, Rebase, a rule, Delete, then this.
+    menu_item(window, "ref-branches-side", 5, cx);
+    assert!(asking(cx), "a question, not the deletion");
+    click(window, "dialog-cancel", cx);
+    assert!(!asking(cx));
+    assert!(has_side());
+
+    menu_item(window, "ref-branches-side", 5, cx);
+    click(window, "confirm-yes", cx);
+    until(cx, "the branch to go", |cx| {
+        !cx.read(|cx| tab.read(cx).busy) && !has_side()
+    });
+}
+
+/// Deinitializing a submodule and throwing its changes away asks first.
+#[gpui_kit::test]
+fn a_forced_deinit_asks_first(cx: &mut TestAppContext) {
+    let (inner, _) = with_remote("deinit-inner");
+    let outer = with_changes("deinit-outer");
+    with_a_submodule(&outer, &inner);
+    std::fs::write(outer.join("lib/a.txt"), "changed inside\n").unwrap();
+    let (window, _app, tab) = opened_at(cx, outer.clone());
+    let asking = |cx: &mut TestAppContext| cx.read(|cx| tab.read(cx).acts.confirming.is_some());
+
+    // Open, a rule, two updates, Sync, a rule, two copies, Show, a rule,
+    // Deinitialize, then this.
+    menu_item(window, ("submodule", 0usize), 11, cx);
+    assert!(asking(cx), "a question, not the deinit");
+    click(window, "dialog-cancel", cx);
+    assert!(outer.join("lib/a.txt").exists());
+
+    menu_item(window, ("submodule", 0usize), 11, cx);
+    click(window, "confirm-yes", cx);
+    until(cx, "the submodule to be deinitialized", |cx| {
+        cx.read(|cx| {
+            let t = tab.read(cx);
+            !t.busy && !t.loaded().expect("open").submodules[0].cloned
+        })
+    });
+    assert!(!outer.join("lib/a.txt").exists());
 }

@@ -217,6 +217,17 @@ impl JellyApp {
                 cx,
             ),
             row(
+                "Clone submodules",
+                "When cloning a repository, clone the submodules it records too, and theirs. Can also be changed on the Clone screen.",
+                self.toggle(
+                    "clone-submodules-setting",
+                    s.clone_submodules,
+                    |s, on| s.clone_submodules = on,
+                    cx,
+                ),
+                cx,
+            ),
+            row(
                 "First branch of a new repository",
                 "What `main` is called when jellygit creates a repository. Cleared, git decides — out of its own `init.defaultBranch`.",
                 self.text_field("initial-branch", 140., window, cx),

@@ -123,16 +123,65 @@ pub fn clone(
     mut on: impl FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<(), Error> {
+    // git clones into an empty directory that is already there, and one the
+    // user made for it is theirs: only a directory this clone made is taken
+    // away again.
+    let made_here = !into.exists();
+    let mut command = Command::new("git");
+    command.args(["clone", "--progress", "--", url]).arg(into);
+    let result = stream(command, &format!("git clone {url}"), &mut on, cancel);
+    // A failed or cancelled clone can still have made the directory, and
+    // leaving a broken one behind means the next attempt fails for a second
+    // reason.
+    if result.is_err() && made_here {
+        remove(into);
+    }
+    result
+}
+
+/// Clone the submodules of the repository at `dir`, and theirs, at the commits
+/// it records: `git submodule update --init --recursive`.
+///
+/// Its own step after [`clone`] rather than `clone --recurse-submodules`: a
+/// submodule that cannot be reached — a private one, a host that is down —
+/// fails that whole clone, and [`clone`] would then take away a superproject
+/// that came down perfectly well. Here a failure leaves it where it is.
+/// Reports and cancels as [`clone`] does, but never removes anything.
+pub fn clone_submodules(
+    dir: &Path,
+    mut on: impl FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .args(["submodule", "update", "--init", "--recursive", "--progress"]);
+    stream(
+        command,
+        "git submodule update --init --recursive",
+        &mut on,
+        cancel,
+    )
+}
+
+/// Run `command`, a git that reports progress on stderr, to the end: each
+/// progress line to `on`, the rest kept for the error. `what` names it in one.
+///
+/// Run under `LC_ALL=C`, and with nothing to read on stdin — a run that stops
+/// to ask for a password on a terminal nobody is watching would hang for good.
+fn stream(
+    mut command: Command,
+    what: &str,
+    on: &mut impl FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
 
-    let mut child = Command::new("git")
-        .args(["clone", "--progress", "--", url])
-        .arg(into)
+    let mut child = command
         .env("LC_ALL", "C")
-        // Nothing is ever written to it, and a clone that stops to ask for a
-        // password on a terminal nobody is watching would hang for good.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -143,7 +192,7 @@ pub fn clone(
         let mut reader = BufReader::new(stderr);
         // Progress arrives `\r`-separated within one line, so that a terminal
         // overwrites it in place. Splitting on `\n` alone would hold the whole
-        // clone back as a single unfinished line.
+        // run back as a single unfinished line.
         let mut chunk = Vec::new();
         loop {
             chunk.clear();
@@ -166,7 +215,6 @@ pub fn clone(
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
-                remove(into);
                 return Err(Error::Cancelled);
             }
         }
@@ -174,15 +222,11 @@ pub fn clone(
 
     let status = child.wait()?;
     if !status.success() {
-        // A failed clone can still have made the directory, and leaving a
-        // broken one behind means the next attempt fails for a second reason.
-        remove(into);
         return Err(Error::Command {
-            command: format!("git clone {url}"),
+            command: what.to_owned(),
             stderr: complaint(&said),
         });
     }
-
     Ok(())
 }
 

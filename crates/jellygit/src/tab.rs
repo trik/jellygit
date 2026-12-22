@@ -820,6 +820,7 @@ impl Tab {
             || self.acts.resetting.is_some()
             || self.acts.rebasing.is_some()
             || self.acts.remote.is_some()
+            || self.acts.confirming.is_some()
             || self.acts.stashes;
         if dialog {
             self.dismiss_dialogs(cx);
@@ -864,6 +865,7 @@ impl Tab {
         self.acts.rewording = None;
         self.acts.rebasing = None;
         self.acts.remote = None;
+        self.acts.confirming = None;
         self.acts.stashes = false;
         cx.notify();
     }
