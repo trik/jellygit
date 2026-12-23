@@ -1,5 +1,6 @@
 //! The design system's building blocks that every screen uses.
 
+use gpui_kit::component::Disableable;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
@@ -58,6 +59,22 @@ pub fn panel(title: Title, actions: impl IntoElement, body: impl IntoElement, cx
         .child(div().flex_1().min_h_0().child(body))
 }
 
+/// What a control that can be switched off does with the pointer. Every
+/// button here asks for the hand when it is built; switched off, it gives it
+/// back, so a hand only ever means a click will do something.
+pub trait Off: Disableable + gpui_kit::Styled + Sized {
+    fn off(self, disabled: bool) -> Self {
+        let this = self.disabled(disabled);
+        if disabled {
+            this.cursor_default()
+        } else {
+            this
+        }
+    }
+}
+
+impl<T: Disableable + gpui_kit::Styled + Sized> Off for T {}
+
 /// A bare glyph that does something: the design system's `IconButton`.
 pub fn icon_button(id: impl Into<ElementId>, icon: Icon, cx: &App) -> Stateful<Div> {
     let p = cx.palette();
@@ -66,6 +83,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: Icon, cx: &App) -> Stateful<D
         .flex_none()
         .p(px(space::SP_2))
         .rounded(px(f32::from(radius::SM)))
+        .cursor_pointer()
         .hover(|b| b.bg(p.bg_hover))
         .active(|b| b.bg(p.bg_active))
         .child(icon.el(14.0, p.fg_secondary))

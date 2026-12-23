@@ -372,6 +372,7 @@ impl JellyApp {
             let active = i == self.current;
             h_flex()
                 .id(("tab", i))
+                .cursor_pointer()
                 .test_support()
                 .h_full()
                 .max_w(px(TAB_MAX_W))
@@ -393,6 +394,7 @@ impl JellyApp {
                 .child(
                     div()
                         .id(("close", i))
+                        .cursor_pointer()
                         .test_support()
                         .px_1()
                         .rounded_sm()
@@ -416,6 +418,7 @@ impl JellyApp {
             .child(
                 div()
                     .id("new-tab")
+                    .cursor_pointer()
                     .test_support()
                     .px(px(space::SP_5))
                     .h_full()
@@ -455,6 +458,7 @@ impl JellyApp {
             };
             h_flex()
                 .id(("recent", i))
+                .cursor_pointer()
                 .test_support()
                 .h(px(30.))
                 .px(px(space::SP_5))
@@ -530,7 +534,7 @@ impl JellyApp {
                         h_flex()
                             .gap(px(space::SP_4))
                             .child(
-                                Button::new("open")
+                                Button::new("open").cursor_pointer()
                                     .primary()
                                     .icon(Icon::Folder.kit())
                                     .label("Open a repository…")
@@ -538,7 +542,7 @@ impl JellyApp {
                                     .on_click(cx.listener(|app, _, _, cx| app.pick_folder(cx))),
                             )
                             .child(
-                                Button::new("welcome-clone")
+                                Button::new("welcome-clone").cursor_pointer()
                                     .outline()
                                     .icon(Icon::Cloud.kit())
                                     .label("Clone from a remote…")
@@ -584,6 +588,9 @@ impl Render for JellyApp {
             .on_action(cx.listener(|app, _: &crate::ui::Dismiss, _, cx| {
                 if app.palette.commands.open {
                     app.close_palette(cx);
+                } else if app.screen.is_some() {
+                    // Settings or Clone, back to the tab under it.
+                    app.show(None, cx);
                 }
             }))
             .on_action(cx.listener(move |app, _: &FindCommit, window, cx| {

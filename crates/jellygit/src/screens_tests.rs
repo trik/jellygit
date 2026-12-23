@@ -59,6 +59,29 @@ fn a_setting_reaches_the_open_tab(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| app.read(cx).screen), None);
 }
 
+/// Settings and Clone close back onto the tab under them: by their own
+/// button, or by Escape.
+#[gpui_kit::test]
+fn settings_and_clone_close_without_changing_tab(cx: &mut TestAppContext) {
+    let (window, app, _tab) = opened_at(cx, with_changes("prefs-close"));
+    let screen = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).screen);
+
+    click(window, "nav-settings", cx);
+    assert_eq!(screen(cx), Some(AppScreen::Settings));
+    click(window, "settings-close", cx);
+    assert_eq!(screen(cx), None);
+
+    click(window, "nav-settings", cx);
+    cx.update_window(window.into(), |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(screen(cx), None, "Escape closes Settings");
+
+    cx.update(|cx| app.update(cx, |app, cx| app.show(Some(AppScreen::Clone), cx)));
+    click(window, "clone-back", cx);
+    assert_eq!(screen(cx), None, "Back is there over a repository too");
+}
+
 /// A number typed into a field is taken; text that is not a number is not.
 #[gpui_kit::test]
 fn a_typed_setting_is_taken_only_when_it_parses(cx: &mut TestAppContext) {

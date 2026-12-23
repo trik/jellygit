@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::changes::split_path;
@@ -22,6 +22,7 @@ use jg_git::{Block, ObjectId, Operation, Origin, Take};
 use crate::assets::Icon;
 use crate::tab::Tab;
 use crate::theme::{ActivePalette as _, CODE_FONT};
+use crate::ui::Off as _;
 use crate::ui::{self, Title};
 use crate::work::View;
 
@@ -170,16 +171,18 @@ impl Tab {
                 )
                 .child(
                     Button::new("abort")
+                        .cursor_pointer()
                         .small()
                         .outline()
                         .icon(Icon::X.kit())
                         .label(format!("Abort {op}"))
                         .tooltip("Put the repository back as it was")
-                        .disabled(busy)
+                        .off(busy)
                         .on_click(cx.listener(|t, _, _, cx| t.conflict_action(Action::Abort, cx))),
                 )
                 .child(
                     Button::new("resume")
+                        .cursor_pointer()
                         .small()
                         .primary()
                         .icon(Icon::Check.kit())
@@ -187,7 +190,7 @@ impl Tab {
                         .when(conflicted > 0, |b| {
                             b.tooltip("Resolve every conflict first")
                         })
-                        .disabled(conflicted > 0 || busy)
+                        .off(conflicted > 0 || busy)
                         .on_click(cx.listener(|t, _, _, cx| t.conflict_action(Action::Resume, cx))),
                 )
                 .into_any_element(),
@@ -290,6 +293,7 @@ impl Tab {
                 let switch = |label: &'static str, view: FileView, cx: &mut Context<Self>| {
                     let on = (view == FileView::Inline) == inline;
                     let b = Button::new(SharedString::from(format!("view-{label}")))
+                        .cursor_pointer()
                         .small()
                         .label(label);
                     (if on { b.primary() } else { b.ghost() }).on_click(cx.listener(
@@ -310,10 +314,11 @@ impl Tab {
                 let take_all =
                     |id: &'static str, label: &'static str, take: Take, cx: &mut Context<Self>| {
                         Button::new(id)
+                            .cursor_pointer()
                             .small()
                             .outline()
                             .label(label)
-                            .disabled(busy)
+                            .off(busy)
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 if let Some(action) = t.conflicts.take_all(take) {
                                     t.conflict_action(action, cx);
@@ -432,10 +437,11 @@ impl Tab {
                                                 "take-{}-{n}",
                                                 if ours { "ours" } else { "theirs" }
                                             )))
+                                            .cursor_pointer()
                                             .ghost()
                                             .small()
                                             .label(if ours { "Take ours" } else { "Take theirs" })
-                                            .disabled(busy)
+                                            .off(busy)
                                             .on_click(cx.listener(move |t, _, _, cx| {
                                                 t.take(&path, n, which, cx)
                                             })),
@@ -483,10 +489,11 @@ impl Tab {
                                     .child(div().flex_1())
                                     .child(
                                         Button::new(("take-both", n))
+                                            .cursor_pointer()
                                             .ghost()
                                             .small()
                                             .label("Take both")
-                                            .disabled(busy)
+                                            .off(busy)
                                             .on_click(cx.listener(move |t, _, _, cx| {
                                                 t.take(&both_path, n, Take::Both, cx)
                                             })),
@@ -538,11 +545,12 @@ impl Tab {
                     by: isize,
                     cx: &mut Context<Self>| {
             Button::new(id)
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .label(glyph)
                 .tooltip(tip)
-                .disabled(total < 2)
+                .off(total < 2)
                 .on_click(cx.listener(move |t, _, _, cx| {
                     t.conflicts.step(by);
                     cx.notify();
@@ -551,10 +559,11 @@ impl Tab {
         let take = |id: &'static str, label: &'static str, which: Take, cx: &mut Context<Self>| {
             let path = path.clone();
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .outline()
                 .label(label)
-                .disabled(busy || total == 0)
+                .off(busy || total == 0)
                 .on_click(cx.listener(move |t, _, _, cx| {
                     let n = t.conflicts.current;
                     t.take(&path, n, which, cx);
@@ -663,10 +672,11 @@ impl Tab {
         let take = |id: &'static str, label: &'static str, take: Take, cx: &mut Context<Self>| {
             let path = path.clone();
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .outline()
                 .label(label)
-                .disabled(busy)
+                .off(busy)
                 .on_click(cx.listener(move |t, _, _, cx| {
                     t.conflict_action(
                         Action::TakeFile {
@@ -725,10 +735,11 @@ impl Tab {
                 .gap(px(space::SP_5))
                 .child(
                     Button::new(key)
+                        .cursor_pointer()
                         .small()
                         .outline()
                         .label("Take")
-                        .disabled(busy || id.is_none())
+                        .off(busy || id.is_none())
                         .on_click(cx.listener(move |t, _, _, cx| {
                             if let Some(commit) = id {
                                 t.conflict_action(

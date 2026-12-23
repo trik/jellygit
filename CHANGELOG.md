@@ -28,6 +28,9 @@ The format follows [Keep a Changelog], and the project adheres to
   recent repositories beside Open and Clone; one already open in another tab
   is brought forward instead. The repository screen's "Open repository…"
   button is gone — Ctrl+O still opens a folder.
+- **The pointer turns to a hand over what can be clicked**: buttons, toggles,
+  the tab strip, the recent list, the navigation and the stage boxes. Rows
+  that select keep the arrow, and so does a button that is switched off.
 - **jellygit is drawn with GPUI now, not egui.** The same screens and the
   same design, with the work under the UI — the worker, settings, the session,
   search, the palette's commands — moved to `jg-app` and shared while the two
@@ -37,6 +40,9 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ### Fixed
 
+- **Settings can be closed where it is.** A close button on it, and Escape,
+  go back to the tab under it; Clone's Back is there over a repository too,
+  not only on the welcome screen.
 - **The commit header's text can be selected and copied again**, as it could
   in the egui app.
 - **A failed clone no longer deletes a folder that was there before it.** Only

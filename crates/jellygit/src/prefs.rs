@@ -14,6 +14,7 @@ use jg_app::settings::{Density, DetailSide, FileView, Settings, Theme};
 use jg_app::tokens::{radius, space, text};
 
 use crate::app::JellyApp;
+use crate::assets::Icon;
 use crate::theme::{ActivePalette as _, CODE_FONT};
 use crate::ui::{self, Title};
 
@@ -163,6 +164,7 @@ impl JellyApp {
                     let on = pg == page;
                     div()
                         .id(SharedString::from(format!("page-{}", pg.label())))
+                        .cursor_pointer()
                         .test_support()
                         .px(px(space::SP_5))
                         .py(px(space::SP_3))
@@ -192,12 +194,20 @@ impl JellyApp {
             .p(px(space::SP_4))
             .gap(px(space::SP_4))
             .items_start()
-            .child(div().w(px(200.)).h_full().flex_none().child(ui::panel(
-                Title::Label("Settings".into()),
-                div(),
-                pages,
-                cx,
-            )))
+            .child(
+                div().w(px(200.)).h_full().flex_none().child(ui::panel(
+                    Title::Label("Settings".into()),
+                    Button::new("settings-close")
+                        .cursor_pointer()
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::X.kit())
+                        .tooltip("Close settings  ·  Esc")
+                        .on_click(cx.listener(|app, _, _, cx| app.show(None, cx))),
+                    pages,
+                    cx,
+                )),
+            )
             .child(div().flex_1().h_full().min_w_0().child(ui::panel(
                 Title::Label(page.label().into()),
                 div(),
@@ -413,6 +423,7 @@ impl JellyApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         Switch::new(id)
+            .cursor_pointer()
             .checked(on)
             .on_click(cx.listener(move |app, checked: &bool, _, cx| {
                 let checked = *checked;
@@ -433,6 +444,7 @@ impl JellyApp {
             .gap(px(space::SP_1))
             .children(options.into_iter().enumerate().map(|(i, (label, on))| {
                 let b = Button::new(SharedString::from(format!("{id}-{i}")))
+                    .cursor_pointer()
                     .small()
                     .label(label);
                 (if on { b.primary() } else { b.ghost() })

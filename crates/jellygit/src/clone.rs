@@ -10,7 +10,7 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::present::{expand, thousands};
@@ -21,6 +21,7 @@ use jg_git::Progress;
 use crate::app::JellyApp;
 use crate::assets::Icon;
 use crate::theme::{ActivePalette as _, CODE_FONT};
+use crate::ui::Off as _;
 
 #[derive(Default)]
 pub enum CloneState {
@@ -265,6 +266,7 @@ impl JellyApp {
                             .child(div().flex_1())
                             .child(
                                 Button::new("clone-cancel")
+                                    .cursor_pointer()
                                     .outline()
                                     .icon(Icon::X.kit())
                                     .label("Cancel")
@@ -300,6 +302,7 @@ impl JellyApp {
                     }))
                     .child(
                         Button::new("clone-open")
+                            .cursor_pointer()
                             .primary()
                             .icon(Icon::Cloud.kit())
                             .label(format!("Open {name}"))
@@ -338,23 +341,23 @@ impl JellyApp {
                     .gap(px(space::SP_3))
                     .child(div().id("clone-into").test_support().flex_1().font_family(CODE_FONT).child(Input::new(&into).disabled(running)))
                     .child(
-                        Button::new("clone-browse")
+                        Button::new("clone-browse").cursor_pointer()
                             .outline()
                             .icon(Icon::Folder.kit())
                             .label("Browse")
-                            .disabled(running)
+                            .off(running)
                             .on_click(cx.listener(|app, _, _, cx| app.browse_for_clone(cx))),
                     ),
             )
             .child(
-                Checkbox::new("clone-submodules")
+                Checkbox::new("clone-submodules").cursor_pointer()
                     .label("Clone submodules too")
                     .tooltip(
                         "Once the repository is down, clone the submodules it records, \
                          and theirs. One that cannot be reached does not undo the clone.",
                     )
                     .checked(self.settings.clone_submodules)
-                    .disabled(running)
+                    .off(running)
                     .on_click(cx.listener(|app, checked: &bool, _, cx| {
                         let checked = *checked;
                         app.set(|s| s.clone_submodules = checked, cx);
@@ -375,37 +378,43 @@ impl JellyApp {
 
     fn idle_buttons(&mut self, ready: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
-        let back = self
+        let back: &'static str = if self
             .tabs
             .get(self.current)
-            .is_some_and(|t| t.read(cx).path.is_none());
+            .is_some_and(|t| t.read(cx).path.is_none())
+        {
+            "Back to the welcome screen  ·  Esc"
+        } else {
+            "Back to the repository  ·  Esc"
+        };
         h_flex()
             .gap(px(space::SP_4))
             .child(
                 Button::new("clone-start")
+                    .cursor_pointer()
                     .primary()
                     .icon(Icon::Cloud.kit())
                     .label("Clone")
-                    .disabled(!ready)
+                    .off(!ready)
                     .when(!ready, |b| b.tooltip("A remote URL is needed first"))
                     .on_click(cx.listener(|app, _, _, cx| app.start_clone(cx))),
             )
             .child(
                 Button::new("clone-existing")
+                    .cursor_pointer()
                     .outline()
                     .icon(Icon::Folder.kit())
                     .label("Open existing folder")
                     .on_click(cx.listener(|app, _, _, cx| app.browse_for_clone(cx))),
             )
-            .when(back, |r| {
-                r.child(
-                    Button::new("clone-back")
-                        .ghost()
-                        .label("Back")
-                        .tooltip("Back to the welcome screen")
-                        .on_click(cx.listener(|app, _, _, cx| app.show(None, cx))),
-                )
-            })
+            .child(
+                Button::new("clone-back")
+                    .cursor_pointer()
+                    .ghost()
+                    .label("Back")
+                    .tooltip(back)
+                    .on_click(cx.listener(|app, _, _, cx| app.show(None, cx))),
+            )
             .child(div().flex_1())
             .child(
                 div()

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::actions::{CommitAction, head_line};
@@ -21,6 +21,7 @@ use jg_git::{Integrate, ObjectId, RefKind, Reset, Stash};
 use crate::tab::Tab;
 use crate::theme::{ActivePalette as _, CODE_FONT};
 use crate::ui;
+use crate::ui::Off as _;
 
 /// What the platform calls its file manager, for the item that opens one.
 const REVEAL: &str = if cfg!(target_os = "macos") {
@@ -441,6 +442,7 @@ impl Tab {
             .gap(px(space::SP_2))
             .children(CommitAction::ALL.into_iter().map(|action| {
                 let button = Button::new(SharedString::from(format!("act-{action:?}")))
+                    .cursor_pointer()
                     .small()
                     .label(action.label())
                     .tooltip(if action == CommitAction::CopyHash {
@@ -448,7 +450,7 @@ impl Tab {
                     } else {
                         action.hint(on_branch).to_owned()
                     })
-                    .disabled(!action.enabled(ready, on_branch))
+                    .off(!action.enabled(ready, on_branch))
                     .on_click(cx.listener(move |tab, _, window, cx| {
                         tab.commit_action(id, action, window, cx)
                     }));
@@ -808,11 +810,12 @@ impl Tab {
                       write: fn(usize) -> Write,
                       cx: &mut Context<Self>| {
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .outline()
                 .label(label)
                 .tooltip(tip)
-                .disabled(busy)
+                .off(busy)
                 .on_click(cx.listener(move |t, _, _, cx| t.write(write(index), cx)))
         };
         h_flex()
@@ -876,9 +879,10 @@ impl Tab {
                 .child(field("branch-name", name))
                 .child(buttons(
                     Button::new("branch-create")
+                        .cursor_pointer()
                         .primary()
                         .label("Create")
-                        .disabled(!ready)
+                        .off(!ready)
                         .on_click(cx.listener(|t, _, _, cx| t.answer_branch(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_branch(false, cx)),
                 ));
@@ -905,9 +909,10 @@ impl Tab {
                 }))
                 .child(buttons(
                     Button::new("tag-create")
+                        .cursor_pointer()
                         .primary()
                         .label("Create")
-                        .disabled(!ready)
+                        .off(!ready)
                         .on_click(cx.listener(|t, _, _, cx| t.answer_tag(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_tag(false, cx)),
                 ));
@@ -930,7 +935,7 @@ impl Tab {
                 }))
                 .child(note("If it was already pushed, the branch will need a force push.".into()))
                 .child(buttons(
-                    Button::new("reword-save").primary().label("Save").disabled(!ready).on_click(cx.listener(|t, _, _, cx| t.answer_reword(true, cx))),
+                    Button::new("reword-save").cursor_pointer().primary().label("Save").off(!ready).on_click(cx.listener(|t, _, _, cx| t.answer_reword(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_reword(false, cx)),
                 ));
             out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
@@ -944,8 +949,9 @@ impl Tab {
                         danger: bool,
                         cx: &mut Context<Self>| {
                 let b = Button::new(id_)
+                    .cursor_pointer()
                     .label(label)
-                    .disabled(busy)
+                    .off(busy)
                     .on_click(cx.listener(move |t, _, _, cx| t.answer_reset(Some(how), cx)));
                 h_flex()
                     .gap(px(space::SP_5))
@@ -967,7 +973,7 @@ impl Tab {
                 .child(mode("reset-soft", "Keep staged", Reset::Soft, "The changes stay staged, ready to be committed again as one.", false, cx))
                 .child(mode("reset-mixed", "Keep unstaged", Reset::Mixed, "The changes stay in the working tree, out of the index.", false, cx))
                 .child(mode("reset-hard", "Discard", Reset::Hard, "The changes go. There is no undo for this one.", true, cx))
-                .child(h_flex().justify_end().child(Button::new("reset-cancel").label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_reset(None, cx)))));
+                .child(h_flex().justify_end().child(Button::new("reset-cancel").cursor_pointer().label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_reset(None, cx)))));
             out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
         }
 
@@ -977,7 +983,7 @@ impl Tab {
                 .child(body(format!("The commits on {branch} that {label} does not have are replayed on top of it, one by one, as new commits.").into()))
                 .child(note("If they were already pushed, the branch will need a force push.".into()))
                 .child(buttons(
-                    Button::new("rebase-confirm").primary().label("Rebase").disabled(busy).on_click(cx.listener(|t, _, _, cx| t.answer_rebase(true, cx))),
+                    Button::new("rebase-confirm").cursor_pointer().primary().label("Rebase").off(busy).on_click(cx.listener(|t, _, _, cx| t.answer_rebase(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_rebase(false, cx)),
                 ));
             out.push(ui::modal(card, &self.dialog_focus, self.dismisser(cx), cx));
@@ -996,9 +1002,10 @@ impl Tab {
                 .child(body(confirm.says.into()))
                 .child(buttons(
                     Button::new("confirm-yes")
+                        .cursor_pointer()
                         .danger()
                         .label(confirm.label)
-                        .disabled(busy)
+                        .off(busy)
                         .on_click(cx.listener(|t, _, _, cx| t.answer_confirm(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_confirm(false, cx)),
                 ));
@@ -1012,25 +1019,25 @@ impl Tab {
                     "Add a remote",
                     None,
                     vec![field("remote-name", name).into_any_element(), field("remote-url", url).into_any_element()],
-                    Button::new("remote-confirm").primary().label("Add"),
+                    Button::new("remote-confirm").cursor_pointer().primary().label("Add"),
                 ),
                 RemoteEdit::Url { remote, url } => (
                     "Change the URL",
                     Some(format!("of {remote}")),
                     vec![field("remote-url", url).into_any_element()],
-                    Button::new("remote-confirm").primary().label("Change"),
+                    Button::new("remote-confirm").cursor_pointer().primary().label("Change"),
                 ),
                 RemoteEdit::Rename { remote, to } => (
                     "Rename a remote",
                     Some(format!("{remote} becomes")),
                     vec![field("remote-name", to).into_any_element()],
-                    Button::new("remote-confirm").primary().label("Rename"),
+                    Button::new("remote-confirm").cursor_pointer().primary().label("Rename"),
                 ),
                 RemoteEdit::Remove { remote } => (
                     "Remove a remote",
                     Some(remote.clone()),
                     vec![body("The remote and its remote-tracking branches go. Nothing is pushed, and nothing on the server is touched.".into()).into_any_element()],
-                    Button::new("remote-confirm").danger().label("Remove"),
+                    Button::new("remote-confirm").cursor_pointer().danger().label("Remove"),
                 ),
             };
             let card = ui::card(title)
@@ -1045,7 +1052,7 @@ impl Tab {
                 .children(fields)
                 .child(buttons(
                     confirm
-                        .disabled(!ready)
+                        .off(!ready)
                         .on_click(cx.listener(|t, _, _, cx| t.answer_remote(true, cx))),
                     cx.listener(|t, _, _, cx| t.answer_remote(false, cx)),
                 ));
@@ -1062,6 +1069,7 @@ fn buttons(confirm: Button, cancel: impl Fn(&ClickEvent, &mut Window, &mut App) 
         .gap(px(space::SP_4))
         .child(
             Button::new("dialog-cancel")
+                .cursor_pointer()
                 .label("Cancel")
                 .on_click(cancel),
         )
@@ -1102,11 +1110,12 @@ impl Tab {
                               tip: &'static str,
                               write: fn(usize) -> Write| {
                     Button::new(SharedString::from(format!("{id}-{index}")))
+                        .cursor_pointer()
                         .small()
                         .ghost()
                         .label(label)
                         .tooltip(tip)
-                        .disabled(busy)
+                        .off(busy)
                         .on_click(cx.listener(move |t, _, _, cx| {
                             // Applying or dropping renumbers everything below
                             // it: the list on screen is out of date at once.
@@ -1177,6 +1186,7 @@ impl Tab {
             .child(
                 h_flex().justify_end().child(
                     Button::new("stash-list-close")
+                        .cursor_pointer()
                         .label("Close")
                         .on_click(cx.listener(|t, _, _, cx| {
                             t.acts.stashes = false;

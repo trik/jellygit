@@ -16,7 +16,7 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::changes::{SUMMARY_BUDGET, Side, letter, split_path};
@@ -26,6 +26,7 @@ use jg_git::{FileStatus, Patch, PatchLineKind, StatusEntry};
 use crate::assets::Icon;
 use crate::tab::Tab;
 use crate::theme::{ActivePalette as _, CODE_FONT, Palette};
+use crate::ui::Off as _;
 use crate::ui::{self, Title};
 use crate::work::{ListRow, WorkDiff, hunk_of};
 
@@ -100,11 +101,12 @@ impl Tab {
             )
             .child(
                 Button::new("stash")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .label("Stash")
                     .tooltip("Put the working tree aside for now")
-                    .disabled(clean || busy)
+                    .off(clean || busy)
                     .on_click(cx.listener(|tab, _, window, cx| tab.open_stash_dialog(window, cx))),
             );
         // One virtual list for both halves, so only the rows on screen are
@@ -188,6 +190,7 @@ impl Tab {
                 .font_weight(FontWeight::NORMAL)
                 .when(!busy, |b| {
                     b.text_color(p.fg_secondary)
+                        .cursor_pointer()
                         .hover(|b| b.bg(p.bg_hover).text_color(p.danger))
                         .on_click(
                             cx.listener(move |tab, _, _, cx| tab.ask_discard(picked.clone(), cx)),
@@ -217,6 +220,7 @@ impl Tab {
                     .font_weight(FontWeight::NORMAL)
                     .when(count > 0 && !busy, |b| {
                         b.text_color(p.fg_secondary)
+                            .cursor_pointer()
                             .hover(|b| b.bg(p.bg_hover).text_color(p.fg_primary))
                             .on_click(cx.listener(move |tab, _, _, cx| {
                                 let write = match side {
@@ -292,14 +296,14 @@ impl Tab {
                         .child(Icon::Check.el(10., p.accent_fg))
                 })
                 .when(!busy, |b| {
-                    b.hover(|b| b.border_color(p.accent)).on_click(cx.listener(
-                        move |tab, _, _, cx| {
+                    b.cursor_pointer()
+                        .hover(|b| b.border_color(p.accent))
+                        .on_click(cx.listener(move |tab, _, _, cx| {
                             cx.stop_propagation();
                             let order: Vec<&str> = order.iter().map(String::as_str).collect();
                             let targets = tab.work.state.targets(side, &order, &path);
                             tab.move_files(side, targets, cx);
-                        },
-                    ))
+                        }))
                 })
         };
 
@@ -473,6 +477,7 @@ impl Tab {
                     )
                     .child(
                         Checkbox::new("amend")
+                            .cursor_pointer()
                             .label("Amend")
                             .tooltip(
                                 "Replace the last commit instead of adding one. Rewrites \
@@ -486,9 +491,10 @@ impl Tab {
                     .child(div().flex_1())
                     .child(
                         Button::new("commit")
+                            .cursor_pointer()
                             .primary()
                             .label(label)
-                            .disabled(blocked.is_some() || self.busy)
+                            .off(blocked.is_some() || self.busy)
                             .on_click(cx.listener(|tab, _, _, cx| tab.commit(cx))),
                     ),
             )
@@ -513,10 +519,11 @@ impl Tab {
             .map(|s| {
                 let path = s.path.clone();
                 Button::new("discard")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .label("Discard…")
-                    .disabled(self.busy)
+                    .off(self.busy)
                     .on_click(
                         cx.listener(move |tab, _, _, cx| tab.ask_discard(vec![path.clone()], cx)),
                     )
@@ -678,9 +685,10 @@ impl Tab {
                     )
                     .child(
                         Button::new(("hunk", h))
+                            .cursor_pointer()
                             .small()
                             .label(label)
-                            .disabled(busy)
+                            .off(busy)
                             .on_click(move |_, _, cx| {
                                 if let Some(t) = tab.upgrade() {
                                     t.update(cx, |t, cx| t.move_hunk(h, cx));
@@ -707,6 +715,7 @@ impl Tab {
                     .items_center()
                     .justify_center()
                     .rounded(px(f32::from(radius::XS)))
+                    .cursor_pointer()
                     .hover(|b| b.bg(p.bg_hover))
                     .child(Icon::Check.el(
                         10.,
@@ -758,11 +767,13 @@ impl Tab {
                     .gap(px(space::SP_4))
                     .child(
                         Button::new("discard-cancel")
+                            .cursor_pointer()
                             .label("Cancel")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_discard(false, cx))),
                     )
                     .child(
                         Button::new("discard-confirm")
+                            .cursor_pointer()
                             .danger()
                             .label("Discard")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_discard(true, cx))),
@@ -785,6 +796,7 @@ impl Tab {
             )
             .child(
                 Checkbox::new("stash-staged")
+                    .cursor_pointer()
                     .label("Only what is staged")
                     .checked(staged)
                     .on_click(cx.listener(|t, c: &bool, _, cx| {
@@ -796,9 +808,10 @@ impl Tab {
             )
             .child(
                 Checkbox::new("stash-untracked")
+                    .cursor_pointer()
                     .label("Take untracked files too")
                     .checked(untracked && !staged)
-                    .disabled(staged)
+                    .off(staged)
                     .on_click(cx.listener(|t, c: &bool, _, cx| {
                         if let Some(s) = &mut t.work.stashing {
                             s.untracked = *c;
@@ -812,11 +825,13 @@ impl Tab {
                     .gap(px(space::SP_4))
                     .child(
                         Button::new("stash-cancel")
+                            .cursor_pointer()
                             .label("Cancel")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_stash(false, cx))),
                     )
                     .child(
                         Button::new("stash-confirm")
+                            .cursor_pointer()
                             .primary()
                             .label("Stash")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_stash(true, cx))),

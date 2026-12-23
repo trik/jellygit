@@ -64,6 +64,7 @@ impl Tab {
         .map(|(label, s)| {
             div()
                 .id(SharedString::from(format!("scope-{label}")))
+                .cursor_pointer()
                 .test_support()
                 .px(px(space::SP_4))
                 .py(px(space::SP_1))

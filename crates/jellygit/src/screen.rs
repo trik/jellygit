@@ -165,6 +165,7 @@ impl Tab {
             let on = self.view == view;
             h_flex()
                 .id(id)
+                .cursor_pointer()
                 .test_support()
                 .relative()
                 .h(px(28.))
@@ -364,6 +365,7 @@ impl Tab {
             .child(
                 div()
                     .id("theme")
+                    .cursor_pointer()
                     .test_support()
                     .px(px(space::SP_4))
                     .py(px(space::SP_2))
@@ -433,6 +435,7 @@ impl Tab {
             .child(
                 div()
                     .id("palette-hint")
+                    .cursor_pointer()
                     .test_support()
                     .hover(|d| d.text_color(p.fg_secondary))
                     .tooltip(|w, cx| {
@@ -483,14 +486,14 @@ impl Tab {
                 h_flex()
                     .gap(px(space::SP_4))
                     .child(
-                        Button::new("init")
+                        Button::new("init").cursor_pointer()
                             .primary()
                             .icon(Icon::Plus.kit())
                             .label("Create a repository here")
                             .on_click(cx.listener(move |t, _, _, cx| t.init(at.clone(), cx))),
                     )
                     .child(
-                        Button::new("open-other")
+                        Button::new("open-other").cursor_pointer()
                             .outline()
                             .icon(Icon::Folder.kit())
                             .label("Open another…")
@@ -522,6 +525,7 @@ fn app_item(
     let p = *cx.palette();
     h_flex()
         .id(id)
+        .cursor_pointer()
         .test_support()
         .h(px(28.))
         .px(px(space::SP_5))

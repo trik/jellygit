@@ -82,7 +82,7 @@ impl Tab {
     /// Wrap long lines in every diff, or scroll them sideways: a setting, so
     /// it holds in every tab and for next time.
     pub fn wrap_toggle(&self, cx: &mut Context<Self>) -> Button {
-        let b = Button::new("wrap").small().label("Wrap");
+        let b = Button::new("wrap").cursor_pointer().small().label("Wrap");
         (if self.wrap { b.outline() } else { b.ghost() })
             .tooltip(if self.wrap {
                 "Long lines wrap. Click to scroll them sideways instead."

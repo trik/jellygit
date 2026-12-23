@@ -8,7 +8,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jg_app::remote::{Diverged, STALE_AFTER, acting_on};
@@ -20,6 +20,7 @@ use crate::assets::Icon;
 use crate::tab::Tab;
 use crate::theme::ActivePalette as _;
 use crate::ui;
+use crate::ui::Off as _;
 
 /// The remote side of a tab.
 #[derive(Default)]
@@ -194,33 +195,37 @@ impl Tab {
             })
             .child(
                 Button::new("fetch")
+                    .cursor_pointer()
                     .outline()
                     .icon(Icon::Down.kit())
                     .label("Fetch")
-                    .disabled(!enabled)
+                    .off(!enabled)
                     .tooltip(fetch_tip)
                     .on_click(cx.listener(|tab, _, _, cx| tab.fetch(cx))),
             )
             .child(
                 Button::new("pull")
+                    .cursor_pointer()
                     .outline()
                     .icon(Icon::Down.kit())
                     .label("Pull")
-                    .disabled(!enabled)
+                    .off(!enabled)
                     .tooltip(pull_tip)
                     .on_click(cx.listener(|tab, _, _, cx| tab.pull(cx))),
             )
             .child(
                 DropdownButton::new("push")
+                    .cursor_pointer()
                     .button(
                         Button::new("push-main")
+                            .cursor_pointer()
                             .primary()
                             .icon(Icon::Up.kit())
                             .label("Push")
                             .tooltip(push_tip)
                             .on_click(cx.listener(|tab, _, _, cx| tab.push(false, cx))),
                     )
-                    .disabled(!enabled)
+                    .off(!enabled)
                     .menu_accessibility_label("More ways to push")
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                         let (a, b) = (tab.clone(), tab.clone());
@@ -256,6 +261,7 @@ impl Tab {
         let tab = cx.entity().downgrade();
         let remotes = remotes.to_vec();
         Button::new("remote-picker")
+            .cursor_pointer()
             .ghost()
             .small()
             .label(current.clone())
@@ -306,12 +312,12 @@ impl Tab {
                 h_flex()
                     .justify_end()
                     .gap(px(jg_app::tokens::space::SP_4))
-                    .child(Button::new("rejected-cancel").label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_rejected(false, cx))))
+                    .child(Button::new("rejected-cancel").cursor_pointer().label("Cancel").on_click(cx.listener(|t, _, _, cx| t.answer_rejected(false, cx))))
                     .child(
-                        Button::new("rejected-force")
+                        Button::new("rejected-force").cursor_pointer()
                             .danger()
                             .label("Force push")
-                            .disabled(busy)
+                            .off(busy)
                             .on_click(cx.listener(|t, _, _, cx| t.answer_rejected(true, cx))),
                     ),
             );
@@ -341,21 +347,21 @@ impl Tab {
                     .justify_end()
                     .gap(px(jg_app::tokens::space::SP_4))
                     .child(
-                        Button::new("diverged-cancel")
+                        Button::new("diverged-cancel").cursor_pointer()
                             .ghost()
                             .label("Cancel")
                             .tooltip("Leave the branch as it is; what was fetched stays fetched")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_diverged(None, cx))),
                     )
                     .child(
-                        Button::new("diverged-merge")
+                        Button::new("diverged-merge").cursor_pointer()
                             .icon(Icon::Merge.kit())
                             .label("Merge")
                             .tooltip("Join the two with a merge commit, leaving both sides as they are")
                             .on_click(cx.listener(|t, _, _, cx| t.answer_diverged(Some(Integrate::Merge), cx))),
                     )
                     .child(
-                        Button::new("diverged-rebase")
+                        Button::new("diverged-rebase").cursor_pointer()
                             .primary()
                             .label("Rebase and fast-forward")
                             .tooltip(format!(

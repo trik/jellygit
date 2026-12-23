@@ -639,6 +639,7 @@ impl Tab {
         let p = *cx.palette();
         h_flex()
             .id("add-remote")
+            .cursor_pointer()
             .test_support()
             .h(px(ROW_H))
             .px(px(space::SP_5))
