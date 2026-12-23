@@ -78,9 +78,17 @@ fn main() {
                 icon: icon::pixels(),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            // Opened on a later turn of the loop. Without it there is no app,
+            // so a window that cannot be opened says why and ends the run.
+            let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| app::JellyApp::new(startup, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    eprintln!("jellygit: could not open the window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .expect("open the window");
+            .detach();
         });
 }

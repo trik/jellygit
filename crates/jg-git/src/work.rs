@@ -970,9 +970,7 @@ impl Repo {
     /// as they were. Anything that reads config wants this first if the answer
     /// is being shown to someone who can change it from elsewhere.
     pub fn reload(&mut self) -> Result<(), Error> {
-        self.inner
-            .reload()
-            .map_err(|e| Error::Open(Box::new(gix::discover::Error::Open(e))))?;
+        self.inner.reload().map_err(|e| Error::Open(Box::new(e)))?;
         Ok(())
     }
 

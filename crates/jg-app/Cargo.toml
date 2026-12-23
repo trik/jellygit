@@ -12,4 +12,4 @@ authors.workspace = true
 jg-git.workspace = true
 jg-graph.workspace = true
 directories = "6"
-notify = "8.2"
+notify = "9"

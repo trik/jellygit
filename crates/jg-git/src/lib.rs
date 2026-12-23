@@ -37,7 +37,7 @@ pub enum Error {
     #[error("there is already a git repository at {0}")]
     AlreadyARepository(PathBuf),
     #[error("could not read the repository: {0}")]
-    Open(#[from] Box<gix::discover::Error>),
+    Open(#[from] Box<gix::Error>),
     #[error("could not read references: {0}")]
     Refs(String),
     #[error("could not walk history: {0}")]
@@ -467,9 +467,24 @@ pub struct Repo {
 impl Repo {
     /// Open the repository at `path`, or the one containing it.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let inner = gix::discover(path).map_err(|e| match e {
-            gix::discover::Error::Discover(_) => Error::NotARepository(path.to_owned()),
-            other => Error::Open(Box::new(other)),
+        // The search upwards finding nothing is its own error, somewhere in
+        // the chain gix reports. One found but not trusted, or one that could
+        // not be read, is reported as what it is.
+        let inner = gix::discover(path).map_err(|e| {
+            use gix::discover::upwards::Error as Search;
+            let found_none = matches!(
+                e.downcast_any_ref::<Search>(),
+                Some(
+                    Search::NoGitRepository { .. }
+                        | Search::NoGitRepositoryWithinCeiling { .. }
+                        | Search::NoGitRepositoryWithinFs { .. }
+                )
+            );
+            if found_none {
+                Error::NotARepository(path.to_owned())
+            } else {
+                Error::Open(Box::new(e))
+            }
         })?;
 
         Ok(Self {

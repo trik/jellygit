@@ -55,7 +55,7 @@ fn main() {
 /// `file` drawn at `size` pixels square, as a PNG.
 fn render(file: &Path, size: u32) -> Vec<u8> {
     let svg = std::fs::read(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())
+    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
         .unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
     let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("a non-empty size");
     let scale = size as f32 / tree.size().width().max(tree.size().height());

@@ -31,6 +31,9 @@ The format follows [Keep a Changelog], and the project adheres to
 - **The pointer turns to a hand over what can be clicked**: buttons, toggles,
   the tab strip, the recent list, the navigation and the stage boxes. Rows
   that select keep the arrow, and so does a button that is switched off.
+- **Dependencies brought up to date**: gpui-kit 1.1, gix 0.91, notify 9 and
+  resvg 0.51. gix 0.86 could no longer be resolved from a clean lockfile,
+  since a crate it needs has had every compatible release yanked.
 - **jellygit is drawn with GPUI now, not egui.** The same screens and the
   same design, with the work under the UI — the worker, settings, the session,
   search, the palette's commands — moved to `jg-app` and shared while the two

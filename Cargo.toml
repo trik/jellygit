@@ -20,8 +20,8 @@ thiserror = "2"
 # Trimmed to the read path: no network transports, no progress reporting. The
 # `sha1` feature is not optional in practice — without it `gix-hash::Kind` has
 # no variants and nothing downstream compiles.
-gix = { version = "0.86", default-features = false, features = [
-    "max-performance-safe",
+gix = { version = "0.91", default-features = false, features = [
+    "max-performance",
     "sha1",
     "revision",
     "index",

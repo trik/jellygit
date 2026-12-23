@@ -36,7 +36,7 @@ pub fn startup(open: Option<PathBuf>, session: Session) -> Startup {
 }
 
 pub fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>, Entity<JellyApp>) {
-    cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         crate::history::bind_keys(cx);
         crate::palette::bind_keys(cx);
@@ -51,12 +51,17 @@ pub fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>,
             })),
             ..Default::default()
         };
-        let (window, app) = gpui_kit::open_window(options, cx, |window, cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| JellyApp::new(startup, window, cx))
         })
+    });
+    // The window opens on a later turn of the loop; once the loop is idle,
+    // the request has finished.
+    cx.run_until_parked();
+    let (window, app) = futures::FutureExt::now_or_never(opening)
+        .expect("the window opened while the loop ran")
         .expect("open the window");
-        (window.downcast::<Root>().expect("gpui-kit's root"), app)
-    })
+    (window.downcast::<Root>().expect("gpui-kit's root"), app)
 }
 
 /// Wait, in real time, until `done` — for a worker, which is a real thread

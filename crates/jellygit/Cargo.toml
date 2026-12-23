@@ -20,7 +20,7 @@ jg-graph.workspace = true
 jg-app.workspace = true
 # Pinned exactly: GPUI's API still moves between releases, and gpui-kit pins
 # the GPUI it is built against.
-gpui-kit = "=0.12.0"
+gpui-kit = "=1.1.0"
 # The channel a worker's wake-ups reach the window through.
 futures = "0.3"
 # The window icon's pixels, for X11: the version GPUI's own option takes.
@@ -35,8 +35,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # The icon, drawn from assets/logo at build time: see build.rs.
 # On Windows GPUI takes the window's icon from the one embedded here.
 [build-dependencies]
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.51", default-features = false }
 embed-resource = "3"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
