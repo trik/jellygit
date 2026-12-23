@@ -36,6 +36,10 @@ pub fn startup(open: Option<PathBuf>, session: Session) -> Startup {
 }
 
 pub fn launch(cx: &mut TestAppContext, startup: Startup) -> (WindowHandle<Root>, Entity<JellyApp>) {
+    // Every tab starts a worker, a real thread that wakes the window from
+    // outside the test executor — from the moment it opens, not only once a
+    // test starts waiting on it with `until`.
+    cx.executor().allow_parking();
     let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         crate::history::bind_keys(cx);
