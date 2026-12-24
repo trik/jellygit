@@ -7,8 +7,60 @@ The format follows [Keep a Changelog], and the project adheres to
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+jellygit is drawn with GPUI now, not egui: the same screens and design on a
+new engine, with the egui app kept on the `egui-final` branch. Around the
+port, history got the operations it was missing — rebase onto a commit,
+rewording any commit on the branch, a force push that asks first, a
+right-click menu on every row — and the Changes screen learned to pick
+several files at once. Submodules come down with a clone and have a menu of
+their own, a new tab starts on the recent repositories, and a refresh on a
+repository with a dozen submodules went from seconds to a fifth of one.
+
 ### Added
 
+- **Rebase the current branch onto a commit or a branch.** "Rebase onto…" in
+  the commit detail, and "Rebase <branch> onto this" on branches in the
+  sidebar. It asks first, and a collision lands on the Conflicts screen.
+- **Reword a commit.** "Edit message…" gives any commit on the checked-out
+  branch a new message. Nothing is checked out; the commits after it are
+  replayed on top, which cannot collide since no tree changes.
+- **A force push, offered when the remote refuses a push.** Push is a split
+  button with Push and Push forced, and the palette has Push forced too.
+  Forced means `--force-with-lease`: commits pushed since the last fetch are
+  refused rather than overwritten unseen.
+- **A right-click menu on history rows**, with the actions the commit detail
+  offers: check out, revert, cherry-pick, edit message, tag, reset, rebase
+  onto, new branch, copy hash.
+- **Pick several files in Changes.** Ctrl+click adds or drops one,
+  Shift+click takes a range; the right-click menu stages, unstages or
+  discards all of them, and "Discard N…" appears once more than one is
+  picked.
+- **Refs grouped by prefix, and hidden from the history.** Branches, each
+  remote's branches and tags fold into folders split on `/`. An eye on a
+  ref, a folder, Tags or a remote keeps them out of the history; the
+  checked-out branch cannot be hidden. What is hidden is remembered per
+  repository, in jellygit's own config rather than the repository.
+- **Pull, rebase and merge stash uncommitted work and put it back.** A
+  collision is left in conflict, with the work kept as a stash.
+- **Diffs scroll sideways, or wrap.** A Wrap toggle in the Changes header and
+  over the commit detail's diff, one remembered setting for both.
+- **Select and copy in diffs**, and in the commit header.
+- **Hovering a graph line names its branch**, or the merge that brought a
+  deleted branch in. Hunk headers carry the enclosing function.
+- **A stash opens in the detail pane** like a commit. Stashing can take only
+  what is staged.
+- **Tabs keep their scroll and selection**, across switching and restarts,
+  and the window opens where it was closed.
+- **A tab brought forward after a while fetches**, when its last fetch is
+  more than 15 minutes old — one from a terminal counts. The fetch runs on
+  its own thread, so diffs no longer wait for the remote.
+- **The working-tree column resizes** by dragging its edge; a double-click
+  puts it back.
+- **Submodules in diffs and conflicts.** A commit that moved a submodule
+  diffs as `Subproject commit <id>`; a collision on one offers either side,
+  or what is checked out inside it.
 - **A clone brings its submodules down too.** On by default, with a box on
   the Clone screen and a switch in Settings to leave them. They are cloned
   once the repository itself is down, so a submodule that cannot be reached
@@ -20,9 +72,21 @@ The format follows [Keep a Changelog], and the project adheres to
 - **Asked before what cannot be undone.** Deleting a branch that is not
   merged, and deinitializing a submodule along with the changes in it, each
   open a dialog first.
+- **The jellyfish as the window and executable icon**, on every platform.
 
 ### Changed
 
+- **jellygit is drawn with GPUI now, not egui.** The same screens and the
+  same design, with the work under the UI — the worker, settings, the session,
+  search, the palette's commands — in a crate of its own, `jg-app`. Settings,
+  the session and the recent list carry over. The egui app as it last was is
+  kept on the `egui-final` branch. Building it needs Rust 1.100, and on
+  Linux the xcb, xkbcommon-x11, Wayland, fontconfig and freetype headers.
+- **A refresh is much cheaper.** Independent git runs start together instead
+  of one after another, repeated refreshes fold into one so a diff you
+  clicked is not queued behind them, and the status leaves submodules' insides
+  to their own request: on a repository with a dozen submodules, from 2–7s
+  to about 0.2s.
 - **A new tab starts empty.** The tab strip's `+`, Ctrl+T and the palette's
   "New tab" bring up a tab with nothing open, whose welcome lists the
   recent repositories beside Open and Clone; one already open in another tab
@@ -31,23 +95,31 @@ The format follows [Keep a Changelog], and the project adheres to
 - **The pointer turns to a hand over what can be clicked**: buttons, toggles,
   the tab strip, the recent list, the navigation and the stage boxes. Rows
   that select keep the arrow, and so does a button that is switched off.
+- **Commit search looks into message bodies** as well as summaries.
+- **Dialogs close on Escape, or a click beside them**, and open with the
+  cursor in their first box.
 - **Dependencies brought up to date**: gpui-kit 1.1, gix 0.91, notify 9 and
   resvg 0.51. gix 0.86 could no longer be resolved from a clean lockfile,
   since a crate it needs has had every compatible release yanked.
-- **jellygit is drawn with GPUI now, not egui.** The same screens and the
-  same design, with the work under the UI — the worker, settings, the session,
-  search, the palette's commands — moved to `jg-app` and shared while the two
-  ran side by side. Settings, the session and the recent list carry over. The
-  egui app as it last was is kept on the `egui-final` branch.
-- **Dialogs close on Escape, or a click beside them.**
 
 ### Fixed
 
+- **A failed write is reported.** A rejected push, a refused checkout or a
+  branch delete git declined each looked like it had worked: the reload
+  after it cleared the error in the frame it arrived.
+- **A remote branch checks out as a local one**, as `git switch` does,
+  instead of leaving HEAD detached; and a checkout takes its submodules with
+  it.
+- **Children come before parents in the history.** Commits made in the same
+  second — a rebase or a script makes whole runs of them — could be drawn
+  upside down.
+- **Changes close together no longer repeat their context**, which made the
+  diff view refuse the patch and show "No changes to the text."
+- **The Submodules panel follows work done inside a submodule**: a commit or
+  reset in one now refreshes the repository around it.
 - **Settings can be closed where it is.** A close button on it, and Escape,
   go back to the tab under it; Clone's Back is there over a repository too,
   not only on the welcome screen.
-- **The commit header's text can be selected and copied again**, as it could
-  in the egui app.
 - **A failed clone no longer deletes a folder that was there before it.** Only
   a folder the clone made itself is taken away again.
 
@@ -697,6 +769,7 @@ repository: only the rows on screen are painted.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
-[Unreleased]: https://github.com/trik/jellygit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/trik/jellygit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/trik/jellygit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/trik/jellygit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/trik/jellygit/releases/tag/v0.1.0

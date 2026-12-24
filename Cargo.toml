@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/jg-git", "crates/jg-graph", "crates/jg-app", "crates/jellygit"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # GPUI's macros need `str::trim_prefix`.
 rust-version = "1.100"
@@ -12,9 +12,9 @@ repository = "https://github.com/trik/jellygit"
 authors = ["Marco <marco.marche.tdev@gmail.com>"]
 
 [workspace.dependencies]
-jg-git = { path = "crates/jg-git", version = "0.2.0" }
-jg-graph = { path = "crates/jg-graph", version = "0.2.0" }
-jg-app = { path = "crates/jg-app", version = "0.2.0" }
+jg-git = { path = "crates/jg-git", version = "0.3.0" }
+jg-graph = { path = "crates/jg-graph", version = "0.3.0" }
+jg-app = { path = "crates/jg-app", version = "0.3.0" }
 
 thiserror = "2"
 # Trimmed to the read path: no network transports, no progress reporting. The
